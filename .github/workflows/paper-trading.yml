@@ -8,8 +8,7 @@ name: Paper trading
 # Reads the scanner's data read-only; never writes outside paper/v1/. Logs one aggregate line.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "15 11,12,13 * * 1-5"
+  # Manual-only until reliable: no schedule: trigger. Keep dispatch so a paper run can still be started by hand.
 permissions:
   contents: read
 # One ledger writer at a time; a running run is never canceled.

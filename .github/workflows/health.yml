@@ -4,9 +4,9 @@ name: Health check
 # permanent/health/. No Massive request, no secrets in logs (counts, part names and redacted messages).
 # - check: every 6 h, outside both scan guard windows (05:12-06:15 / 09:12-10:15 UTC); also reads the
 #   daily 10-minute step's catch-up indexes for stuck days and carries the no-response counts.
-# - weekly: Sunday after the gap refill. Triggered when the scheduled gap-refill.yml run completes;
-#   the 21:30 UTC Sunday cron is a backstop (the gap refill can run until about 20:10 UTC) and does
-#   nothing when that day's review is already stored.
+# - weekly: after a Daily-bars gap refill run on main completes (workflow_run; gap-refill is
+#   dispatch-only under manual-only). The 21:30 UTC Sunday cron is a backstop and does nothing
+#   when that day's review is already stored.
 on:
   workflow_dispatch:
     inputs:
@@ -70,7 +70,7 @@ jobs:
         run: pnpm -s exec tsx src/health-alert.ts
   weekly:
     environment: scanner-data
-    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'schedule' && github.event.workflow_run.head_branch == 'main') || (github.ref == 'refs/heads/main' && ((github.event_name == 'schedule' && github.event.schedule == '30 21 * * 0') || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'weekly'))) }}
+    if: ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.head_branch == 'main') || (github.ref == 'refs/heads/main' && ((github.event_name == 'schedule' && github.event.schedule == '30 21 * * 0') || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'weekly'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:

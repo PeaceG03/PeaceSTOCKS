@@ -151,30 +151,41 @@ test("the committed ledger carries the post-floor (v2) baseline under its own de
   assert.ok(labels.has("main@f1605fe7 scanner-config-v0.1"));
   const derived = [...labels].filter((l) => /^[0-9a-f]{12} scanner-v0\.1 config-[0-9a-f]{12}$/u.test(l));
   assert.ok(derived.length >= 1, [...labels].join(","));
-  for (const label of derived) assert.equal(seal.filter((e) => e.includes(`"scanner":"${label}"`)).length, 5, label);
+  for (const label of derived) {
+    const n = seal.filter((e) => e.includes(`"scanner":"${label}"`)).length;
+    assert.ok(n === 5 || n === 13, `${label} has ${n}`);
+  }
+  assert.ok(derived.some((l) => seal.filter((e) => e.includes(`"scanner":"${l}"`)).length === 5));
+  assert.ok(derived.some((l) => l.startsWith("a1d3da46a192") && seal.filter((e) => e.includes(`"scanner":"${l}"`)).length === 13));
   // Held-out stays sealed: registrations only, all on the reserved window.
   assert.ok(seal.every((e) => /"window":\{"from":"2026-08-27","to":"2026-11-20"\}/u.test(e)), "window");
   assert.ok(seal.every((e) => !/EVALUAT|UNSEAL/u.test(e)), "no evaluation or unseal");
   assert.deepEqual(readdirSync(RESEARCH_LEDGER_DIR).filter((f) => f === "heldout-markers"), []);
 });
 
-test("the committed ledger carries the post-backfill baseline under 4bd94e9204d5: 15 variants, held-out still sealed", async () => {
+test("the committed ledger carries the post-backfill baseline and the 13 dev idea results: 28 variants, held-out still sealed", async () => {
   const { holmFamily, preregisteredPoolSize } = await import("./research-variants");
   const anchored = (path: string) => ({ anchor: () => gitCommittedHead(path) });
   const variantsPath = join(RESEARCH_LEDGER_DIR, "variants.jsonl");
   const sealPath = join(RESEARCH_LEDGER_DIR, "heldout.jsonl");
   const entries = new AppendOnlyLog<VariantRecord>(variantsPath, undefined, anchored(variantsPath)).entries();
-  assert.equal(entries.length, 15);
+  assert.equal(entries.length, 28);
   const family = holmFamily(entries);
-  assert.equal(family.variantsTried, 15);
-  assert.equal(family.familySize, 15);
+  assert.equal(family.variantsTried, 28);
+  assert.equal(family.familySize, 28);
   const pool = preregisteredPoolSize(RESEARCH_LEDGER_DIR);
   assert.equal(pool, 28);
   assert.equal(holmFamily(entries, pool).familySize, 28);
+  const baseline = entries.filter((e) => ["TOP_15_OVERALL", "TOP_50_OVERALL", "STRONGEST_MOMENTUM", "FASTEST_IMPROVING", "DEFENSIVE_LOW_RISK"].includes(e.name));
+  assert.equal(baseline.length, 15);
+  const ideas = entries.filter((e) => !["TOP_15_OVERALL", "TOP_50_OVERALL", "STRONGEST_MOMENTUM", "FASTEST_IMPROVING", "DEFENSIVE_LOW_RISK"].includes(e.name));
+  assert.equal(ideas.length, 13);
   const seal = new AppendOnlyLog<Record<string, unknown>>(sealPath, undefined, anchored(sealPath)).read().map((l) => JSON.stringify(l.entry));
-  assert.equal(seal.length, 15);
+  assert.equal(seal.length, 28);
   const post = seal.filter((e) => e.includes('"scanner":"4bd94e9204d5 scanner-v0.1 config-d003c0562045"'));
   assert.equal(post.length, 5);
+  const ideaRegs = seal.filter((e) => e.includes('"scanner":"a1d3da46a192 scanner-v0.1 config-d003c0562045"'));
+  assert.equal(ideaRegs.length, 13);
   assert.ok(seal.every((e) => /"window":\{"from":"2026-08-27","to":"2026-11-20"\}/u.test(e)), "window");
   assert.ok(seal.every((e) => !/EVALUAT|UNSEAL/u.test(e)), "no evaluation or unseal");
 });

@@ -8,7 +8,7 @@
  *  5. the held-out period was evaluated (once, through the seal) and its net beats both benchmarks;
  *  6. at least minFolds (3) walk-forward folds were scored. With one or two folds consistency is
  *     untested; three is the smallest count where every-fold consistency tests across distinct windows;
- *  7. costs were charged at no less than minCostBpsPerSide (5 bps per side). A smaller slippage
+ *  7. costs were charged at no less than minCostBpsPerSide (10 bps per side). A smaller slippage
  *     assumption is unrealistic for these names and would let turnover look free.
  * Anything else is NOT_PROVEN. Either way the verdict says that a live paper run is still required:
  * the harness can only reject or shortlist a strategy, never approve it for money.
@@ -31,7 +31,7 @@ export interface VerdictThresholds {
 }
 
 export const MIN_FOLDS = 3;
-export const MIN_COST_BPS_PER_SIDE = 5;
+export const MIN_COST_BPS_PER_SIDE = 10;
 export const MAX_DRAWDOWN_NET = 0.15;
 export const MAX_DRAWDOWN_SPY_MULTIPLE = 1.25;
 export const COST_BELOW_FLOOR = "COST_BELOW_FLOOR";

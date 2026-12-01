@@ -579,10 +579,10 @@ test("default shouldYield: injected clock entering 05:15Z mid-date stops further
   const urls: string[] = [];
   const report = await runDatedTickerIndexBuild({
     store,
-    env: { TICKER_INDEX_DATED: "true", TICKER_INDEX_DATED_FULL: "true" },
+    env: { TICKER_INDEX_DATED: "true", TICKER_INDEX_DATED_FULL: "true", SCANNER_MANUAL_ONLY: "false" },
     now: new Date("2026-10-06T04:00:00.000Z"),
     clock: clockFn,
-    // Do NOT inject shouldYield — exercise the default inScanGuardWindow(clock()).
+    // Do NOT inject shouldYield — exercise the default scan-guard (only when schedules are live).
     monthStarts: [date],
     fetchPage: async ({ nextUrl }) => {
       urls.push(nextUrl ?? "FIRST");
@@ -610,6 +610,44 @@ test("default shouldYield: injected clock entering 05:15Z mid-date stops further
   assert.equal(report.dates[0]!.status, "SKIPPED_GUARD");
   assert.equal(report.dates[0]!.complete, false);
   assert.equal(report.dates[0]!.indexSealed, false);
+});
+
+test("default shouldYield: scheduled-slot guard yields only when SCANNER_MANUAL_ONLY is exactly false", async () => {
+  const date = "2024-11-01";
+  const run = async (manual?: string) => {
+    let fetches = 0;
+    return runDatedTickerIndexBuild({
+      store: new MemoryObjectClient(),
+      env: {
+        TICKER_INDEX_DATED: "true",
+        TICKER_INDEX_DATED_FULL: "true",
+        ...(manual === undefined ? {} : { SCANNER_MANUAL_ONLY: manual }),
+      },
+      now: new Date("2026-10-06T05:20:00.000Z"),
+      clock: () => new Date("2026-10-06T05:20:00.000Z"),
+      monthStarts: [date],
+      fetchPage: async () => {
+        fetches += 1;
+        if (fetches > 1) throw new Error("SHOULD_NOT_FETCH_PAGE_2");
+        return {
+          status: 200,
+          body: pageBody({ tickers: [rec("AAA", "CS")] }),
+          request: `/v3/reference/tickers?date=${date}`,
+          fetchedAt: "2026-10-06T05:20:00.000Z",
+        };
+      },
+    }).then((report) => ({ report, fetches }));
+  };
+  for (const manual of [undefined, "", "true", "TRUE"]) {
+    const { report, fetches } = await run(manual);
+    assert.equal(report.yieldedForScan, undefined, `manual=${manual}`);
+    assert.ok(fetches >= 1, `manual=${manual}`);
+    assert.notEqual(report.dates[0]!.status, "SKIPPED_GUARD", `manual=${manual}`);
+  }
+  const live = await run("false");
+  assert.ok(live.report.yieldedForScan?.startsWith("SCAN_GUARD_WINDOW:"));
+  assert.equal(live.fetches, 0);
+  assert.equal(live.report.dates[0]!.status, "SKIPPED_GUARD");
 });
 
 test("disabled switch makes zero requests", async () => {
