@@ -7,12 +7,18 @@ import test from "node:test";
 import { AppendOnlyLog } from "./append-only-log";
 import { RESEARCH_LEDGER_DIR } from "./research-harness-cli";
 import { writeSyntheticStore } from "./research-fixture";
-import { computeDevDataManifest } from "./research-dev-cache";
-import { PREREGISTERED_IDEA_IDS } from "./research-idea-scores";
+import { computeDevDataManifest, readDevFeatureCache, streamDevFeatureCache } from "./research-dev-cache";
+import {
+  ideaListsForSessions,
+  ideaListsFromDevFeatureCache,
+  PREREGISTERED_IDEA_IDS,
+} from "./research-idea-scores";
 import {
   ideasMain,
+  loadPreregisteredIdeaSpecs,
   loadValidatedIdeaDevCache,
   PREREGISTER_UNVERIFIED,
+  scoreValidatedIdeaDevCache,
   verifyCommittedPreregistration,
 } from "./research-ideas-cli";
 import {
@@ -170,7 +176,7 @@ test("ideas CLI evaluates all 13 preregistered ideas on the development window, 
   }
 });
 
-test("loadValidatedIdeaDevCache refuses a v2 cache and any session date >= 2026-08-27", () => {
+test("loadValidatedIdeaDevCache and the streaming scorer refuse a v2 cache and any session date >= 2026-08-27", async () => {
   const root = mkdtempSync(join(tmpdir(), "ideas-cache-"));
   try {
     writeSyntheticStore(root, { from: "2025-01-01", to: "2025-08-29" });
@@ -184,10 +190,15 @@ test("loadValidatedIdeaDevCache refuses a v2 cache and any session date >= 2026-
       universeMean: 0,
       candidates: [],
     };
+    const ideas = loadPreregisteredIdeaSpecs();
     const v2 = join(root, "v2.jsonl");
     writeFileSync(v2, `${JSON.stringify({ kind: "dev-cache-meta", version: 2, from: "2025-03-03", heldOutStart: "2026-08-27", sessionCount: 1, manifest })}\n${JSON.stringify(session)}\n`);
-    assert.throws(
-      () => loadValidatedIdeaDevCache({ cachePath: v2, dataRoot: root, from: "2025-03-03", heldOutStart: "2026-08-27" }),
+    await assert.rejects(
+      loadValidatedIdeaDevCache({ cachePath: v2, dataRoot: root, from: "2025-03-03", heldOutStart: "2026-08-27" }),
+      /DEV_CACHE_INVALID_META/u,
+    );
+    await assert.rejects(
+      scoreValidatedIdeaDevCache({ cachePath: v2, dataRoot: root, from: "2025-03-03", heldOutStart: "2026-08-27", ideas }),
       /DEV_CACHE_INVALID_META/u,
     );
     const late = join(root, "late.jsonl");
@@ -195,10 +206,79 @@ test("loadValidatedIdeaDevCache refuses a v2 cache and any session date >= 2026-
       late,
       `${JSON.stringify({ kind: "dev-cache-meta", version: 3, from: "2025-03-03", heldOutStart: "2026-08-27", sessionCount: 1, manifest })}\n${JSON.stringify({ ...session, sessionDate: "2026-08-27", entryDate: "2026-08-28", exitDate: "2026-08-31" })}\n`,
     );
-    assert.throws(
-      () => loadValidatedIdeaDevCache({ cachePath: late, dataRoot: root, from: "2025-03-03", heldOutStart: "2026-08-27" }),
+    await assert.rejects(
+      loadValidatedIdeaDevCache({ cachePath: late, dataRoot: root, from: "2025-03-03", heldOutStart: "2026-08-27" }),
       /DEV_CACHE_REFUSED_HELDOUT:cached-session:2026-08-27>=2026-08-27/u,
     );
+    await assert.rejects(
+      scoreValidatedIdeaDevCache({ cachePath: late, dataRoot: root, from: "2025-03-03", heldOutStart: "2026-08-27", ideas }),
+      /DEV_CACHE_REFUSED_HELDOUT:cached-session:2026-08-27>=2026-08-27/u,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("streaming cache reader and per-session scoring match batch ideaListsForSessions bit-for-bit, including hysteresis", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ideas-stream-"));
+  try {
+    writeSyntheticStore(root, { from: "2025-01-01", to: "2025-08-29" });
+    const cachePath = join(root, "features.jsonl");
+    const manifest = computeDevDataManifest(root, "2025-04-01", "2025-08-01");
+    const emptyExtra = {
+      return1d: null, return10d: null, overnightGap1d: null, intradayReturn1d: null,
+      volumeRatio5v20: null, volatility60d: null, upDays20d: null, spyReturn5d: null,
+      spyReturn20d: null, spyVolatility20d: null,
+    };
+    const cand = (id: string, mom: number, outcome: number) => ({
+      securityId: id,
+      features: {
+        MOMENTUM_60D: mom, RETURN_20D: mom, RELATIVE_STRENGTH_MARKET_20D: mom,
+        VOLATILITY_20D: 0.2, AVG_DOLLAR_VOLUME_20D: 5e6,
+      },
+      improvement: null,
+      extra: emptyExtra,
+      outcome,
+    });
+    const day = (sessionDate: string, rows: ReturnType<typeof cand>[], empty = false) => ({
+      kind: "session",
+      sessionDate,
+      entryDate: sessionDate,
+      exitDate: sessionDate,
+      universeSize: rows.length,
+      universeMean: 0,
+      spy: 0,
+      candidates: empty ? [] : rows,
+    });
+    const sessions = [
+      day("2025-06-02", [cand("keep", 1, 0.02), cand("a", 0.8, 0.01), cand("b", 0.7, 0.01), cand("c", 0.1, 0.01)]),
+      day("2025-06-03", [cand("a", 1, 0.01), cand("b", 0.9, 0.01), cand("keep", 0.3, 0.02), cand("c", 0.1, 0.01)]),
+      day("2025-06-04", [cand("keep", 1, 0.02), cand("a", 0.8, 0.01), cand("b", 0.7, 0.01), cand("c", 0.1, 0.01)], true),
+      day("2025-06-05", [cand("c", 1, 0.03), cand("keep", 0.4, 0.02), cand("a", 0.2, 0.01), cand("b", 0.1, 0.01)]),
+    ];
+    const ideas = [
+      { id: "zscore_baseline_top15", topN: 2, rebalanceRule: "daily_equal_weight" },
+      { id: "hysteresis_hold_top15", topN: 15, rebalanceRule: "rank_hysteresis_enter_2_exit_3" },
+      ...loadPreregisteredIdeaSpecs().filter((s) => s.id !== "zscore_baseline_top15" && s.id !== "hysteresis_hold_top15"),
+    ];
+    const meta = { kind: "dev-cache-meta", version: 3, from: "2025-04-01", heldOutStart: "2025-08-01", sessionCount: sessions.length, manifest };
+    writeFileSync(cachePath, `${JSON.stringify(meta)}\n${sessions.map((s) => JSON.stringify(s)).join("\n")}\n`);
+    const batchLoaded = await readDevFeatureCache(cachePath, "2025-08-01", manifest);
+    const batch = ideaListsForSessions(batchLoaded.sessions, ideas);
+    const streamed = await ideaListsFromDevFeatureCache(cachePath, "2025-08-01", manifest, ideas);
+    assert.equal(JSON.stringify(streamed.sessions), JSON.stringify(batch));
+    assert.equal(streamed.meta.version, 3);
+    assert.equal(streamed.sessions.length, 4);
+    assert.deepEqual(streamed.sessions[0]!.lists.zscore_baseline_top15!.ids, ["keep", "a"]);
+    assert.deepEqual(streamed.sessions[1]!.lists.zscore_baseline_top15!.ids, ["a", "b"]);
+    assert.ok(streamed.sessions[1]!.lists.hysteresis_hold_top15!.ids.includes("keep"), "keep stays while rank <= exit");
+    assert.deepEqual(streamed.sessions[2]!.lists, {}, "empty-candidate session does not emit lists or reset hysteresis");
+    assert.ok(streamed.sessions[3]!.lists.hysteresis_hold_top15!.ids.includes("keep"), "hysteresis survives the empty session");
+    const seen: string[] = [];
+    await streamDevFeatureCache(cachePath, "2025-08-01", manifest, (session) => {
+      seen.push(session.sessionDate);
+    });
+    assert.deepEqual(seen, ["2025-06-02", "2025-06-03", "2025-06-04", "2025-06-05"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

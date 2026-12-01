@@ -127,7 +127,7 @@ test("dev cache refuses any session or outcome >= heldOutStart, plus DC_READ_NO_
       heldOutStart: "2025-08-01",
       minBars: 1,
     });
-    const loaded = readDevFeatureCache(cacheFile, "2025-08-01", manifest);
+    const loaded = await readDevFeatureCache(cacheFile, "2025-08-01", manifest);
     assert.ok(loaded.sessions.length > 0);
     assert.equal(loaded.meta.manifest.manifestSha256, manifest.manifestSha256);
     assert.ok(loaded.sessions.every((s) => s.sessionDate < "2025-08-01" && s.exitDate < "2025-08-01"));
@@ -136,8 +136,8 @@ test("dev cache refuses any session or outcome >= heldOutStart, plus DC_READ_NO_
     const emptyCache = join(dir, "empty-cache.jsonl");
     const metaLine = readFileSync(cacheFile, "utf8").split("\n")[0]!;
     writeFileSync(emptyCache, `${metaLine}\n`);
-    assert.throws(
-      () => readDevFeatureCache(emptyCache, "2025-07-01", manifest),
+    await assert.rejects(
+      readDevFeatureCache(emptyCache, "2025-07-01", manifest),
       new RegExp(`${DEV_CACHE_REFUSED_HELDOUT}:meta`),
     );
 
@@ -149,20 +149,20 @@ test("dev cache refuses any session or outcome >= heldOutStart, plus DC_READ_NO_
       exitContaminated,
       `${lines.join("\n")}\n${JSON.stringify({ ...last, sessionDate: "2025-07-30", entryDate: "2025-07-31", exitDate: "2025-08-01" })}\n`,
     );
-    assert.throws(
-      () => readDevFeatureCache(exitContaminated, "2025-08-01", manifest),
+    await assert.rejects(
+      readDevFeatureCache(exitContaminated, "2025-08-01", manifest),
       new RegExp(`${DEV_CACHE_REFUSED_HELDOUT}:cached-exit`),
     );
 
     // B3: changing data (e.g. corporate actions or bars or expected manifest) triggers DEV_CACHE_MANIFEST_MISMATCH
-    assert.throws(
-      () => readDevFeatureCache(cacheFile, "2025-08-01", "deadbeef".repeat(8)),
+    await assert.rejects(
+      readDevFeatureCache(cacheFile, "2025-08-01", "deadbeef".repeat(8)),
       new RegExp(DEV_CACHE_MANIFEST_MISMATCH),
     );
     writeFileSync(join(dir, "permanent/corporate-actions.jsonl"), readFileSync(join(dir, "permanent/corporate-actions.jsonl"), "utf8") + "\n ");
     const changedManifest = computeDevDataManifest(dir, "2025-04-01", "2025-08-01");
-    assert.throws(
-      () => readDevFeatureCache(cacheFile, "2025-08-01", changedManifest),
+    await assert.rejects(
+      readDevFeatureCache(cacheFile, "2025-08-01", changedManifest),
       new RegExp(DEV_CACHE_MANIFEST_MISMATCH),
     );
   } finally {
