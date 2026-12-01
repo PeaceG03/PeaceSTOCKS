@@ -71,9 +71,9 @@ test("pre-registration file lists <= 20 well-formed, unrun candidate scoring ide
     }
   }
 
-  // Ledger carries the three official baselines (5+5+5) plus the 13 committed dev idea results.
+  // Ledger carries the three official baselines (5+5+5) plus 13 Round 1 and 4 Round 2 idea results.
   const ledger = new AppendOnlyLog<VariantRecord>(`${RESEARCH_LEDGER_DIR}/variants.jsonl`).entries();
-  assert.equal(ledger.length, 28);
+  assert.equal(ledger.length, 32);
 });
 
 test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 27-Nov 19 peek disclosure", async () => {
@@ -127,6 +127,25 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
   const verdicts = ideas.verdicts as Record<string, string>;
   assert.equal(Object.keys(verdicts).length, 13);
   assert.ok(Object.values(verdicts).every((v) => v === "NOT_PROVEN"));
+  const round2Ideas = entries.find((e) => e.type === "IDEAS_PROVENANCE" && e.runId === "46647040446") as Record<string, unknown> | undefined;
+  assert.ok(round2Ideas, "Round 2 IDEAS_PROVENANCE missing");
+  assert.equal(round2Ideas.mainSha, "e444ebad8fb067d157b1180c16a417b73485b05f");
+  assert.equal(round2Ideas.devCacheVersion, 3);
+  assert.equal(round2Ideas.preregistrationHead, "a0d90d533f9ed55996bf17548f1f2b9e2a0b94e14704f0243c88cefe8218fdea");
+  assert.equal(round2Ideas.holmFamilySize, 32);
+  assert.equal(round2Ideas.variantsTried, 32);
+  assert.equal(round2Ideas.heldOutEvaluated, false);
+  assert.equal(round2Ideas.passedDevCount, 0);
+  assert.equal(round2Ideas.variantRecords, 4);
+  const round2Verdicts = round2Ideas.verdicts as Record<string, string>;
+  assert.deepEqual(Object.keys(round2Verdicts), [
+    "hyst25_invvol",
+    "hyst25_voltarget_10",
+    "hyst25_invvol_voltarget_10",
+    "hyst25_invvol_voltarget_12",
+  ]);
+  assert.ok(Object.values(round2Verdicts).every((v) => v === "NOT_PROVEN"));
+  assert.equal(log.read().at(-1)?.entry.type, "IDEAS_PROVENANCE");
   const lastPreregLine = [...log.read()].reverse().find((line) => line.entry.type === "PREREGISTER");
   const lastPrereg = lastPreregLine?.entry as Record<string, unknown> | undefined;
   assert.equal(lastPrereg?.version, "research-preregistration-round2");
@@ -150,4 +169,5 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
   assert.equal(verified2.baselineVariantsCount, 28);
   assert.equal(verified2.candidateCount, 4);
   assert.equal(verified2.preregistrationHead, lastPreregLine!.hash);
+  assert.equal(verified2.preregistrationHead, "a0d90d533f9ed55996bf17548f1f2b9e2a0b94e14704f0243c88cefe8218fdea");
 });

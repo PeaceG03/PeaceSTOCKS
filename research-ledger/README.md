@@ -37,5 +37,10 @@ evaluated.
 Then a Round 2 PREREGISTER (2026-12-01) adds four long-only sizing / vol-target variants on
 `hysteresis_hold_top25` (`hyst25_invvol`, `hyst25_voltarget_10`, `hyst25_invvol_voltarget_10`,
 `hyst25_invvol_voltarget_12`). baselineVariantsCount is 28 (the already-registered pool) and
-holmFamilySize is 32. No official Round 2 idea results are committed yet; held-out still not
+holmFamilySize is 32.
+Then the 4 Round 2 idea evaluations (2026-12-01, GitHub Actions run 46647040446 on main
+e444ebad, derived scanner label "e444ebad8fb0 scanner-v0.1 config-d003c0562045", DevCacheMeta v3):
+4 variant records and 4 registrations (same sealed held-out window, not evaluated). All 4
+verdicts are NOT_PROVEN (`passedDevCount: 0`). An IDEAS_PROVENANCE entry records the run; the
+latest PREREGISTER remains the Round 2 m=32 record. variants tried = 32. Held-out still not
 evaluated.

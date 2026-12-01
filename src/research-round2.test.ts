@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { AppendOnlyLog } from "./append-only-log";
 import type { CanonicalDailyBar } from "./contracts";
 import { reconstructFeatures } from "./features";
 import { simulateList, type HarnessSession } from "./research-costs";
@@ -11,9 +13,15 @@ import { writeSyntheticStore } from "./research-fixture";
 import {
   ideaListsForSessions,
   ideaListsFromDevFeatureCache,
+  PREREGISTERED_IDEA_IDS,
   scoreIdea,
 } from "./research-idea-scores";
-import { loadPreregisteredIdeaSpecs, loadRound2IdeaSpecs } from "./research-ideas-cli";
+import {
+  loadPreregisteredIdeaSpecs,
+  loadRound2IdeaSpecs,
+  PREREGISTER_UNVERIFIED,
+  verifyCommittedPreregistration,
+} from "./research-ideas-cli";
 import {
   applyRound2Weights,
   assertBoundedLongOnly,
@@ -464,4 +472,54 @@ test("streaming Round 2 scoring matches batch ideaListsForSessions, including hy
 
 test("scoreIdea still refuses unknown Round 2 IDs as ranking ideas (membership is copied, not re-scored)", () => {
   assert.throws(() => scoreIdea("hyst25_invvol", [candidate("a", zFeatures(1, 0.2))]), /UNKNOWN_PREREGISTERED_IDEA/u);
+});
+
+test("verifyCommittedPreregistration fails closed when Round 2 holmFamilySize is tampered from 32 to 28", () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-holm-tamper-"));
+  try {
+    const ledgerDir = join(dir, "ledger");
+    mkdirSync(ledgerDir, { recursive: true });
+    const sha = (rel: string) => createHash("sha256").update(readFileSync(new URL(`../${rel}`, import.meta.url))).digest("hex");
+    const log = new AppendOnlyLog<Record<string, unknown>>(join(ledgerDir, "preregistration.jsonl"));
+    log.append({
+      type: "PEEK_DISCLOSURE",
+      window: { from: "2026-08-27", to: "2026-11-20" },
+      peekedWindow: { from: "2026-08-27", to: "2026-11-19" },
+      disclosure: "2026-08-27..2026-11-19 peeked; no candidate was designed or tuned around that peek.",
+    });
+    log.append({
+      type: "PREREGISTER",
+      version: "research-preregistration-v1",
+      configPath: "config/research-preregistration-v1.json",
+      configSha256: sha("config/research-preregistration-v1.json"),
+      docPath: "docs/RESEARCH_PREREGISTRATION.md",
+      docSha256: sha("docs/RESEARCH_PREREGISTRATION.md"),
+      baselineVariantsCount: 15,
+      candidateIds: [...PREREGISTERED_IDEA_IDS],
+      candidateCount: 13,
+      holmFamilySize: 28,
+      heldOutWindow: { from: "2026-08-27", to: "2026-11-20" },
+    });
+    log.append({
+      type: "PREREGISTER",
+      version: "research-preregistration-round2",
+      configPath: "config/research-preregistration-round2.json",
+      configSha256: sha("config/research-preregistration-round2.json"),
+      docPath: "docs/RESEARCH_PREREGISTRATION_ROUND2.md",
+      docSha256: sha("docs/RESEARCH_PREREGISTRATION_ROUND2.md"),
+      baselineVariantsCount: 28,
+      candidateIds: [...ROUND2_IDEA_IDS],
+      candidateCount: 4,
+      holmFamilySize: 28,
+      heldOutWindow: { from: "2026-08-27", to: "2026-11-20" },
+    });
+    assert.throws(
+      () => verifyCommittedPreregistration(ledgerDir, { round: 2 }),
+      new RegExp(`${PREREGISTER_UNVERIFIED}:holm-family-size:28`),
+    );
+    const still1 = verifyCommittedPreregistration(ledgerDir, { round: 1 });
+    assert.equal(still1.holmFamilySize, 28);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
