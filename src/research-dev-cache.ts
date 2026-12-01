@@ -10,8 +10,9 @@
  * Offline only: no network, no provider, no live bucket, and no tickers/symbols stored.
  */
 import { createHash } from "node:crypto";
-import { closeSync, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stableJson } from "./append-only-log";
 import type { CanonicalDailyBar, CorporateAction, SecurityMasterRecord } from "./contracts";
@@ -342,20 +343,11 @@ export async function buildDevFeatureCache(options: {
   return { meta, aggregates };
 }
 
-export function readDevFeatureCache(
-  cachePath: string,
+function assertDevCacheMeta(
+  meta: DevCacheMeta,
   expectedHeldOutStart: string,
   expectedManifest: DevCacheManifest | string,
-): {
-  meta: DevCacheMeta;
-  sessions: DevCacheSession[];
-} {
-  if (expectedHeldOutStart > DEFAULT_HELDOUT_START) {
-    throw new Error(`${DEV_CACHE_REFUSED_HELDOUT}:heldout-after-${DEFAULT_HELDOUT_START}:${expectedHeldOutStart}`);
-  }
-  const lines = readFileSync(cachePath, "utf8").split("\n").filter(Boolean);
-  if (!lines.length) throw new Error("DEV_CACHE_EMPTY");
-  const meta = JSON.parse(lines[0]!) as DevCacheMeta;
+): void {
   if (meta.kind !== "dev-cache-meta" || meta.version !== 3) throw new Error("DEV_CACHE_INVALID_META");
   if (meta.heldOutStart > expectedHeldOutStart) {
     throw new Error(`${DEV_CACHE_REFUSED_HELDOUT}:meta:${meta.heldOutStart}>${expectedHeldOutStart}`);
@@ -365,23 +357,81 @@ export function readDevFeatureCache(
   if (!gotSha || gotSha !== wantSha) {
     throw new Error(`${DEV_CACHE_MANIFEST_MISMATCH}:${gotSha ?? "missing"}!=${wantSha}`);
   }
-  const sessions: DevCacheSession[] = [];
-  for (const line of lines.slice(1)) {
-    const row = JSON.parse(line) as { kind: string } & DevCacheSession;
-    if (row.kind !== "session") continue;
-    assertBeforeHeldOut(row.sessionDate, expectedHeldOutStart, "cached-session");
-    assertBeforeHeldOut(row.entryDate, expectedHeldOutStart, "cached-entry");
-    assertBeforeHeldOut(row.exitDate, expectedHeldOutStart, "cached-exit");
-    sessions.push({
-      sessionDate: row.sessionDate,
-      entryDate: row.entryDate,
-      exitDate: row.exitDate,
-      universeSize: row.universeSize,
-      universeMean: row.universeMean,
-      ...(row.spy === undefined ? {} : { spy: row.spy }),
-      candidates: row.candidates,
-    });
+}
+
+function parseDevCacheSessionLine(line: string, expectedHeldOutStart: string): DevCacheSession | undefined {
+  const row = JSON.parse(line) as { kind: string } & DevCacheSession;
+  if (row.kind !== "session") return undefined;
+  assertBeforeHeldOut(row.sessionDate, expectedHeldOutStart, "cached-session");
+  assertBeforeHeldOut(row.entryDate, expectedHeldOutStart, "cached-entry");
+  assertBeforeHeldOut(row.exitDate, expectedHeldOutStart, "cached-exit");
+  return {
+    sessionDate: row.sessionDate,
+    entryDate: row.entryDate,
+    exitDate: row.exitDate,
+    universeSize: row.universeSize,
+    universeMean: row.universeMean,
+    ...(row.spy === undefined ? {} : { spy: row.spy }),
+    candidates: row.candidates,
+  };
+}
+
+/**
+ * Stream `features.jsonl` one line at a time. Never materializes the file as one JS string
+ * (a post-backfill cache is larger than V8's max string length). Each session is handed to
+ * `onSession` and may be discarded immediately afterward.
+ */
+export async function streamDevFeatureCache(
+  cachePath: string,
+  expectedHeldOutStart: string,
+  expectedManifest: DevCacheManifest | string,
+  onSession: (session: DevCacheSession) => void | Promise<void> = () => undefined,
+): Promise<DevCacheMeta> {
+  if (expectedHeldOutStart > DEFAULT_HELDOUT_START) {
+    throw new Error(`${DEV_CACHE_REFUSED_HELDOUT}:heldout-after-${DEFAULT_HELDOUT_START}:${expectedHeldOutStart}`);
   }
+  const input = createReadStream(cachePath, { encoding: "utf8" });
+  const rl = createInterface({ input, crlfDelay: Infinity });
+  let meta: DevCacheMeta | undefined;
+  try {
+    for await (const raw of rl) {
+      if (!raw) continue;
+      if (!meta) {
+        meta = JSON.parse(raw) as DevCacheMeta;
+        assertDevCacheMeta(meta, expectedHeldOutStart, expectedManifest);
+        continue;
+      }
+      const session = parseDevCacheSessionLine(raw, expectedHeldOutStart);
+      if (session) await onSession(session);
+    }
+  } finally {
+    rl.close();
+    input.destroy();
+  }
+  if (!meta) throw new Error("DEV_CACHE_EMPTY");
+  return meta;
+}
+
+/** Line-at-a-time alias of {@link streamDevFeatureCache}. */
+export const forEachDevFeatureCacheLine = streamDevFeatureCache;
+
+/**
+ * Load every cached session. Prefer {@link streamDevFeatureCache} when sessions can be
+ * consumed one at a time: this still never reads the file as one string, but it keeps
+ * every `candidates[]` array in memory.
+ */
+export async function readDevFeatureCache(
+  cachePath: string,
+  expectedHeldOutStart: string,
+  expectedManifest: DevCacheManifest | string,
+): Promise<{
+  meta: DevCacheMeta;
+  sessions: DevCacheSession[];
+}> {
+  const sessions: DevCacheSession[] = [];
+  const meta = await streamDevFeatureCache(cachePath, expectedHeldOutStart, expectedManifest, (session) => {
+    sessions.push(session);
+  });
   return { meta, sessions };
 }
 

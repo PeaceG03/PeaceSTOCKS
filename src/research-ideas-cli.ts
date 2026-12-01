@@ -5,16 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { AppendOnlyLog, gitCommittedHead } from "./append-only-log";
+import type { HarnessSession } from "./research-costs";
 import {
   buildDevFeatureCache,
   computeDevDataManifest,
-  readDevFeatureCache,
+  streamDevFeatureCache,
   type DevCacheAggregates,
+  type DevCacheMeta,
   type DevCacheSession,
 } from "./research-dev-cache";
 import { dateArg, loadResearchData, researchDataWarning, RESEARCH_LEDGER_DIR, type ResearchMainDeps } from "./research-harness-cli";
 import { HeldOutSeal, walkForwardFolds, type FoldConfig } from "./research-folds";
-import { ideaListsForSessions, PREREGISTERED_IDEA_IDS, type IdeaSpec } from "./research-idea-scores";
+import { ideaListsFromDevFeatureCache, PREREGISTERED_IDEA_IDS, type IdeaSpec } from "./research-idea-scores";
 import { deriveScannerLabel, SCANNER_LABEL_IS_DERIVED } from "./research-scanner-label";
 import { evaluateStrategy, holmFamily, preregisteredPoolSize, type StrategyConfig, type VariantRecord } from "./research-variants";
 import { assertCostFloor, verdictFor } from "./research-verdict";
@@ -139,14 +141,29 @@ export function verifyCommittedPreregistration(
   };
 }
 
-export function loadValidatedIdeaDevCache(options: {
+export async function loadValidatedIdeaDevCache(options: {
   cachePath: string;
   dataRoot: string;
   from: string;
   heldOutStart: string;
-}): { meta: { version: number; sessionCount: number; heldOutStart: string }; sessions: DevCacheSession[] } {
+}): Promise<{ meta: DevCacheMeta; sessions: DevCacheSession[] }> {
   const manifest = computeDevDataManifest(options.dataRoot, options.from, options.heldOutStart);
-  return readDevFeatureCache(options.cachePath, options.heldOutStart, manifest);
+  const sessions: DevCacheSession[] = [];
+  const meta = await streamDevFeatureCache(options.cachePath, options.heldOutStart, manifest, (session) => {
+    sessions.push(session);
+  });
+  return { meta, sessions };
+}
+
+export async function scoreValidatedIdeaDevCache(options: {
+  cachePath: string;
+  dataRoot: string;
+  from: string;
+  heldOutStart: string;
+  ideas: readonly IdeaSpec[];
+}): Promise<{ meta: DevCacheMeta; sessions: HarnessSession[] }> {
+  const manifest = computeDevDataManifest(options.dataRoot, options.from, options.heldOutStart);
+  return ideaListsFromDevFeatureCache(options.cachePath, options.heldOutStart, manifest, options.ideas);
 }
 
 function readAggregates(cachePath: string): DevCacheAggregates | undefined {
@@ -214,8 +231,14 @@ export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Pr
     });
     aggregates = built.aggregates;
   }
-  const loaded = loadValidatedIdeaDevCache({ cachePath, dataRoot: root, from, heldOutStart: heldOut.from });
-  if (loaded.meta.version !== 3) throw new Error("DEV_CACHE_INVALID_META");
+  const scored = await scoreValidatedIdeaDevCache({
+    cachePath,
+    dataRoot: root,
+    from,
+    heldOutStart: heldOut.from,
+    ideas,
+  });
+  if (scored.meta.version !== 3) throw new Error("DEV_CACHE_INVALID_META");
   aggregates = aggregates ?? readAggregates(cachePath);
   if (!aggregates) {
     const loadedRaw = await loadResearchData(root, from, heldOut.from, minBars);
@@ -223,13 +246,13 @@ export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Pr
       devCacheVersion: 3,
       tickerDateCollisions: loadedRaw.tickerDateCollisions,
       inactiveBarCount: loadedRaw.inactiveBarCount,
-      sessionCount: loaded.sessions.length,
+      sessionCount: scored.sessions.length,
     };
   }
   const { tickerDateCollisions, inactiveBarCount } = aggregates;
   console.log(`symbol-date collisions excluded: collidingDates=${tickerDateCollisions.collidingTickerDates} excludedSecurityDates=${tickerDateCollisions.excludedSecurityDates} excludedBars=${tickerDateCollisions.excludedBars}`);
-  if (loaded.sessions.length < 3) throw new Error("INSUFFICIENT_DEVELOPMENT_DATA");
-  const sessions = ideaListsForSessions(loaded.sessions, ideas);
+  if (scored.sessions.length < 3) throw new Error("INSUFFICIENT_DEVELOPMENT_DATA");
+  const sessions = scored.sessions;
   const folds = walkForwardFolds(sessions.length, foldsConfig);
   const preregPool = preregisteredPoolSize(ledgerDir);
   if (preregPool !== REQUIRED_HOLM_FAMILY_SIZE) {

@@ -8,8 +8,14 @@
  * rank <= enter and stays held until rank > exit. Lists contain security IDs only
  * in memory for turnover accounting; callers must not write them to logs or artifacts.
  */
-import type { DevCacheCandidate, DevCacheSession } from "./research-dev-cache";
 import type { HarnessSession } from "./research-costs";
+import {
+  streamDevFeatureCache,
+  type DevCacheCandidate,
+  type DevCacheManifest,
+  type DevCacheMeta,
+  type DevCacheSession,
+} from "./research-dev-cache";
 
 export const IDEA_WINSORIZE = 0.01;
 
@@ -263,6 +269,38 @@ export interface IdeaSpec {
 }
 
 /**
+ * Score one development session into a compact {@link HarnessSession}.
+ * Only the selected top-N / hysteresis lists are kept; the large `candidates[]`
+ * array is not copied. `held` carries previous-day IDs (<= 30 per idea) across calls.
+ */
+export function ideaListsForSession(
+  session: DevCacheSession,
+  ideas: readonly IdeaSpec[],
+  held: Map<string, Set<string>>,
+): HarnessSession {
+  const outcomeById = new Map(session.candidates.map((candidate) => [candidate.securityId, candidate.outcome]));
+  const lists: HarnessSession["lists"] = {};
+  if (session.candidates.length) {
+    for (const idea of ideas) {
+      const ranked = rankScores(scoreIdea(idea.id, session.candidates));
+      const hysteresis = parseHysteresis(idea.rebalanceRule);
+      const picked = hysteresis
+        ? applyHysteresis(ranked, held.get(idea.id)!, hysteresis.enter, hysteresis.exit)
+        : ranked.slice(0, idea.topN);
+      held.set(idea.id, new Set(picked));
+      lists[idea.id] = { ids: picked, returns: picked.map((id) => outcomeById.get(id) ?? null) };
+    }
+  }
+  return {
+    sessionDate: session.sessionDate,
+    universeSize: session.universeSize,
+    universeMean: session.universeMean,
+    ...(session.spy === undefined ? {} : { spy: session.spy }),
+    lists,
+  };
+}
+
+/**
  * Walk sessions in order, score each idea, apply daily top-N or hysteresis, and
  * attach equal-weight outcomes already stored on the cache candidates.
  */
@@ -271,26 +309,23 @@ export function ideaListsForSessions(
   ideas: readonly IdeaSpec[],
 ): HarnessSession[] {
   const held = new Map<string, Set<string>>(ideas.map((idea) => [idea.id, new Set()]));
-  return sessions.map((session) => {
-    const outcomeById = new Map(session.candidates.map((candidate) => [candidate.securityId, candidate.outcome]));
-    const lists: HarnessSession["lists"] = {};
-    if (session.candidates.length) {
-      for (const idea of ideas) {
-        const ranked = rankScores(scoreIdea(idea.id, session.candidates));
-        const hysteresis = parseHysteresis(idea.rebalanceRule);
-        const picked = hysteresis
-          ? applyHysteresis(ranked, held.get(idea.id)!, hysteresis.enter, hysteresis.exit)
-          : ranked.slice(0, idea.topN);
-        held.set(idea.id, new Set(picked));
-        lists[idea.id] = { ids: picked, returns: picked.map((id) => outcomeById.get(id) ?? null) };
-      }
-    }
-    return {
-      sessionDate: session.sessionDate,
-      universeSize: session.universeSize,
-      universeMean: session.universeMean,
-      ...(session.spy === undefined ? {} : { spy: session.spy }),
-      lists,
-    };
+  return sessions.map((session) => ideaListsForSession(session, ideas, held));
+}
+
+/**
+ * Stream a DevCacheMeta v3 `features.jsonl`, score each session, and keep only the
+ * compact list outcomes. Candidates are not retained after the session is scored.
+ */
+export async function ideaListsFromDevFeatureCache(
+  cachePath: string,
+  expectedHeldOutStart: string,
+  expectedManifest: DevCacheManifest | string,
+  ideas: readonly IdeaSpec[],
+): Promise<{ meta: DevCacheMeta; sessions: HarnessSession[] }> {
+  const held = new Map<string, Set<string>>(ideas.map((idea) => [idea.id, new Set()]));
+  const sessions: HarnessSession[] = [];
+  const meta = await streamDevFeatureCache(cachePath, expectedHeldOutStart, expectedManifest, (session) => {
+    sessions.push(ideaListsForSession(session, ideas, held));
   });
+  return { meta, sessions };
 }
