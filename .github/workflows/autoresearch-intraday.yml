@@ -1,0 +1,178 @@
+name: Intraday autoresearch loop (read-only, dev-only)
+# Manual-only Zone 1 INTRADAY autoresearch run (docs/AUTORESEARCH_INTRADAY_DESIGN.md). Syncs, read-only (ReadOnlyR2Client,
+# read keys only, never writes to R2, never calls Massive), the development daily bars <= 2025-12-31, the security master,
+# split records, and the sealed two-month 10-minute Reply Dust ranges 2024-11-01_2024-12-31 .. 2025-11-01_2025-12-31
+# (only names in some session's point-in-time top-500), restores or builds the columnar intraday cache, then runs a
+# budget-capped deterministic loop on a temporary copy of autoresearch-intraday-ledger/. Fills are delayed >= 3 bars
+# (open(t+3)), costs >= 10 bps per side. Never pushes, never reads a date after 2026-08-26, never touches the holdout.
+on:
+  workflow_dispatch:
+    inputs:
+      max_trials:
+        description: "Maximum trials this run (budget cap)"
+        required: false
+        default: "20"
+      max_seconds:
+        description: "Maximum seconds of trial evaluation this run (budget cap)"
+        required: false
+        default: "600"
+      seed:
+        description: "Mutation seed (deterministic and resumable)"
+        required: false
+        default: "1"
+      cost_bps:
+        description: "Cost per side in bps (refused below 10)"
+        required: false
+        default: "15"
+      execution_delay_bars:
+        description: "Fill delay in 10-minute bars after the signal bar close (refused below 3)"
+        required: false
+        default: "3"
+permissions:
+  contents: read
+concurrency:
+  group: autoresearch-intraday
+  cancel-in-progress: false
+jobs:
+  autoresearch-intraday:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Validate budget inputs (cost floor 10 bps per side, delay floor 3 bars)
+        env:
+          MAX_TRIALS: ${{ inputs.max_trials }}
+          MAX_SECONDS: ${{ inputs.max_seconds }}
+          SEED: ${{ inputs.seed }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          DELAY_BARS: ${{ inputs.execution_delay_bars }}
+        run: |
+          set -euo pipefail
+          for v in "$MAX_TRIALS" "$MAX_SECONDS" "$SEED" "$COST_BPS" "$DELAY_BARS"; do
+            if ! [[ "$v" =~ ^[0-9]{1,6}$ ]]; then echo "::error::inputs must be plain integers"; exit 1; fi
+          done
+          if [ "$COST_BPS" -lt 10 ]; then echo "::error::cost_bps below the 10 bps/side floor"; exit 1; fi
+          if [ "$DELAY_BARS" -lt 3 ]; then echo "::error::execution_delay_bars below the 3-bar floor"; exit 1; fi
+          if [ "$DELAY_BARS" -gt 12 ]; then echo "::error::execution_delay_bars above 12"; exit 1; fi
+          if [ "$MAX_TRIALS" -gt 500 ] || [ "$MAX_SECONDS" -gt 10800 ]; then echo "::error::budget above the per-run cap"; exit 1; fi
+      - name: Restore pinned zstd 1.5.7
+        id: zstd-cache
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zstd-1.5.7
+          key: zstd-1.5.7-eb33e51f49a15e02-${{ runner.os }}-ubuntu-24.04
+      - name: Build pinned zstd 1.5.7
+        if: ${{ steps.zstd-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+          echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-1.5.7.tar.gz" | sha256sum -c -
+          tar xzf zstd-1.5.7.tar.gz
+          make -C zstd-1.5.7 -j"$(nproc)" zstd-release
+          install -D -m 0755 zstd-1.5.7/programs/zstd ~/.local/zstd-1.5.7/bin/zstd
+      - name: Use pinned zstd 1.5.7
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ~/.local/zstd-1.5.7/bin/zstd --version | grep -F ' v1.5.7,'
+          echo "$HOME/.local/zstd-1.5.7/bin" >> "$GITHUB_PATH"
+      - name: Committed intraday ledger is valid
+        run: pnpm -s exec tsx src/autoresearch-intraday-ledger-check.ts HEAD
+      - name: Required read-only R2 secrets present (names only)
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          missing=0
+          for name in PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY; do
+            if [ -z "${!name}" ]; then echo "::error::missing secret: $name"; missing=1; fi
+          done
+          exit "$missing"
+      - name: Sync intraday development data from R2
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/trim-step-env.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \
+            pnpm -s exec tsx src/autoresearch-intraday-cli.ts sync --out "$RUNNER_TEMP/intraday-data"
+      - name: Intraday cache key (data manifest)
+        id: intradaykey
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-intraday-cli.ts cache-key --data "$RUNNER_TEMP/intraday-data" --github-output
+      - name: Restore intraday columnar cache
+        id: intradaycache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/intraday-cache
+          key: autoresearch-intraday-v1-${{ steps.intradaykey.outputs.manifest_sha256 }}-${{ hashFiles('src/**/*.ts', 'pnpm-lock.yaml') }}
+      - name: Build intraday columnar cache
+        if: ${{ steps.intradaycache.outputs.cache-hit != 'true' }}
+        env:
+          MANIFEST_SHA256: ${{ steps.intradaykey.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-intraday-cli.ts build-cache --data "$RUNNER_TEMP/intraday-data" --out "$RUNNER_TEMP/intraday-cache" --manifest-sha256 "$MANIFEST_SHA256"
+      - name: Run intraday autoresearch loop (dev-only, delayed fills, budget-capped)
+        env:
+          MAX_TRIALS: ${{ inputs.max_trials }}
+          MAX_SECONDS: ${{ inputs.max_seconds }}
+          SEED: ${{ inputs.seed }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          DELAY_BARS: ${{ inputs.execution_delay_bars }}
+          MANIFEST_SHA256: ${{ steps.intradaykey.outputs.manifest_sha256 }}
+          RUN_ID: gha-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cp -R autoresearch-intraday-ledger "$RUNNER_TEMP/autoresearch-intraday-ledger"
+          mkdir -p autoresearch-intraday-report
+          pnpm -s exec tsx src/autoresearch-intraday-cli.ts run \
+            --cache "$RUNNER_TEMP/intraday-cache" \
+            --manifest-sha256 "$MANIFEST_SHA256" \
+            --ledger-dir "$RUNNER_TEMP/autoresearch-intraday-ledger" \
+            --out autoresearch-intraday-report/summary.json \
+            --seed "$SEED" \
+            --max-trials "$MAX_TRIALS" \
+            --max-seconds "$MAX_SECONDS" \
+            --cost-bps "$COST_BPS" \
+            --execution-delay-bars "$DELAY_BARS" \
+            --run-id "$RUN_ID"
+      - name: Verify run ledger and extract new trial lines
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-intraday-ledger-check.ts HEAD --ledger-dir "$RUNNER_TEMP/autoresearch-intraday-ledger"
+          committed="$(wc -c < autoresearch-intraday-ledger/trials.jsonl)"
+          tail -c +"$((committed + 1))" "$RUNNER_TEMP/autoresearch-intraday-ledger/trials.jsonl" > autoresearch-intraday-report/new-trials.jsonl
+          echo "new trial lines: $(wc -l < autoresearch-intraday-report/new-trials.jsonl)"
+      - name: Aggregate-only artifact check
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-artifact-check.ts autoresearch-intraday-report/summary.json autoresearch-intraday-report/new-trials.jsonl
+      - name: Upload aggregate intraday autoresearch report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoresearch-intraday-report
+          path: autoresearch-intraday-report/
+          if-no-files-found: error
+          retention-days: 30

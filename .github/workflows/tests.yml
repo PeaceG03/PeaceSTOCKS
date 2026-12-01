@@ -35,3 +35,7 @@ jobs:
       # heldOutEvaluated false, aggregate-only, and append-only against main. Read-only git, no network.
       - name: Autoresearch ledger is valid and append-only against main
         run: pnpm -s exec tsx src/autoresearch-ledger-check.ts origin/main
+      # autoresearch-intraday-ledger/ (src/autoresearch-intraday-ledger-check.ts): hash chain, EXPLORATORY_* only,
+      # heldOutEvaluated false, delistedCoverage MISSING, floors, aggregate-only, append-only against main. Read-only git.
+      - name: Intraday autoresearch ledger is valid and append-only against main
+        run: pnpm -s exec tsx src/autoresearch-intraday-ledger-check.ts origin/main

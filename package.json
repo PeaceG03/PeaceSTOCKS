@@ -14,7 +14,7 @@
     "typecheck:scanner": "tsc -p tsconfig.scanner.json --noEmit",
     "typecheck:lib": "tsc -p tsconfig.lib.json --noEmit",
     "typecheck:worker": "tsc -p tsconfig.worker.json --noEmit",
-    "test": "tsx --test src/*.test.ts src/autoresearch/*.test.ts",
+    "test": "tsx --test src/*.test.ts src/autoresearch/*.test.ts src/autoresearch-intraday/*.test.ts",
     "scheduler": "tsx src/host.ts",
     "backfill": "tsx src/backfill-job-cli.ts",
     "research": "tsx src/research-harness-cli.ts",
