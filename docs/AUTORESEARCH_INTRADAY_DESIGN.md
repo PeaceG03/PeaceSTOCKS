@@ -15,11 +15,27 @@ Code: `src/autoresearch-intraday/` (constants, spec, columnar, evaluator, judge,
   `2024-11-01_2024-12-31 .. 2025-11-01_2025-12-31` (`permanent/tenmin-reply-dust/<from>_<to>/`). Every
   date the code touches is refused unless it is a real date `<= 2026-08-26`; the sealed holdout
   `2026-08-27 .. 2026-11-20` is never read. No `holdout-eval`, no `unseal`, no Massive, no live data.
-- **Read-only sync** (`cli sync`): security master, corporate-action (split) records, daily-bar months
-  from `window.from - 45 days` through the window's end month (never a 2026 month), each dev range's
-  manifest, and only the Reply Dust pages of names that appear in some session's point-in-time top-500.
-  Any other key is refused. Every page is verified (byte length, file sha256, reply sha256) and decoded
-  with `massiveTenMinuteBarsFromReply` into canonical bar states.
+- **Read-only two-phase PIT sync** (`cli sync [--concurrency 16]`, default 16, cap 24):
+  1. master, corporate-action (split) records and daily-bar months from `window.from - 45 days` through
+     the window's end month (never a 2026 month) - seconds;
+  2. from those local files, the exact PIT top-500 universe of every session (the same
+     `loadIntradayDaily` / `applyTickerDateCollisionExclusions` / `selectPitTopLiquid` the cache build uses,
+     trailing sessions strictly `<= D-1`) decides which Reply Dust pages are needed. A name's pages in a
+     range are needed only if it is in the top-500 of some session D in that range **or** of a later D whose
+     20 prior sessions (the vol-z history) fall in that range (`pitRangeNeeds`); the SPY benchmark id is
+     added when the master has it. The exact page keys come from each sealed range manifest (no R2 LIST of
+     the ~60k page objects);
+  3. only those pages (plus each range's manifest / entries object) download with bounded concurrency.
+
+  `buildIntradayColumnar` decodes exactly the same (range, name) pairs, so the columnar cache is
+  byte-identical to one built from a full-universe sync (a test builds both, plus a `fullUnion` reference
+  build, and compares every array and the SHA-256 of the cache folder). `allowedSyncKey` is unchanged in
+  scope (any 2026 daily month, any non-dev range, any `..` path is refused), the cache key
+  (`cache-key`) hashes the daily months, master, splits and range manifests only, so it is deterministic and
+  independent of download order. Sync logs aggregate counts only (`pitUnionSecurities`,
+  `tenminObjectsMatched`, `tenminObjectsSkipped`, `concurrency`). Every page is verified (byte length,
+  file sha256, reply sha256) and decoded with `massiveTenMinuteBarsFromReply` into canonical bar states at
+  cache build.
 - **Point-in-time universe.** Session D's top-500 ranks trailing 20-session daily dollar volume over
   sessions strictly before D (`selectPitTopLiquid` throws on any trailing date >= D). There is no
   "ACTIVE today" filter (that would be survivorship from the master's current state); both sides of a

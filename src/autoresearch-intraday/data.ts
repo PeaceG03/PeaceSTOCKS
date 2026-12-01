@@ -196,6 +196,35 @@ export function intradayUniverses(daily: IntradayDaily, w: IntradayWindow = DEFA
   return out;
 }
 
+/** Index of the sealed range holding session `d` (-1 when none). */
+const rangeIndexOf = (ranges: ReadonlyArray<{ calendarFrom: string; calendarTo: string }>, d: string): number => ranges.findIndex((r) => d >= r.calendarFrom && d <= r.calendarTo);
+
+/**
+ * Exact (range, name) Reply Dust needs of the build, per range index. A name's pages in a range feed the
+ * cache only through (a) its own bars on a session D in that range where it is in D's PIT top-n and
+ * (b) the vol z history of a session D (any later range) where it is in D's top-n and the range holds one
+ * of D's 20 prior sessions. Everything else is never read, so it never needs to be synced.
+ */
+export function pitRangeNeeds(
+  universes: ReadonlyArray<{ sessionDate: string; ids: readonly string[] }>,
+  dailySessions: readonly string[],
+  ranges: ReadonlyArray<{ calendarFrom: string; calendarTo: string }>,
+): Array<Set<string>> {
+  const needs = ranges.map(() => new Set<string>());
+  const dailyIndex = new Map(dailySessions.map((d, i) => [d, i] as const));
+  for (const u of universes) {
+    const di = dailyIndex.get(u.sessionDate);
+    if (di === undefined) continue;
+    const priors = dailySessions.slice(Math.max(0, di - VOL_Z_LOOKBACK_SESSIONS), di);
+    for (const p of priors) if (!(p < u.sessionDate)) throw new Error(`${INTRADAY_LOOKAHEAD}:range-needs`);
+    for (const ri of new Set([u.sessionDate, ...priors].map((d) => rangeIndexOf(ranges, d)))) {
+      if (ri < 0) continue;
+      for (const id of u.ids) needs[ri]!.add(id);
+    }
+  }
+  return needs;
+}
+
 /** Local read-only Reply Dust mirror (files at <root>/<key>). */
 export class LocalReplyDustStore implements ReplyDustStore {
   constructor(readonly root: string) {}
@@ -275,21 +304,51 @@ export interface IntradaySyncReader {
 }
 
 export function allowedSyncKey(key: string, w: IntradayWindow): boolean {
+  if (key.includes("..") || key.includes("\\") || key.startsWith("/")) return false; // no traversal out of the sealed prefixes
   if (key === SECURITY_MASTER_KEY || key === CORPORATE_ACTIONS_KEY) return true;
   const m = DAILY_BAR_KEY.exec(key);
   if (m) return m[1]! <= w.to.slice(0, 7);
   return intradayRangesForWindow(w).some((r) => key.startsWith(`${tenMinRangePrefix(r.calendarFrom, r.calendarTo)}/`));
 }
 
+export const INTRADAY_SYNC_CONCURRENCY_DEFAULT = 16;
+export const INTRADAY_SYNC_CONCURRENCY_MAX = 24;
+
+/** Bounded-parallel map: at most `concurrency` calls in flight; the first failure stops new work and rejects. */
+export async function runBounded<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  let failed: { error: unknown } | undefined;
+  const worker = async (): Promise<void> => {
+    while (!failed && next < items.length) {
+      const item = items[next]!;
+      next += 1;
+      try {
+        await fn(item);
+      } catch (error) {
+        failed ??= { error };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  if (failed) throw failed.error;
+}
+
 /**
- * Read-only sync to a local folder OUTSIDE the repo: dev daily bars (months loadFrom..window end),
- * master, split records, and for each sealed dev range its manifest (+ compact entries object) and
- * only the pages of names in some session's PIT top-n universe. Any other key is refused.
+ * Read-only two-phase PIT sync to a local folder OUTSIDE the repo.
+ *  Phase 1: security master, split records and the dev daily-bar months (<= window end month; every 2026 key refused).
+ *  Phase 2: from those local files, the exact PIT top-n universes decide which sealed-range pages are needed
+ *           (`pitRangeNeeds`; plus the SPY benchmark id when the master has it); the sealed manifests give the
+ *           exact page keys, so nothing is listed.
+ *  Phase 3: only those pages (and the range manifests) download, with bounded concurrency.
+ * Any other key is refused. Counts are aggregate only.
  */
-export async function syncIntradayData(options: { reader: IntradaySyncReader; dest: string; window?: IntradayWindow; n?: number; repoRoot?: string; log?: (s: string) => void }): Promise<Record<string, number>> {
+export async function syncIntradayData(options: { reader: IntradaySyncReader; dest: string; window?: IntradayWindow; n?: number; concurrency?: number; repoRoot?: string; log?: (s: string) => void }): Promise<Record<string, number>> {
   const w = assertIntradayWindow(options.window ?? DEFAULT_INTRADAY_WINDOW);
+  const requested = options.concurrency ?? INTRADAY_SYNC_CONCURRENCY_DEFAULT;
+  if (!Number.isInteger(requested) || requested < 1) throw new Error(`${INTRADAY_DATA}:sync-concurrency`);
+  const concurrency = Math.min(requested, INTRADAY_SYNC_CONCURRENCY_MAX);
   assertOutsideRepo(options.dest, options.repoRoot);
-  const counts: Record<string, number> = { objects: 0, bytes: 0, dailyMonths: 0, ranges: 0, rangePages: 0, universeNames: 0 };
+  const counts: Record<string, number> = { objects: 0, bytes: 0, dailyMonths: 0, ranges: 0, rangePages: 0, universeNames: 0, pitUnionSecurities: 0, tenminObjectsMatched: 0, tenminObjectsSkipped: 0, concurrency };
   const write = (key: string, body: Uint8Array): void => {
     if (!allowedSyncKey(key, w)) throw new Error(`${INTRADAY_DATA}:sync-key-refused`);
     const p = join(options.dest, key);
@@ -305,19 +364,26 @@ export async function syncIntradayData(options: { reader: IntradaySyncReader; de
     write(key, body);
     return body;
   };
-  await fetchKey(SECURITY_MASTER_KEY);
-  await fetchKey(CORPORATE_ACTIONS_KEY);
+  // Phase 1: master, split records, dev daily-bar months.
   const loadMonth = shiftDays(w.from, -DAILY_LOOKBACK_DAYS).slice(0, 7);
-  for (const key of (await options.reader.list(DAILY_BARS_PREFIX)).sort()) {
-    const m = DAILY_BAR_KEY.exec(key);
-    if (!m || m[1]! < loadMonth) continue;
-    if (!allowedSyncKey(key, w)) continue; // months after the window (including every 2026 month) are refused
+  const dailyKeys = (await options.reader.list(DAILY_BARS_PREFIX))
+    .sort()
+    .filter((key) => {
+      const m = DAILY_BAR_KEY.exec(key);
+      return !!m && m[1]! >= loadMonth && allowedSyncKey(key, w); // months after the window (including every 2026 month) are refused
+    });
+  await runBounded([SECURITY_MASTER_KEY, CORPORATE_ACTIONS_KEY, ...dailyKeys], concurrency, async (key) => {
     await fetchKey(key);
-    counts.dailyMonths! += 1;
-  }
+  });
+  counts.dailyMonths = dailyKeys.length;
+  options.log?.(`intraday sync: phase 1 objects=${counts.objects} dailyMonths=${counts.dailyMonths}; aggregate only`);
+  // Phase 2: exact PIT union per sealed range (same loader + universe function as the cache build).
   const daily = await loadIntradayDaily(options.dest, w);
-  const names = new Set(intradayUniverses(daily, w, options.n ?? UNIVERSE_SIZE).flatMap((u) => u.ids));
-  counts.universeNames = names.size;
+  const ranges = intradayRangesForWindow(w);
+  const universes = intradayUniverses(daily, w, options.n ?? UNIVERSE_SIZE);
+  const needs = pitRangeNeeds(universes, daily.sessions, ranges);
+  counts.universeNames = new Set(universes.flatMap((u) => u.ids)).size;
+  counts.pitUnionSecurities = counts.universeNames;
   const mirror: ReplyDustStore = {
     get: async (key) => fetchKey(key),
     put: async () => {
@@ -328,20 +394,38 @@ export async function syncIntradayData(options: { reader: IntradaySyncReader; de
       throw new Error(`${INTRADAY_DATA}:no-list`);
     },
   };
-  for (const r of intradayRangesForWindow(w)) {
+  const manifests = new Array<TenMinRangeManifest>(ranges.length);
+  await runBounded(ranges.map((r, ri) => ri), concurrency, async (ri) => {
+    const r = ranges[ri]!;
     const manifest = await readTenMinRangeManifest(mirror, r.calendarFrom, r.calendarTo);
     if (!manifest) throw new Error(`${INTRADAY_DATA}:range-manifest-missing:${r.calendarFrom}_${r.calendarTo}`);
-    counts.ranges! += 1;
-    for (const sec of manifest.securities) {
-      if (!names.has(sec.securityId)) continue;
+    manifests[ri] = manifest;
+  });
+  counts.ranges = ranges.length;
+  const pageKeys = new Set<string>();
+  let manifestPages = 0;
+  ranges.forEach((r, ri) => {
+    const want = new Set(needs[ri]);
+    if (daily.spyId) want.add(daily.spyId);
+    for (const sec of manifests[ri]!.securities)
       for (const f of sec.fetches)
         for (const file of f.files) {
-          await fetchKey(`${tenMinRangePrefix(r.calendarFrom, r.calendarTo)}/${file.relativePath}`);
-          counts.rangePages! += 1;
+          manifestPages += 1;
+          if (want.has(sec.securityId)) pageKeys.add(`${tenMinRangePrefix(r.calendarFrom, r.calendarTo)}/${file.relativePath}`);
         }
-    }
-    options.log?.(`intraday sync: range ${r.calendarFrom}_${r.calendarTo} pages=${counts.rangePages}; aggregate only`);
-  }
+  });
+  // Phase 3: matched pages only, in a deterministic order, bounded-parallel.
+  const keys = [...pageKeys].sort(byCodeUnit);
+  counts.tenminObjectsMatched = keys.length;
+  counts.tenminObjectsSkipped = manifestPages - keys.length;
+  counts.rangePages = keys.length;
+  let done = 0;
+  await runBounded(keys, concurrency, async (key) => {
+    await fetchKey(key);
+    done += 1;
+    if (done % 1000 === 0) options.log?.(`intraday sync: pages ${done}/${keys.length}; aggregate only`);
+  });
+  options.log?.(`intraday sync: pitUnionSecurities=${counts.pitUnionSecurities} tenminObjectsMatched=${counts.tenminObjectsMatched} tenminObjectsSkipped=${counts.tenminObjectsSkipped} concurrency=${concurrency}; aggregate only`);
   return counts;
 }
 
@@ -409,7 +493,7 @@ export function replyDustBarsSource(root: string, w: IntradayWindow = DEFAULT_IN
  * Builds the columnar dev cache. Price columns come only from session D's own bars; vol z for D uses
  * only the 20 daily sessions strictly before D (split-adjusted); SPY open->close from daily bars.
  */
-export async function buildIntradayColumnar(options: { daily: IntradayDaily; bars: BarsSource; window?: IntradayWindow; n?: number; manifestSha256?: string; ranges?: Array<{ calendarFrom: string; calendarTo: string }> }): Promise<IntradayColumnar> {
+export async function buildIntradayColumnar(options: { daily: IntradayDaily; bars: BarsSource; window?: IntradayWindow; n?: number; manifestSha256?: string; ranges?: Array<{ calendarFrom: string; calendarTo: string }>; fullUnion?: boolean }): Promise<IntradayColumnar> {
   const w = assertIntradayWindow(options.window ?? DEFAULT_INTRADAY_WINDOW);
   const n = options.n ?? UNIVERSE_SIZE;
   const { daily } = options;
@@ -426,13 +510,16 @@ export async function buildIntradayColumnar(options: { daily: IntradayDaily; bar
     });
   });
   const union = new Set(universes.flatMap((u) => u.ids));
+  // Decode only the (range, name) pairs the cache can read (a two-phase PIT sync leaves the rest unsynced).
+  // `fullUnion` is the reference mode (every union name in every range) used to prove byte parity in tests.
+  const needs = options.fullUnion ? undefined : pitRangeNeeds(universes, daily.sessions, ranges);
   const history = new Map<string, Map<string, Float32Array>>(); // id -> date -> per-bar volume
   let barsDecoded = 0;
   let validBars = 0;
   for (const [ri, r] of ranges.entries()) {
     const wanted = new Set(daily.sessions.filter((d) => d >= r.calendarFrom && d <= r.calendarTo && d <= w.to));
     for (const d of wanted) assertIntradayDevDate(d, "range-session");
-    const got = await options.bars(ri, union, wanted);
+    const got = await options.bars(ri, needs ? needs[ri]! : union, wanted);
     for (const [id, days] of got) {
       let h = history.get(id);
       if (!h) history.set(id, (h = new Map()));
