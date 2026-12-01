@@ -10,7 +10,7 @@
  * Offline only: no network, no provider, no live bucket, and no tickers/symbols stored.
  */
 import { createHash } from "node:crypto";
-import { closeSync, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { closeSync, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stableJson } from "./append-only-log";
@@ -285,6 +285,13 @@ export function extractDevCacheSession(
   };
 }
 
+export interface DevCacheAggregates {
+  devCacheVersion: 3;
+  tickerDateCollisions: { collidingTickerDates: number; excludedSecurityDates: number; excludedBars: number };
+  inactiveBarCount: number;
+  sessionCount: number;
+}
+
 export async function buildDevFeatureCache(options: {
   dataRoot: string;
   outFile: string;
@@ -292,7 +299,7 @@ export async function buildDevFeatureCache(options: {
   heldOutStart?: string;
   minBars?: number;
   repoRoot?: string;
-}): Promise<DevCacheMeta> {
+}): Promise<{ meta: DevCacheMeta; aggregates: DevCacheAggregates }> {
   const from = dateArg(options.from ?? "2025-03-03");
   const heldOutStart = dateArg(options.heldOutStart ?? DEFAULT_HELDOUT_START);
   if (heldOutStart > DEFAULT_HELDOUT_START) {
@@ -304,17 +311,24 @@ export async function buildDevFeatureCache(options: {
   assertOutOutsideRepo(options.outFile, options.repoRoot ?? REPO_TOP);
 
   const manifest = computeDevDataManifest(options.dataRoot, from, heldOutStart);
-  const { history, master, actions } = await loadResearchData(options.dataRoot, from, heldOutStart, minBars);
+  const { history, master, actions, tickerDateCollisions, inactiveBarCount } = await loadResearchData(options.dataRoot, from, heldOutStart, minBars);
   for (const s of history.sessions) assertBeforeHeldOut(s, heldOutStart, "loaded-session");
   const splitDates = splitDatesById(actions);
   const indexes = history.sessions.map((d, i) => [d, i] as const).filter(([d]) => d >= from);
   const sessions: DevCacheSession[] = [];
-  for (const [k, [, i]] of indexes.entries()) {
+  for (const [k, [d, i]] of indexes.entries()) {
     const got = extractDevCacheSession(master, history, i, heldOutStart, { splitActions: actions }, splitDates);
-    if (got) sessions.push(got);
+    // Trailing dates without an exit stay as empty placeholders so fold construction matches the harness.
+    sessions.push(got ?? { sessionDate: d, entryDate: d, exitDate: d, universeSize: 0, universeMean: 0, candidates: [] });
     if (k % 25 === 0) console.log(`dev-cache progress ${k + 1}/${indexes.length}; aggregate only`);
   }
   const meta: DevCacheMeta = { kind: "dev-cache-meta", version: 3, from, heldOutStart, sessionCount: sessions.length, manifest };
+  const aggregates: DevCacheAggregates = {
+    devCacheVersion: 3,
+    tickerDateCollisions,
+    inactiveBarCount,
+    sessionCount: sessions.length,
+  };
   mkdirSync(dirname(options.outFile), { recursive: true });
   await new Promise<void>((resolveWrite, rejectWrite) => {
     const stream = createWriteStream(options.outFile, { encoding: "utf8" });
@@ -324,7 +338,8 @@ export async function buildDevFeatureCache(options: {
     for (const s of sessions) stream.write(`${JSON.stringify({ kind: "session", ...s })}\n`);
     stream.end();
   });
-  return meta;
+  writeFileSync(`${options.outFile}.aggregates.json`, `${JSON.stringify(aggregates)}\n`);
+  return { meta, aggregates };
 }
 
 export function readDevFeatureCache(
@@ -378,7 +393,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (v === undefined || v.startsWith("--")) throw new Error(`MISSING_ARG:${k}`);
     return v;
   };
-  const meta = await buildDevFeatureCache({
+  const { meta } = await buildDevFeatureCache({
     dataRoot: get("data"),
     outFile: get("out"),
     from: get("from", "2025-03-03"),

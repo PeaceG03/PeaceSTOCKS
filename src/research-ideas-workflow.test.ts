@@ -31,6 +31,7 @@ test("research-ideas.yml workflow wiring: manual-only, main-only, site env, read
   assert.match(yml, /src\/research-r2-sync\.ts/u);
   assert.match(yml, /src\/research-ideas-cli\.ts/u);
   assert.match(yml, /src\/research-ideas-artifact\.ts/u);
+  assert.match(yml, /src\/research-dev-cache\.ts/u);
   assert.doesNotMatch(yml, /holdout-eval/u);
   assert.doesNotMatch(yml, /\bunseal\b/u);
   assert.doesNotMatch(yml, /research-harness-cli/u);
@@ -43,15 +44,22 @@ test("research-ideas.yml workflow wiring: manual-only, main-only, site env, read
   assert.doesNotMatch(yml, /continue-on-error:.*research/u);
 
   const syncStart = yml.indexOf("- name: Sync research data from R2");
+  const cacheStart = yml.indexOf("- name: Build development feature cache (v3)");
   const ideasStart = yml.indexOf("- name: Run development ideas");
   const summaryStart = yml.indexOf("- name: Write aggregate ideas summary");
-  assert.ok(syncStart > 0 && ideasStart > syncStart && summaryStart > ideasStart);
-  const syncStep = yml.slice(syncStart, ideasStart);
+  assert.ok(syncStart > 0 && cacheStart > syncStart && ideasStart > cacheStart && summaryStart > ideasStart);
+  const syncStep = yml.slice(syncStart, cacheStart);
+  const cacheStep = yml.slice(cacheStart, ideasStart);
   const ideasStep = yml.slice(ideasStart, summaryStart);
   assert.match(syncStep, /PEACESTOCKS_R2_READ_ACCESS_KEY_ID/u);
   assert.match(syncStep, /trim-step-env\.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY --/u);
+  assert.doesNotMatch(cacheStep, /PEACESTOCKS_R2_|MASSIVE_|CLOUDFLARE_/u);
+  assert.match(cacheStep, /research-dev-cache\.ts/u);
+  assert.match(cacheStep, /--heldout-from 2026-08-27/u);
+  assert.match(cacheStep, /RUNNER_TEMP\/dev-cache/u);
   assert.doesNotMatch(ideasStep, /PEACESTOCKS_R2_|MASSIVE_|CLOUDFLARE_/u);
   assert.match(ideasStep, /research-ideas-cli\.ts ideas/u);
+  assert.match(ideasStep, /--cache "\$RUNNER_TEMP\/dev-cache\/features\.jsonl"/u);
   assert.doesNotMatch(ideasStep, /holdout-eval|unseal/u);
 
   for (const line of yml.split("\n")) {
@@ -59,6 +67,7 @@ test("research-ideas.yml workflow wiring: manual-only, main-only, site env, read
   }
 
   const summaryStep = yml.slice(summaryStart);
+  assert.doesNotMatch(cacheStep, /\bticker\b/iu);
   assert.doesNotMatch(ideasStep, /\bticker\b/iu);
   assert.doesNotMatch(summaryStep, /\bticker\b/iu);
 });

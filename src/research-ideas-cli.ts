@@ -1,11 +1,18 @@
 /** Offline only. Evaluates the 13 pre-registered ideas on the development window. No provider, object store, network, or credentials. */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { AppendOnlyLog, gitCommittedHead } from "./append-only-log";
-import { extractDevCacheSession, type DevCacheSession } from "./research-dev-cache";
+import {
+  buildDevFeatureCache,
+  computeDevDataManifest,
+  readDevFeatureCache,
+  type DevCacheAggregates,
+  type DevCacheSession,
+} from "./research-dev-cache";
 import { dateArg, loadResearchData, researchDataWarning, RESEARCH_LEDGER_DIR, type ResearchMainDeps } from "./research-harness-cli";
-import { splitDatesById } from "./research-harness-data";
 import { HeldOutSeal, walkForwardFolds, type FoldConfig } from "./research-folds";
 import { ideaListsForSessions, PREREGISTERED_IDEA_IDS, type IdeaSpec } from "./research-idea-scores";
 import { deriveScannerLabel, SCANNER_LABEL_IS_DERIVED } from "./research-scanner-label";
@@ -30,6 +37,13 @@ export interface PreregistrationFile {
 }
 
 export const PREREGISTRATION_CONFIG_PATH = new URL("../config/research-preregistration-v1.json", import.meta.url);
+export const PREREGISTER_UNVERIFIED = "PREREGISTER_UNVERIFIED";
+export const REQUIRED_BASELINE_VARIANTS = 15;
+export const REQUIRED_CANDIDATE_COUNT = 13;
+export const REQUIRED_HOLM_FAMILY_SIZE = 28;
+const DROPPED_IDEA_IDS = ["low_vol_mom_quality_top30", "regime_vol_scaled_mom_top20", "regime_rev_vs_mom_top20"] as const;
+const REPO_TOP = fileURLToPath(new URL("..", import.meta.url));
+const fileSha256 = (path: string): string => createHash("sha256").update(readFileSync(path)).digest("hex");
 
 export function loadPreregisteredIdeaSpecs(raw?: string): IdeaSpec[] {
   const doc = JSON.parse(raw ?? readFileSync(PREREGISTRATION_CONFIG_PATH, "utf8")) as PreregistrationFile;
@@ -46,6 +60,103 @@ export function loadPreregisteredIdeaSpecs(raw?: string): IdeaSpec[] {
   return specs;
 }
 
+export interface VerifiedPreregistration {
+  preregistrationHead: string;
+  holmFamilySize: 28;
+  baselineVariantsCount: 15;
+  candidateCount: 13;
+}
+
+interface PreregisterEntry {
+  type?: string;
+  baselineVariantsCount?: number;
+  candidateCount?: number;
+  holmFamilySize?: number;
+  candidateIds?: string[];
+  configPath?: string;
+  configSha256?: string;
+  docPath?: string;
+  docSha256?: string;
+}
+
+/**
+ * Confirms the committed post-backfill PREREGISTER (m=28) before any prices are opened
+ * or any idea is registered/evaluated. Anchored to gitCommittedHead so a tampered or
+ * uncommitted rewrite of the log fails closed. In a temp test ledger the anchor is
+ * undefined (the file is not in git) and the on-disk head file still guards the chain.
+ */
+export function verifyCommittedPreregistration(
+  ledgerDir: string,
+  options: { repoRoot?: string } = {},
+): VerifiedPreregistration {
+  const path = join(ledgerDir, "preregistration.jsonl");
+  if (!existsSync(path)) throw new Error(`${PREREGISTER_UNVERIFIED}:missing-log`);
+  const log = new AppendOnlyLog<PreregisterEntry>(path, undefined, { anchor: () => gitCommittedHead(path) });
+  const lines = log.read();
+  const entries = lines.map((line) => line.entry);
+  if (!entries.some((entry) => entry.type === "PEEK_DISCLOSURE")) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:peek-disclosure`);
+  }
+  const preregLines = lines.filter((line) => line.entry.type === "PREREGISTER");
+  const latest = preregLines.at(-1);
+  if (!latest) throw new Error(`${PREREGISTER_UNVERIFIED}:preregister`);
+  const entry = latest.entry;
+  if (entry.baselineVariantsCount !== REQUIRED_BASELINE_VARIANTS) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:baseline-variants:${String(entry.baselineVariantsCount)}`);
+  }
+  if (entry.candidateCount !== REQUIRED_CANDIDATE_COUNT) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:candidate-count:${String(entry.candidateCount)}`);
+  }
+  const implied = (entry.baselineVariantsCount ?? 0) + (entry.candidateCount ?? 0);
+  const holm = entry.holmFamilySize ?? implied;
+  if (holm !== REQUIRED_HOLM_FAMILY_SIZE) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:holm-family-size:${String(holm)}`);
+  }
+  const ids = entry.candidateIds ?? [];
+  if (ids.length !== PREREGISTERED_IDEA_IDS.length || ids.some((id, i) => id !== PREREGISTERED_IDEA_IDS[i])) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:candidate-ids`);
+  }
+  for (const dropped of DROPPED_IDEA_IDS) {
+    if (ids.includes(dropped)) throw new Error(`${PREREGISTER_UNVERIFIED}:dropped-idea:${dropped}`);
+  }
+  const repoRoot = options.repoRoot ?? REPO_TOP;
+  if (!entry.configPath || !entry.configSha256 || !entry.docPath || !entry.docSha256) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:missing-sha`);
+  }
+  const configPath = join(repoRoot, entry.configPath);
+  const docPath = join(repoRoot, entry.docPath);
+  if (!existsSync(configPath) || fileSha256(configPath) !== entry.configSha256) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:config-sha256`);
+  }
+  if (!existsSync(docPath) || fileSha256(docPath) !== entry.docSha256) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:doc-sha256`);
+  }
+  return {
+    preregistrationHead: latest.hash,
+    holmFamilySize: REQUIRED_HOLM_FAMILY_SIZE,
+    baselineVariantsCount: REQUIRED_BASELINE_VARIANTS,
+    candidateCount: REQUIRED_CANDIDATE_COUNT,
+  };
+}
+
+export function loadValidatedIdeaDevCache(options: {
+  cachePath: string;
+  dataRoot: string;
+  from: string;
+  heldOutStart: string;
+}): { meta: { version: number; sessionCount: number; heldOutStart: string }; sessions: DevCacheSession[] } {
+  const manifest = computeDevDataManifest(options.dataRoot, options.from, options.heldOutStart);
+  return readDevFeatureCache(options.cachePath, options.heldOutStart, manifest);
+}
+
+function readAggregates(cachePath: string): DevCacheAggregates | undefined {
+  const path = `${cachePath}.aggregates.json`;
+  if (!existsSync(path)) return undefined;
+  const row = JSON.parse(readFileSync(path, "utf8")) as DevCacheAggregates;
+  if (row.devCacheVersion !== 3) throw new Error("DEV_CACHE_INVALID_META");
+  return row;
+}
+
 export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Promise<void> {
   for (const flag of ["--ledger", "--variants", "--seal", "--heldout-log", "--variants-log"])
     if (args.includes(flag)) throw new Error(`LEDGER_IS_PINNED:${flag}`);
@@ -57,6 +168,8 @@ export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Pr
   mkdirSync(out, { recursive: true });
   const ledgerDir = deps.ledgerDir ?? RESEARCH_LEDGER_DIR;
   mkdirSync(ledgerDir, { recursive: true });
+  // Verify the committed m=28 PREREGISTER before opening prices or registering/evaluating.
+  const prereg = verifyCommittedPreregistration(ledgerDir);
   const anchored = (path: string) => ({ anchor: () => gitCommittedHead(path) });
   const sealPath = join(ledgerDir, "heldout.jsonl");
   const variantsPath = join(ledgerDir, "variants.jsonl");
@@ -87,32 +200,49 @@ export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Pr
   console.log(`loading development data before ${heldOut.from}; held-out reserved, not evaluated`);
   const minBars = Number(arg(args, "min-bars", "1000"));
   if (!(Number.isInteger(minBars) && minBars >= 1)) throw new Error("INVALID_MIN_BARS");
-  const { history, master, actions, tickerDateCollisions, inactiveBarCount } = await loadResearchData(root, from, heldOut.from, minBars);
-  console.log(`symbol-date collisions excluded: collidingDates=${tickerDateCollisions.collidingTickerDates} excludedSecurityDates=${tickerDateCollisions.excludedSecurityDates} excludedBars=${tickerDateCollisions.excludedBars}`);
-  const indexes = history.sessions.map((d, i) => [d, i] as const).filter(([d]) => d >= from);
-  if (indexes.length < 3) throw new Error("INSUFFICIENT_DEVELOPMENT_DATA");
-  const splitDates = splitDatesById(actions);
-  const extracted: Array<DevCacheSession | undefined> = [];
-  const dates: string[] = [];
-  for (const [k, [d, i]] of indexes.entries()) {
-    dates.push(d);
-    const got = extractDevCacheSession(master, history, i, heldOut.from, { splitActions: actions }, splitDates);
-    extracted.push(got);
-    if (k % 25 === 0) console.log(`development progress ${k + 1}/${indexes.length}; aggregate only`);
+  const cacheArg = args.includes("--cache") ? arg(args, "cache") : undefined;
+  let cachePath = cacheArg;
+  let aggregates: DevCacheAggregates | undefined;
+  if (!cachePath) {
+    cachePath = join(mkdtempSync(join(tmpdir(), "ideas-dev-cache-")), "features.jsonl");
+    const built = await buildDevFeatureCache({
+      dataRoot: root,
+      outFile: cachePath,
+      from,
+      heldOutStart: heldOut.from,
+      minBars,
+    });
+    aggregates = built.aggregates;
   }
-  const filled = ideaListsForSessions(
-    extracted.map((got, k) => got ?? { sessionDate: dates[k]!, entryDate: dates[k]!, exitDate: dates[k]!, universeSize: 0, universeMean: 0, candidates: [] }),
-    ideas,
-  );
-  // Trailing days without an exit stay as empty placeholders so fold construction matches the baseline.
-  const sessions = filled.map((session, k) => (extracted[k] ? session : { sessionDate: dates[k]!, universeSize: 0, universeMean: 0, lists: {} }));
+  const loaded = loadValidatedIdeaDevCache({ cachePath, dataRoot: root, from, heldOutStart: heldOut.from });
+  if (loaded.meta.version !== 3) throw new Error("DEV_CACHE_INVALID_META");
+  aggregates = aggregates ?? readAggregates(cachePath);
+  if (!aggregates) {
+    const loadedRaw = await loadResearchData(root, from, heldOut.from, minBars);
+    aggregates = {
+      devCacheVersion: 3,
+      tickerDateCollisions: loadedRaw.tickerDateCollisions,
+      inactiveBarCount: loadedRaw.inactiveBarCount,
+      sessionCount: loaded.sessions.length,
+    };
+  }
+  const { tickerDateCollisions, inactiveBarCount } = aggregates;
+  console.log(`symbol-date collisions excluded: collidingDates=${tickerDateCollisions.collidingTickerDates} excludedSecurityDates=${tickerDateCollisions.excludedSecurityDates} excludedBars=${tickerDateCollisions.excludedBars}`);
+  if (loaded.sessions.length < 3) throw new Error("INSUFFICIENT_DEVELOPMENT_DATA");
+  const sessions = ideaListsForSessions(loaded.sessions, ideas);
   const folds = walkForwardFolds(sessions.length, foldsConfig);
   const preregPool = preregisteredPoolSize(ledgerDir);
+  if (preregPool !== REQUIRED_HOLM_FAMILY_SIZE) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:prereg-pool:${preregPool}`);
+  }
   const log = new AppendOnlyLog<VariantRecord>(variantsPath, undefined, anchored(variantsPath));
   const evaluations = strategies.map((s) => evaluateStrategy(sessions, folds, s, log, preregPool));
   const all = log.entries();
   const family = holmFamily(all, preregPool);
   const { variantsTried, familySize } = family;
+  if (familySize !== REQUIRED_HOLM_FAMILY_SIZE) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:family-size:${familySize}`);
+  }
   const results = evaluations.map((evaluation) => {
     evaluation.variantsTried = variantsTried;
     evaluation.familySize = familySize;
@@ -128,8 +258,15 @@ export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Pr
     contaminationWarning: "Reserved for this harness only. These dates were examined by earlier holdout-eval work; they are NOT a pristine final holdout. A genuinely untouched future period is required before improvement claims.",
     dataWarning: researchDataWarning(inactiveBarCount),
     splitKnowledge: "as-known", revisions: "latest stored revisions (not original publication vintages)",
-    ledger: { dir: ledgerDir === RESEARCH_LEDGER_DIR ? "research-ledger" : "test-ledger", variants: log.read().at(-1)?.hash, variantRecords: all.length },
-    variantsTried, familySize, foldsConfig, folds, tickerDateCollisions, results,
+    ledger: {
+      dir: ledgerDir === RESEARCH_LEDGER_DIR ? "research-ledger" : "test-ledger",
+      variants: log.read().at(-1)?.hash,
+      variantRecords: all.length,
+      preregistration: prereg.preregistrationHead,
+    },
+    variantsTried, familySize, holmFamilySize: prereg.holmFamilySize, preregistrationHead: prereg.preregistrationHead,
+    devCacheVersion: 3 as const,
+    foldsConfig, folds, tickerDateCollisions, results,
   };
   writeFileSync(join(out, "ideas.json"), `${JSON.stringify(report, null, 2)}\n`);
 }
