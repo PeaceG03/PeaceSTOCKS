@@ -15,7 +15,7 @@ it. Outside git the anchor fails open (only the head file guards).
 - `heldout.jsonl`: REGISTER / EVALUATE / RESULT / UNSEAL records of the held-out seal; evaluation
   markers go in `heldout-markers/` and are committed too.
 
-- `preregistration.jsonl`: immutable peek contamination disclosure (`2026-08-27..2026-11-19`) and SHA-256 anchored `PREREGISTER` record for `config/research-preregistration-v1.json` and `docs/RESEARCH_PREREGISTRATION.md` (13 pre-registered ideas; all count in `holmFamily`).
+- `preregistration.jsonl`: immutable peek contamination disclosure (`2026-08-27..2026-11-19`) and SHA-256 anchored `PREREGISTER` records for Round 1 (`config/research-preregistration-v1.json` / `docs/RESEARCH_PREREGISTRATION.md`, 13 ideas, m=28) and Round 2 (`config/research-preregistration-round2.json` / `docs/RESEARCH_PREREGISTRATION_ROUND2.md`, 4 hyst25 sizing/vol-target variants, cumulative Holm m=32).
 
 Seeded from the harness-v1 baseline (2026-11-24, scanner "main@f1605fe7 scanner-config-v0.1"):
 5 variants, 5 registrations, held-out not evaluated.
@@ -33,4 +33,9 @@ a1d3da46, derived scanner label "a1d3da46a192 scanner-v0.1 config-d003c0562045",
 13 variant records and 13 registrations (same sealed held-out window, not evaluated). All 13
 verdicts are NOT_PROVEN (`passedDevCount: 0`). An IDEAS_PROVENANCE entry records the run; the
 latest PREREGISTER remains the m=28 post-backfill record. variants tried = 28. Held-out still not
+evaluated.
+Then a Round 2 PREREGISTER (2026-12-01) adds four long-only sizing / vol-target variants on
+`hysteresis_hold_top25` (`hyst25_invvol`, `hyst25_voltarget_10`, `hyst25_invvol_voltarget_10`,
+`hyst25_invvol_voltarget_12`). baselineVariantsCount is 28 (the already-registered pool) and
+holmFamilySize is 32. No official Round 2 idea results are committed yet; held-out still not
 evaluated.

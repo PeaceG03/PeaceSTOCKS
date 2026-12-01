@@ -16,6 +16,16 @@ import {
   type DevCacheMeta,
   type DevCacheSession,
 } from "./research-dev-cache";
+import {
+  applyRound2Weights,
+  createRound2WeightState,
+  HYST25_ENTER,
+  HYST25_EXIT,
+  HYST25_REBALANCE_RULE,
+  HYST25_SOURCE_ID,
+  isRound2IdeaId,
+  VOLATILITY_FEATURE,
+} from "./research-round2";
 
 export const IDEA_WINSORIZE = 0.01;
 
@@ -273,15 +283,51 @@ export interface IdeaSpec {
  * Only the selected top-N / hysteresis lists are kept; the large `candidates[]`
  * array is not copied. `held` carries previous-day IDs (<= 30 per idea) across calls.
  */
+function hyst25PickedIds(session: DevCacheSession, held: Map<string, Set<string>>): string[] {
+  const ranked = rankScores(scoreIdea(HYST25_SOURCE_ID, session.candidates));
+  const picked = applyHysteresis(ranked, held.get(HYST25_SOURCE_ID) ?? new Set(), HYST25_ENTER, HYST25_EXIT);
+  held.set(HYST25_SOURCE_ID, new Set(picked));
+  return picked;
+}
+
 export function ideaListsForSession(
   session: DevCacheSession,
   ideas: readonly IdeaSpec[],
   held: Map<string, Set<string>>,
 ): HarnessSession {
   const outcomeById = new Map(session.candidates.map((candidate) => [candidate.securityId, candidate.outcome]));
+  const byId = new Map(session.candidates.map((candidate) => [candidate.securityId, candidate]));
   const lists: HarnessSession["lists"] = {};
   if (session.candidates.length) {
+    const needsHyst25 = ideas.some((idea) => idea.id === HYST25_SOURCE_ID || isRound2IdeaId(idea.id));
+    const hyst25 = needsHyst25 ? hyst25PickedIds(session, held) : undefined;
     for (const idea of ideas) {
+      if (isRound2IdeaId(idea.id)) {
+        if (idea.rebalanceRule !== HYST25_REBALANCE_RULE) throw new Error(`INVALID_HYSTERESIS:${idea.rebalanceRule}`);
+        const hysteresis = parseHysteresis(idea.rebalanceRule);
+        if (!hysteresis || hysteresis.enter !== HYST25_ENTER || hysteresis.exit !== HYST25_EXIT) {
+          throw new Error(`INVALID_HYSTERESIS:${idea.rebalanceRule}`);
+        }
+        const picked = hyst25!;
+        lists[idea.id] = {
+          ids: picked,
+          returns: picked.map((id) => outcomeById.get(id) ?? null),
+          vols: picked.map((id) => {
+            const candidate = byId.get(id);
+            return candidate ? featureValue(candidate, VOLATILITY_FEATURE) : null;
+          }),
+        };
+        continue;
+      }
+      if (idea.id === HYST25_SOURCE_ID) {
+        const hysteresis = parseHysteresis(idea.rebalanceRule);
+        if (!hysteresis || hysteresis.enter !== HYST25_ENTER || hysteresis.exit !== HYST25_EXIT) {
+          throw new Error(`INVALID_HYSTERESIS:${idea.rebalanceRule}`);
+        }
+        const picked = hyst25!;
+        lists[idea.id] = { ids: picked, returns: picked.map((id) => outcomeById.get(id) ?? null) };
+        continue;
+      }
       const ranked = rankScores(scoreIdea(idea.id, session.candidates));
       const hysteresis = parseHysteresis(idea.rebalanceRule);
       const picked = hysteresis
@@ -295,6 +341,7 @@ export function ideaListsForSession(
     sessionDate: session.sessionDate,
     universeSize: session.universeSize,
     universeMean: session.universeMean,
+    ...(session.exitDate === undefined ? {} : { exitDate: session.exitDate }),
     ...(session.spy === undefined ? {} : { spy: session.spy }),
     lists,
   };
@@ -309,7 +356,12 @@ export function ideaListsForSessions(
   ideas: readonly IdeaSpec[],
 ): HarnessSession[] {
   const held = new Map<string, Set<string>>(ideas.map((idea) => [idea.id, new Set()]));
-  return sessions.map((session) => ideaListsForSession(session, ideas, held));
+  const round2 = createRound2WeightState();
+  return sessions.map((session) => {
+    const row = ideaListsForSession(session, ideas, held);
+    applyRound2Weights(row, round2);
+    return row;
+  });
 }
 
 /**
@@ -323,9 +375,12 @@ export async function ideaListsFromDevFeatureCache(
   ideas: readonly IdeaSpec[],
 ): Promise<{ meta: DevCacheMeta; sessions: HarnessSession[] }> {
   const held = new Map<string, Set<string>>(ideas.map((idea) => [idea.id, new Set()]));
+  const round2 = createRound2WeightState();
   const sessions: HarnessSession[] = [];
   const meta = await streamDevFeatureCache(cachePath, expectedHeldOutStart, expectedManifest, (session) => {
-    sessions.push(ideaListsForSession(session, ideas, held));
+    const row = ideaListsForSession(session, ideas, held);
+    applyRound2Weights(row, round2);
+    sessions.push(row);
   });
   return { meta, sessions };
 }

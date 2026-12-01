@@ -1,8 +1,9 @@
 name: Research ideas (read-only)
-# Manual-only read-only development evaluation of the 13 pre-registered ideas. Syncs research inputs from R2 with ReadOnlyR2Client
-# (never write keys, never writes to R2, never calls Massive), then runs the 13 preregistered ideas on the
-# development window before the sealed held-out window. Emits and uploads aggregate counts only (zero
-# tickers, security IDs, FIGIs, or prices). Cannot invoke the sealed-window evaluator.
+# Manual-only read-only development evaluation of the pre-registered ideas. Syncs research inputs from R2 with ReadOnlyR2Client
+# (never write keys, never writes to R2, never calls Massive), then runs Round 2 (4 hyst25 sizing/vol-target
+# variants, cumulative Holm m=32) on the development window before the sealed held-out window. Emits and
+# uploads aggregate counts only (zero tickers, security IDs, FIGIs, or prices). Cannot invoke the sealed-window evaluator.
+# Pass --round 1 to reproduce the original 13-idea m=28 evaluation.
 on:
   workflow_dispatch:
 permissions:
@@ -85,6 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           pnpm -s exec tsx src/research-ideas-cli.ts ideas \
+            --round 2 \
             --data "$RUNNER_TEMP/research-data" \
             --cache "$RUNNER_TEMP/dev-cache/features.jsonl" \
             --out "$RUNNER_TEMP/research-out" \

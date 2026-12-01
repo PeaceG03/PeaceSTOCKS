@@ -82,6 +82,7 @@ export interface PreregistrationLedgerEntry {
   baselineVariantsCount?: number;
   candidateIds?: string[];
   candidateCount?: number;
+  holmFamilySize?: number;
 }
 
 /**
@@ -94,11 +95,17 @@ export function preregisteredPoolSize(ledgerDir: string): number {
   const entries = new AppendOnlyLog<PreregistrationLedgerEntry>(path, undefined, { anchor: () => gitCommittedHead(path) }).entries();
   let baseline = 0;
   const ids = new Set<string>();
+  let holm = 0;
   for (const e of entries) {
     if (e.type !== "PREREGISTER") continue;
     if (typeof e.baselineVariantsCount === "number" && e.baselineVariantsCount > baseline) baseline = e.baselineVariantsCount;
     for (const id of e.candidateIds ?? []) ids.add(id);
+    if (typeof e.holmFamilySize === "number" && e.holmFamilySize > holm) holm = e.holmFamilySize;
   }
+  // Once a PREREGISTER pins holmFamilySize, that (the max across records) is the
+  // cumulative family. Do not add baseline + union(ids) on top of a baseline that
+  // already includes earlier ideas (Round 2: baseline 28 + 4 new ids, m = 32).
+  if (holm > 0) return holm;
   return baseline + ids.size;
 }
 
