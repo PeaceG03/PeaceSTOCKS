@@ -31,7 +31,7 @@ import { walkForwardFolds, type Fold, type FoldConfig } from "../research-folds"
 import { isCompletedPortfolioReturn, volTargetScale } from "../research-round2";
 import { seriesMetrics, type SeriesMetrics } from "../research-stats";
 import type { ColumnarDevData } from "./columnar";
-import { assertDevDate, assertEngineCost, TRADING_DAYS_PER_YEAR, VOL_FLOOR_ANNUALIZED } from "./constants";
+import { assertEngineCost, TRADING_DAYS_PER_YEAR, VOL_FLOOR_ANNUALIZED, zoneDateGuard } from "./constants";
 import { canonicalizeSpec, VOL_FEATURE, type SignalTerm, type StrategySpec } from "./spec";
 
 export const WINSORIZE = 0.01;
@@ -186,6 +186,8 @@ export function decideWeights(data: ColumnarDevData, raw: StrategySpec, cache = 
   const q = spec.eligibility.maxVolQuantile;
   const target = spec.weighting.volTargetAnnualized;
   const history: Array<{ sessionDate: string; exitDate: string; gross: number }> = [];
+  // Zone firewall on every session: dev data must be < 2026-08-27, forward data > 2026-11-20.
+  const assertZoneDate = zoneDateGuard(data.zone);
 
   const drift = cadence > 1;
   const entryOff = new Int32Array(data.sessionCount + 1);
@@ -205,8 +207,8 @@ export function decideWeights(data: ColumnarDevData, raw: StrategySpec, cache = 
     const lo = off[t]!;
     const hi = off[t + 1]!;
     const date = data.dates[t]!;
-    assertDevDate(date, "evaluate-session");
-    assertDevDate(data.exitDates[t]!, "evaluate-exit");
+    assertZoneDate(date, "evaluate-session");
+    assertZoneDate(data.exitDates[t]!, "evaluate-exit");
     if (hi === lo) continue; // no candidates (placeholder / gap): nothing held, carry & held state unchanged
     for (let r = lo; r < hi; r += 1) rowOf[data.securityIdx[r]!] = r;
 
@@ -524,6 +526,7 @@ export function evaluateSpec(
 ): SpecEvaluation {
   const bps = assertEngineCost(options.costBpsPerSide);
   if (data.devCacheVersion !== 3) throw new Error("AUTORESEARCH_DEV_CACHE:version");
+  if (data.zone !== "dev") throw new Error(`AUTORESEARCH_ZONE:evaluate-spec-dev-only:${String(data.zone)}`);
   const foldList: Fold[] = walkForwardFolds(data.sessionCount, options.folds ?? DEFAULT_FOLDS);
   const decisions = decideWeights(data, spec, options.cache ?? new TransformCache(data));
   const folds: FoldEvaluation[] = [];

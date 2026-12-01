@@ -199,16 +199,68 @@ verifies the chain, head, monotonic counters, statuses, `heldOutEvaluated`, cost
 `strategyHash`, aggregate-only content, the promotion rule, and that `origin/main`'s
 `trials.jsonl` / `promoted.jsonl` are byte-for-byte prefixes of the branch's files.
 
-## 7. Roadmap: PR #153
+## 7. PR #153: runner, Zone 2 forward paper-tracker, bars-only catch-up
 
-- `.github/workflows/autoresearch.yml`: standalone, read-only data, budget-capped run of
-  `src/autoresearch-cli.ts`, uploads the aggregate-only report, commits nothing without review.
-- `promoted.jsonl` verifier (already enforced in CI by this PR): `promotedAt` must be strict ISO-8601
-  (`YYYY-MM-DDTHH:mm:ss(.sss)?Z` or an exact `YYYY-MM-DD`, real calendar dates, no trailing junk);
-  `firstScoredSessionDate` an exact real `YYYY-MM-DD`; every entry passes the aggregate-only assertion;
-  a `strategyHash` can be promoted at most once.
-- Zone 2 forward paper-tracker: freezes a Champion into `promoted.jsonl` **before** its first scored
-  session (`promotedAt < firstScoredSessionDate`, after `2026-11-20`) and scores it on new days only.
-- Bars-only daily catch-up workflow: collects daily bars from Nov 25 onward; no scanner alerts, no
-  trading, no broker.
-- Both workflows are `workflow_dispatch`-only until Peace explicitly approves any schedule.
+All three workflows are `workflow_dispatch`-only (no `schedule:`; `health.yml` stays the only scheduled
+workflow). None of them holds write permissions (`contents: read`), none commits or pushes, none touches
+the holdout, a broker, or alert/publish steps. `promoted.jsonl` is still written only by a reviewed
+commit.
+
+### 7.1 `autoresearch.yml` (Zone 1 loop runner)
+
+Dispatch-only, `environment: site`, `contents: read`. Syncs dev data through the read-only R2 client
+(`ReadOnlyR2Client`), builds the dev cache (key = data-manifest SHA + code hash,
+`src/autoresearch-dev-cache-key.ts`), runs `src/autoresearch-cli.ts` with a trial and time budget, and
+uploads the aggregate-only report after `src/autoresearch-artifact-check.ts` (no per-security data, no
+`PROVEN`, `heldOutEvaluated: false`). `cost_bps` below the 10 bps/side floor fails the job before any
+work, in addition to the engine's `assertEngineCost`. Trials are appended to a ledger inside the runner
+only; nothing is committed.
+
+### 7.2 Zone 2 forward paper-tracker
+
+- Data: `src/autoresearch/forward-data.ts` syncs bars read-only, keeps only sessions `> 2026-11-20`
+  (`assertForwardDate` on write and read, run before any skip), builds the forward feature cache
+  outside the repo (`assertOutsideRepo`).
+- Zone separation: `ColumnarDevData.zone` is `dev | forward`; `evaluateSpec` and `runAutoresearchLoop`
+  throw `AUTORESEARCH_ZONE:*` for forward data, and dev columns refuse forward dates.
+- Promotion: `AutoresearchLedger.promote()` appends a hash-chained line carrying the frozen `spec`,
+  `sourceTrialHash`, a clock-stamped `promotedAt` and `firstScoredSessionDate`. **Schema extension vs.
+  #152:** promoted lines now include `spec` and `sourceTrialHash`; the verifier checks the spec hash,
+  spec validity, and that the source trial exists with that hash (the committed `promoted.jsonl` is
+  empty, so there is no migration). Everything #152 enforces is kept: strict ISO-8601, aggregate-only,
+  one promotion per `strategyHash`.
+- Anti-retroactive rule: `promotedAt` date `< firstScoredSessionDate`; `firstScoredSessionDate >
+  2026-11-20`; with `--require-committed` the `git blame --first-parent --line-porcelain` commit day
+  of the line (the merge or squash that landed it on `main`, not an earlier feature-branch commit)
+  must also be `< firstScoredSessionDate` (uncommitted lines are refused; a shallow repository is
+  refused before blame). This git commit-day check runs under `--require-committed` at forward-track
+  time (`autoresearch-forward.yml`); it is not run inside `tests.yml`. The ledger verifier and
+  `assertForwardChampion` still check `promotedAt` and the post-holdout bound independently of git.
+- Scoring: the same `decideWeights`/`simulateRange` engine as Zone 1, so the #152 B1 honest weight drift
+  on 5d/10d cadences, canonicalized signal-term hashing, and spec bounds (including `topK *
+  maxSingleWeight >= 1`) apply unchanged; cost floor 10 bps/side on full weight-change turnover; the
+  Champion starts flat on its first scored day.
+- Gates / statuses: `FORWARD_TRACKING_INSUFFICIENT_DAYS` (< 63 scored sessions) |
+  `FORWARD_TRACKING_FAIL` | `FORWARD_TRACKING_CANDIDATE`; the CANDIDATE gates are the Zone 1 judge gates
+  (DD <= 15% and <= 1.25x SPY, active fraction >= 0.80, mean holdings >= 10) plus the #152 M1
+  `meanInvestedWeight >= 0.80`, alpha 0.05 after Holm `min(1, rawP * m_promoted)`. Report status is
+  `NO_PROMOTED_CHAMPIONS | FORWARD_TRACKED`. There is no `PROVEN`: real money (Zone 4) still needs
+  Auditor review and Peace's direct yes.
+- CLI: `src/autoresearch-forward-cli.ts` `plan | sync | build-cache | track | promote`;
+  `autoresearch-forward.yml` runs `sync`, `build-cache`, `track --require-committed --bps 10` and
+  uploads the aggregate-only report.
+
+### 7.3 `bars-only-catchup.yml`
+
+Dispatch-only daily-bars catch-up for gap days (from Nov 25 on): `gap-refill.ts --bars-only` refills
+daily bars and verifies with `--check`. It runs with `SCANNER_MANUAL_ONLY: "true"` and
+`SCANNER_AUTO_CHAIN: "false"`, has no scanner, alert, publish, or dispatch steps, and never files the
+health check-in. No scheduling without Peace's explicit approval.
+
+### 7.4 Tests
+
+`src/autoresearch/forward-tracker.test.ts`, `runner-tools.test.ts`, `src/autoresearch-workflows.test.ts`
+and the updated workflow policy tests (`workflow-schedule-policy`, `workflow-secrets-environment`,
+`site-deploy-workflow`) cover the above, including drift, M1, anti-retroactive, post-holdout, zone
+firewall, cost floor, and workflow policy guards. The mutation script and log are in the build log
+folder.

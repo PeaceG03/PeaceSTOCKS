@@ -17,6 +17,10 @@ export const TRADING_DAYS_PER_YEAR = 252;
 export const AUTORESEARCH_REFUSED_HOLDOUT = "AUTORESEARCH_REFUSED_HOLDOUT";
 export const AUTORESEARCH_COST_FLOOR = "AUTORESEARCH_COST_FLOOR";
 export const AUTORESEARCH_DEV_CACHE = "AUTORESEARCH_DEV_CACHE";
+export const AUTORESEARCH_FORWARD_REFUSED_HOLDOUT = "AUTORESEARCH_FORWARD_REFUSED_HOLDOUT";
+
+/** Data zones: Zone 1 in-loop dev search (strictly before the holdout) or Zone 2 forward days (strictly after it). */
+export type DataZone = "dev" | "forward";
 
 /** Throws unless `date` is strictly before the sealed holdout. */
 export function assertDevDate(date: string, role: string): void {
@@ -30,4 +34,20 @@ export function assertEngineCost(bps: number): number {
     throw new Error(`${AUTORESEARCH_COST_FLOOR}:${String(bps)}<${MIN_COST_BPS_PER_SIDE}`);
   }
   return bps;
+}
+
+/**
+ * Zone 2: throws unless `date` is a valid ISO date strictly AFTER the sealed holdout end
+ * (`> 2026-11-20`). A forward session, entry, or exit can therefore never be a holdout day.
+ */
+export function assertForwardDate(date: string, role: string): void {
+  if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(date)) throw new Error(`${AUTORESEARCH_FORWARD_REFUSED_HOLDOUT}:${role}:invalid-date`);
+  if (!(date > HOLDOUT_END)) throw new Error(`${AUTORESEARCH_FORWARD_REFUSED_HOLDOUT}:${role}:${date}<=${HOLDOUT_END}`);
+}
+
+/** The date guard for a data zone (dev: `< 2026-08-27`; forward: `> 2026-11-20`). Neither admits a holdout day. */
+export function zoneDateGuard(zone: DataZone): (date: string, role: string) => void {
+  if (zone === "dev") return assertDevDate;
+  if (zone === "forward") return assertForwardDate;
+  throw new Error(`AUTORESEARCH_ZONE:${String(zone)}`);
 }

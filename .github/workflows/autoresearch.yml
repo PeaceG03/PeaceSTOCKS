@@ -1,0 +1,172 @@
+name: Autoresearch loop (read-only, dev-only)
+# Manual-only standalone Zone 1 autoresearch run (docs/AUTORESEARCH_DESIGN.md). Syncs development months from R2 with
+# ReadOnlyR2Client (read keys only, never writes to R2, never calls Massive), restores or builds the DevCacheMeta v3
+# feature cache (keyed on the dev cache version, the synced-data manifest, and the code hash), then runs a
+# budget-capped deterministic loop on a temporary copy of autoresearch-ledger/. Never pushes to git, never touches
+# dates on or after 2026-08-27, and cannot invoke the sealed-window evaluator. Uploads an aggregate-only report
+# (summary.json + the run's new trial lines) for review; committing those lines is a separate reviewed PR.
+on:
+  workflow_dispatch:
+    inputs:
+      max_trials:
+        description: "Maximum trials this run (budget cap)"
+        required: false
+        default: "20"
+      max_seconds:
+        description: "Maximum seconds of trial evaluation this run (budget cap)"
+        required: false
+        default: "600"
+      seed:
+        description: "Mutation seed (deterministic and resumable)"
+        required: false
+        default: "1"
+      cost_bps:
+        description: "Cost per side in bps (refused below 10)"
+        required: false
+        default: "10"
+permissions:
+  contents: read
+concurrency:
+  group: autoresearch
+  cancel-in-progress: false
+jobs:
+  autoresearch:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Validate budget inputs (cost floor 10 bps per side)
+        env:
+          MAX_TRIALS: ${{ inputs.max_trials }}
+          MAX_SECONDS: ${{ inputs.max_seconds }}
+          SEED: ${{ inputs.seed }}
+          COST_BPS: ${{ inputs.cost_bps }}
+        run: |
+          set -euo pipefail
+          for v in "$MAX_TRIALS" "$MAX_SECONDS" "$SEED" "$COST_BPS"; do
+            if ! [[ "$v" =~ ^[0-9]{1,6}$ ]]; then echo "::error::inputs must be plain integers"; exit 1; fi
+          done
+          if [ "$COST_BPS" -lt 10 ]; then echo "::error::cost_bps below the 10 bps/side floor"; exit 1; fi
+          if [ "$MAX_TRIALS" -gt 500 ] || [ "$MAX_SECONDS" -gt 10800 ]; then echo "::error::budget above the per-run cap"; exit 1; fi
+      - name: Restore pinned zstd 1.5.7
+        id: zstd-cache
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zstd-1.5.7
+          key: zstd-1.5.7-eb33e51f49a15e02-${{ runner.os }}-ubuntu-24.04
+      - name: Build pinned zstd 1.5.7
+        if: ${{ steps.zstd-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+          echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-1.5.7.tar.gz" | sha256sum -c -
+          tar xzf zstd-1.5.7.tar.gz
+          make -C zstd-1.5.7 -j"$(nproc)" zstd-release
+          install -D -m 0755 zstd-1.5.7/programs/zstd ~/.local/zstd-1.5.7/bin/zstd
+      - name: Use pinned zstd 1.5.7
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ~/.local/zstd-1.5.7/bin/zstd --version | grep -F ' v1.5.7,'
+          echo "$HOME/.local/zstd-1.5.7/bin" >> "$GITHUB_PATH"
+      - name: Committed autoresearch ledger is valid
+        run: pnpm -s exec tsx src/autoresearch-ledger-check.ts HEAD
+      - name: Required read-only R2 secrets present (names only)
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          missing=0
+          for name in PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY; do
+            if [ -z "${!name}" ]; then echo "::error::missing secret: $name"; missing=1; fi
+          done
+          exit "$missing"
+      - name: Sync development data from R2
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/trim-step-env.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \
+            pnpm -s exec tsx src/research-r2-sync.ts --out "$RUNNER_TEMP/research-data" --from 2025-03-03 --heldout-from 2026-08-27
+      - name: Dev cache key (data manifest)
+        id: devkey
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-dev-cache-key.ts --data "$RUNNER_TEMP/research-data" --from 2025-03-03 --github-output
+      - name: Restore development feature cache (v3)
+        id: devcache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dev-cache
+          key: autoresearch-devcache-v3-${{ steps.devkey.outputs.manifest_sha256 }}-${{ hashFiles('src/**/*.ts', 'pnpm-lock.yaml') }}
+      - name: Build development feature cache (v3)
+        if: ${{ steps.devcache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dev-cache"
+          pnpm -s exec tsx src/research-dev-cache.ts \
+            --data "$RUNNER_TEMP/research-data" \
+            --out "$RUNNER_TEMP/dev-cache/features.jsonl" \
+            --from 2025-03-03 \
+            --heldout-from 2026-08-27
+      - name: Run autoresearch loop (dev-only, budget-capped)
+        env:
+          MAX_TRIALS: ${{ inputs.max_trials }}
+          MAX_SECONDS: ${{ inputs.max_seconds }}
+          SEED: ${{ inputs.seed }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          MANIFEST_SHA256: ${{ steps.devkey.outputs.manifest_sha256 }}
+          RUN_ID: gha-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cp -R autoresearch-ledger "$RUNNER_TEMP/autoresearch-ledger"
+          mkdir -p autoresearch-report
+          pnpm -s exec tsx src/autoresearch-cli.ts \
+            --dev-cache "$RUNNER_TEMP/dev-cache/features.jsonl" \
+            --manifest-sha256 "$MANIFEST_SHA256" \
+            --ledger-dir "$RUNNER_TEMP/autoresearch-ledger" \
+            --out autoresearch-report/summary.json \
+            --seed "$SEED" \
+            --max-trials "$MAX_TRIALS" \
+            --max-seconds "$MAX_SECONDS" \
+            --bps "$COST_BPS" \
+            --run-id "$RUN_ID"
+      - name: Verify run ledger and extract new trial lines
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-ledger-check.ts HEAD --ledger-dir "$RUNNER_TEMP/autoresearch-ledger"
+          committed="$(wc -c < autoresearch-ledger/trials.jsonl)"
+          tail -c +"$((committed + 1))" "$RUNNER_TEMP/autoresearch-ledger/trials.jsonl" > autoresearch-report/new-trials.jsonl
+          echo "new trial lines: $(wc -l < autoresearch-report/new-trials.jsonl)"
+      - name: Aggregate-only artifact check
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-artifact-check.ts autoresearch-report/summary.json autoresearch-report/new-trials.jsonl
+      - name: Upload aggregate autoresearch report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoresearch-report
+          path: autoresearch-report/
+          if-no-files-found: error
+          retention-days: 30

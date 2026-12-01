@@ -4,12 +4,14 @@
  * the promoted.jsonl anti-retroactive rule, and append-only against the base branch (the base's
  * file must be a byte-for-byte prefix of the work tree's). Read-only git with an argv array.
  * Usage (tests.yml): tsx src/autoresearch-ledger-check.ts origin/main
+ * Usage (autoresearch.yml): tsx src/autoresearch-ledger-check.ts HEAD --ledger-dir "$RUNNER_TEMP/autoresearch-ledger"
+ *   (verifies a run's working copy of the ledger, and that the committed files are byte prefixes of it).
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PROMOTED_FILE, TRIALS_FILE, verifyPromotedText, verifyTrialsText } from "./autoresearch/ledger";
+import { assertAutoresearchLedgerDir, PROMOTED_FILE, TRIALS_FILE, verifyPromotedText, verifyTrialsText } from "./autoresearch/ledger";
 
 export const AUTORESEARCH_LEDGER_REL = "autoresearch-ledger";
 export const AUTORESEARCH_BASE_REF_MISSING = "AUTORESEARCH_BASE_REF_MISSING";
@@ -31,8 +33,9 @@ export function autoresearchCheckBase(top: string, baseRef: string): string {
 }
 
 /** Problems with the work tree's autoresearch ledger (empty = valid and append-only vs base). */
-export function autoresearchLedgerProblems(top: string, base?: string): string[] {
-  const dir = join(top, AUTORESEARCH_LEDGER_REL);
+export function autoresearchLedgerProblems(top: string, base?: string, ledgerDir?: string): string[] {
+  const dir = ledgerDir === undefined ? join(top, AUTORESEARCH_LEDGER_REL) : resolve(ledgerDir);
+  assertAutoresearchLedgerDir(dir, top);
   const problems: string[] = [];
   const read = (f: string): string => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8") : "");
   const trialsText = read(TRIALS_FILE);
@@ -64,10 +67,15 @@ export function autoresearchLedgerProblems(top: string, base?: string): string[]
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const baseRef = process.argv[2] ?? "origin/main";
+  const argv = process.argv.slice(2);
+  const at = argv.indexOf("--ledger-dir");
+  const ledgerDir = at >= 0 ? argv[at + 1] : undefined;
+  if (at >= 0 && (!ledgerDir || ledgerDir.startsWith("--"))) throw new Error("MISSING_ARG:ledger-dir");
+  const positional = argv.filter((_, k) => at < 0 || (k !== at && k !== at + 1));
+  const baseRef = positional[0] ?? "origin/main";
   const top = execFileSync("git", ["-C", process.cwd(), "rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
   const base = autoresearchCheckBase(top, baseRef);
-  const problems = autoresearchLedgerProblems(top, base);
+  const problems = autoresearchLedgerProblems(top, base, ledgerDir);
   if (problems.length) {
     for (const p of problems) console.log(`AUTORESEARCH_LEDGER_INVALID:${p}`);
     console.log(`::error title=Autoresearch ledger invalid::autoresearch-ledger/ failed verification against ${baseRef} (merge base ${base.slice(0, 12)})`);

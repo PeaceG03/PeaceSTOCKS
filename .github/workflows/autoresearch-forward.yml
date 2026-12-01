@@ -1,0 +1,123 @@
+name: Autoresearch forward paper-tracking (read-only)
+# Manual-only Zone 2 prospective paper tracking (src/autoresearch/forward-tracker.ts). Scores the frozen Champions in
+# autoresearch-ledger/promoted.jsonl ONLY on sessions on or after each Champion's firstScoredSessionDate, which must be
+# strictly after the sealed holdout (2026-08-27..2026-11-20) and strictly after the day the Champion was promoted and
+# committed (git blame of each promoted line). Syncs post-holdout bars plus the lookback warm-up months needed for
+# point-in-time features with ReadOnlyR2Client (read keys only, never writes to R2, never calls Massive). Never
+# alerts, publishes, trades, or pushes. With zero Champions it writes NO_PROMOTED_CHAMPIONS and exits cleanly.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: autoresearch-forward
+  cancel-in-progress: false
+jobs:
+  forward:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Committed autoresearch ledger is valid
+        run: pnpm -s exec tsx src/autoresearch-ledger-check.ts HEAD
+      - name: Plan (promoted Champions, committed before first scored day)
+        id: plan
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-forward-cli.ts plan --ledger-dir autoresearch-ledger --require-committed --github-output
+      - name: Restore pinned zstd 1.5.7
+        if: ${{ steps.plan.outputs.promoted_count != '0' }}
+        id: zstd-cache
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zstd-1.5.7
+          key: zstd-1.5.7-eb33e51f49a15e02-${{ runner.os }}-ubuntu-24.04
+      - name: Build pinned zstd 1.5.7
+        if: ${{ steps.plan.outputs.promoted_count != '0' && steps.zstd-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+          echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-1.5.7.tar.gz" | sha256sum -c -
+          tar xzf zstd-1.5.7.tar.gz
+          make -C zstd-1.5.7 -j"$(nproc)" zstd-release
+          install -D -m 0755 zstd-1.5.7/programs/zstd ~/.local/zstd-1.5.7/bin/zstd
+      - name: Use pinned zstd 1.5.7
+        if: ${{ steps.plan.outputs.promoted_count != '0' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ~/.local/zstd-1.5.7/bin/zstd --version | grep -F ' v1.5.7,'
+          echo "$HOME/.local/zstd-1.5.7/bin" >> "$GITHUB_PATH"
+      - name: Required read-only R2 secrets present (names only)
+        if: ${{ steps.plan.outputs.promoted_count != '0' }}
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          missing=0
+          for name in PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY; do
+            if [ -z "${!name}" ]; then echo "::error::missing secret: $name"; missing=1; fi
+          done
+          exit "$missing"
+      - name: Sync forward data from R2 (post-holdout bars plus feature warm-up)
+        if: ${{ steps.plan.outputs.promoted_count != '0' }}
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/trim-step-env.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \
+            pnpm -s exec tsx src/autoresearch-forward-cli.ts sync --ledger-dir autoresearch-ledger --require-committed --out "$RUNNER_TEMP/forward-data"
+      - name: Build forward feature cache (scored sessions after the holdout only)
+        if: ${{ steps.plan.outputs.promoted_count != '0' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/forward-cache"
+          pnpm -s exec tsx src/autoresearch-forward-cli.ts build-cache \
+            --ledger-dir autoresearch-ledger \
+            --require-committed \
+            --data "$RUNNER_TEMP/forward-data" \
+            --out "$RUNNER_TEMP/forward-cache/features.jsonl"
+      - name: Track promoted Champions (aggregate only)
+        run: |
+          set -euo pipefail
+          mkdir -p autoresearch-forward-report
+          cache=()
+          if [ -f "$RUNNER_TEMP/forward-cache/features.jsonl" ]; then cache=(--cache "$RUNNER_TEMP/forward-cache/features.jsonl"); fi
+          pnpm -s exec tsx src/autoresearch-forward-cli.ts track \
+            --ledger-dir autoresearch-ledger \
+            --require-committed \
+            --bps 10 \
+            "${cache[@]}" \
+            --out autoresearch-forward-report/forward.json
+      - name: Aggregate-only artifact check
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-artifact-check.ts autoresearch-forward-report/forward.json
+      - name: Upload aggregate forward report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoresearch-forward-report
+          path: autoresearch-forward-report/
+          if-no-files-found: error
+          retention-days: 30

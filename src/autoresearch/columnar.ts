@@ -13,11 +13,16 @@
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import type { DevCacheCandidate, DevCacheMeta, DevCacheSession } from "../research-dev-cache";
-import { assertDevDate, AUTORESEARCH_DEV_CACHE, AUTORESEARCH_REFUSED_HOLDOUT, DEV_CACHE_VERSION, HOLDOUT_START } from "./constants";
+import { assertDevDate, AUTORESEARCH_DEV_CACHE, AUTORESEARCH_REFUSED_HOLDOUT, DEV_CACHE_VERSION, HOLDOUT_START, zoneDateGuard, type DataZone } from "./constants";
 import { PIT_FEATURES } from "./spec";
 
 export interface ColumnarDevData {
   devCacheVersion: 3;
+  /**
+   * "dev": Zone 1 (every date < 2026-08-27; the only zone `evaluateSpec` / the loop accept).
+   * "forward": Zone 2 (every date > 2026-11-20; built only by the forward paper-tracker).
+   */
+  zone: DataZone;
   heldOutStart: string;
   sessionCount: number;
   dates: string[];
@@ -91,17 +96,25 @@ export class ColumnarBuilder {
   private readonly universe = new GrowF64();
   private readonly universeSizes = new GrowI32();
 
-  constructor(private readonly heldOutStart: string = HOLDOUT_START) {
+  private readonly guard: (date: string, role: string) => void;
+
+  constructor(
+    private readonly heldOutStart: string = HOLDOUT_START,
+    private readonly zone: DataZone = "dev",
+  ) {
     if (heldOutStart > HOLDOUT_START) throw new Error(`${AUTORESEARCH_REFUSED_HOLDOUT}:heldout-after-${HOLDOUT_START}:${heldOutStart}`);
+    this.guard = zoneDateGuard(zone);
     this.offsets.push(0);
   }
 
   add(session: DevCacheSession): void {
-    assertDevDate(session.sessionDate, "session");
-    assertDevDate(session.entryDate, "entry");
-    assertDevDate(session.exitDate, "exit");
-    for (const d of [session.sessionDate, session.entryDate, session.exitDate]) {
-      if (d >= this.heldOutStart) throw new Error(`${AUTORESEARCH_REFUSED_HOLDOUT}:${d}>=${this.heldOutStart}`);
+    this.guard(session.sessionDate, "session");
+    this.guard(session.entryDate, "entry");
+    this.guard(session.exitDate, "exit");
+    if (this.zone === "dev") {
+      for (const d of [session.sessionDate, session.entryDate, session.exitDate]) {
+        if (d >= this.heldOutStart) throw new Error(`${AUTORESEARCH_REFUSED_HOLDOUT}:${d}>=${this.heldOutStart}`);
+      }
     }
     const last = this.dates.at(-1);
     if (last !== undefined && !(session.sessionDate > last)) throw new Error(`${AUTORESEARCH_DEV_CACHE}:sessions-not-ascending`);
@@ -128,6 +141,7 @@ export class ColumnarBuilder {
     for (const [name, col] of this.cols) featureColumns.set(name, col.done());
     return {
       devCacheVersion: DEV_CACHE_VERSION,
+      zone: this.zone,
       heldOutStart: this.heldOutStart,
       sessionCount: this.dates.length,
       dates: [...this.dates],
@@ -149,6 +163,13 @@ export class ColumnarBuilder {
 /** Build from in-memory sessions (tests and small fixtures). */
 export function columnarFromSessions(sessions: readonly DevCacheSession[], heldOutStart: string = HOLDOUT_START): ColumnarDevData {
   const b = new ColumnarBuilder(heldOutStart);
+  for (const s of sessions) b.add(s);
+  return b.finish();
+}
+
+/** Zone 2 only: build forward columns (every session, entry, and exit must be > 2026-11-20). */
+export function columnarFromForwardSessions(sessions: readonly DevCacheSession[]): ColumnarDevData {
+  const b = new ColumnarBuilder(HOLDOUT_START, "forward");
   for (const s of sessions) b.add(s);
   return b.finish();
 }

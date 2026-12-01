@@ -1,0 +1,97 @@
+name: Bars-only daily catch-up
+# Manual-only daily-bars catch-up for the autoresearch forward window. Reuses the battle-tested gap refill
+# (src/gap-refill.ts: grouped daily bars + corporate actions for every session the coverage check reports missing,
+# stored exactly like the scanner; never replaces or deletes a stored object), then verifies coverage. Bars only:
+# SCANNER_MANUAL_ONLY is "true" and SCANNER_AUTO_CHAIN is "false", there is no scanner dispatch, no ten-minute chain
+# release, no live picks, no publish step, and no email, Slack, issue, or site alert. No schedule trigger until Peace
+# explicitly approves one. Shares the gap-refill concurrency group so two daily-bar refills never overlap.
+on:
+  workflow_dispatch:
+    inputs:
+      check_only:
+        description: "Only report coverage (no fetch, no writes)"
+        required: false
+        default: false
+        type: boolean
+permissions:
+  contents: read
+concurrency:
+  group: gap-refill
+  cancel-in-progress: false
+jobs:
+  catchup:
+    environment: scanner-data
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SCANNER_MANUAL_ONLY: "true"
+      SCANNER_AUTO_CHAIN: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Restore pinned zstd 1.5.7
+        id: zstd-cache
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zstd-1.5.7
+          key: zstd-1.5.7-eb33e51f49a15e02-${{ runner.os }}-ubuntu-24.04
+      - name: Build pinned zstd 1.5.7
+        if: ${{ steps.zstd-cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+          echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-1.5.7.tar.gz" | sha256sum -c -
+          tar xzf zstd-1.5.7.tar.gz
+          make -C zstd-1.5.7 -j"$(nproc)" zstd-release > /dev/null
+          install -D -m 0755 zstd-1.5.7/programs/zstd ~/.local/zstd-1.5.7/bin/zstd
+      - name: Use pinned zstd 1.5.7
+        run: |
+          set -euo pipefail
+          ~/.local/zstd-1.5.7/bin/zstd --version | grep -F ' v1.5.7,'
+          echo "$HOME/.local/zstd-1.5.7/bin" >> "$GITHUB_PATH"
+      - name: Coverage before catch-up (read-only)
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_SECRET_ACCESS_KEY }}
+        run: pnpm -s exec tsx src/gap-refill.ts --check || echo "coverage before catch-up has gaps (expected when behind)"
+      - name: Bars-only catch-up (missing sessions only)
+        if: ${{ !inputs.check_only }}
+        env:
+          MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_SECRET_ACCESS_KEY }}
+          NET_READ_TOKEN: ${{ secrets.NET_RERUN_DISPATCH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: pnpm -s exec tsx src/gap-refill.ts --bars-only
+      - name: Coverage verification (read-only)
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_SECRET_ACCESS_KEY }}
+        run: pnpm -s exec tsx src/gap-refill.ts --check
+      - name: Keep pre-images
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bars-only-catchup-backup
+          path: refill-backup/
+          retention-days: 90
+          if-no-files-found: ignore
