@@ -53,6 +53,35 @@ baseline's 5 variants and 5 registrations.
 
 No command in this PR evaluates the held-out period. That is a deliberate, separate step.
 
+
+## Baseline (post-backfill, 2026-12-01)
+
+Scanner label `4bd94e9204d5 scanner-v0.1 config-d003c0562045` (derived at main `4bd94e92`, after the
+delisted-history backfill and both-sides colliding-symbol-date exclusion). Official run:
+`research-baseline.yml` GitHub Actions run `46611085101`. Development `2025-03-03..2026-08-26`, 5
+rolling folds of 63/63 with a 2-session embargo, 307 pooled test sessions, 10 bps per side,
+`heldOutEvaluated: false`. These 5 variants are appended to `research-ledger/`, so variants tried =
+**15**. The development run itself Holm-corrected against the then-current pool of 23 (10 committed
+baseline variants + 13 pre-registered ideas). A subsequent PREREGISTER record raises
+`baselineVariantsCount` to 15, so later idea evaluations use Holm **m = 28**. Held-out
+`2026-08-27..2026-11-20` is registered under the new label and stays sealed. Colliding symbol-dates
+excluded before scoring: 19,866 dates, 39,732 security-dates, 5,451 bars.
+
+Mean per session, net of costs (universe +0.106%, SPY +0.083%):
+
+| List | gross | cost | turnover | net | vs universe (t) | vs SPY (t) | Holm p | folds + | verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| TOP_15_OVERALL | +0.227% | 0.049% | 0.49 | +0.177% | +0.071% (0.35) | +0.094% (0.46) | 1.000 | 3/5 | NOT_PROVEN |
+| TOP_50_OVERALL | +0.293% | 0.045% | 0.45 | +0.247% | +0.141% (0.84) | +0.164% (0.96) | 1.000 | 4/5 | NOT_PROVEN |
+| STRONGEST_MOMENTUM | +0.088% | 0.032% | 0.32 | +0.057% | −0.050% (−0.22) | −0.027% (−0.11) | 1.000 | 3/5 | NOT_PROVEN |
+| FASTEST_IMPROVING | +0.307% | 0.060% | 0.60 | +0.247% | +0.141% (0.74) | +0.164% (0.84) | 1.000 | 3/5 | NOT_PROVEN |
+| DEFENSIVE_LOW_RISK | +0.022% | 0.017% | 0.17 | +0.005% | −0.102% (−1.83) | −0.078% (−1.85) | 1.000 | 0/5 | NOT_PROVEN |
+
+All five lists are `NOT_PROVEN` under the Auditor pass bar (not 5/5 folds, Holm p = 1.000, and
+pooled net max drawdown is above 15% except on DEFENSIVE_LOW_RISK). These numbers are not a
+survivorship-free performance proof by themselves; they are the official post-backfill development
+baseline against which the 13 pre-registered ideas are compared.
+
 ## Baseline (post-floor v2, 2026-11-24)
 > **Post-`#136` backfill note:** When the `#136` delisted backfill lands, the development baseline must be re-run under a new derived scanner label (and any dev-cache rebuilt against the new data SHA-256 manifest) before scoring new ideas. Do not run it until `#136` completes.
 

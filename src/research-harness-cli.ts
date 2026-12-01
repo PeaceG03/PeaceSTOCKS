@@ -19,6 +19,19 @@ export function dateArg(value: string): string {
     throw new Error("INVALID_DATE");
   return value;
 }
+
+export const ACTIVE_ONLY_DATA_WARNING =
+  "Local bars were collected by the pre-fix ACTIVE-only backfill. Missing historical inactive bars cannot be recovered offline. This is a diagnostic baseline, not survivorship-free performance proof. No backfill was run.";
+
+export const POST_BACKFILL_DATA_WARNING =
+  "Local bars include historical inactive (delisted) names after the delisted-history backfill. Both sides of each colliding symbol-date are excluded before features, returns, or the universe. This is a post-backfill development evaluation, not a held-out result.";
+
+/** Headline data warning: the pre-fix ACTIVE-only text only when no inactive bars were loaded. */
+export function researchDataWarning(inactiveBarCount: number): string {
+  if (!(Number.isInteger(inactiveBarCount) && inactiveBarCount >= 0)) throw new Error("INVALID_INACTIVE_BAR_COUNT");
+  return inactiveBarCount > 0 ? POST_BACKFILL_DATA_WARNING : ACTIVE_ONLY_DATA_WARNING;
+}
+
 const shift = (s: string, n: number) => new Date(Date.parse(`${s}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
 function arg(args: string[], key: string, fallback?: string): string {
   const i = args.indexOf(`--${key}`);
@@ -31,6 +44,7 @@ function arg(args: string[], key: string, fallback?: string): string {
 export async function loadResearchData(root: string, from: string, before: string, minBars = 1000): Promise<{
   history: EvalHistory; master: SecurityMasterRecord[]; actions: CorporateAction[];
   tickerDateCollisions: TickerDateCollisionSummary;
+  inactiveBarCount: number;
 }> {
   const loadFrom = shift(from, -370); // full year for eligibility, not today's all-time count
   const kept = new Map<string, EvalBar>();
@@ -53,11 +67,14 @@ export async function loadResearchData(root: string, from: string, before: strin
   const master = JSON.parse(readFileSync(join(root, "permanent/security-master.json"), "utf8")) as SecurityMasterRecord[];
   // Both sides of each colliding ticker-date are dropped before features, returns, or universe.
   const tickerDateCollisions = applyTickerDateCollisionExclusions(kept, master);
+  const inactiveIds = new Set(master.filter((s) => s.status === "INACTIVE").map((s) => s.securityId));
+  let inactiveBarCount = 0;
+  for (const bar of kept.values()) if (inactiveIds.has(bar.securityId)) inactiveBarCount += 1;
   const history = new EvalHistory(kept.values(), minBars);
   kept.clear();
   // Required: a missing split source fails closed (never silently evaluate raw prices).
   const actions = readFileSync(join(root, "permanent/corporate-actions.jsonl"), "utf8").split("\n").filter(Boolean).map((s) => JSON.parse(s) as CorporateAction);
-  return { history, master, actions, tickerDateCollisions };
+  return { history, master, actions, tickerDateCollisions, inactiveBarCount };
 }
 
 /**
@@ -115,7 +132,7 @@ export async function researchMain(args: string[], deps: ResearchMainDeps = {}):
   console.log(`loading development data before ${heldOut.from}; held-out reserved, not evaluated`);
   const minBars = Number(arg(args, "min-bars", "1000"));
   if (!(Number.isInteger(minBars) && minBars >= 1)) throw new Error("INVALID_MIN_BARS");
-  const { history, master, actions, tickerDateCollisions } = await loadResearchData(root, from, heldOut.from, minBars);
+  const { history, master, actions, tickerDateCollisions, inactiveBarCount } = await loadResearchData(root, from, heldOut.from, minBars);
   console.log(`ticker-date collisions excluded: collidingTickerDates=${tickerDateCollisions.collidingTickerDates} excludedSecurityDates=${tickerDateCollisions.excludedSecurityDates} excludedBars=${tickerDateCollisions.excludedBars}`);
   const indexes = history.sessions.map((d, i) => [d, i] as const).filter(([d]) => d >= from);
   if (indexes.length < 3) throw new Error("INSUFFICIENT_DEVELOPMENT_DATA");
@@ -151,7 +168,7 @@ export async function researchMain(args: string[], deps: ResearchMainDeps = {}):
   const report = {
     scanner, from, developmentTo: sessions.at(-1)!.sessionDate, heldOut, heldOutEvaluated: false,
     contaminationWarning: "Reserved for this harness only. These dates were examined by earlier holdout-eval work; they are NOT a pristine final holdout. A genuinely untouched future period is required before improvement claims.",
-    dataWarning: "Local bars were collected by the pre-fix ACTIVE-only backfill. Missing historical inactive bars cannot be recovered offline. This is a diagnostic baseline, not survivorship-free performance proof. No backfill was run.",
+    dataWarning: researchDataWarning(inactiveBarCount),
     splitKnowledge: "as-known", revisions: "latest stored revisions (not original publication vintages)",
     ledger: { dir: ledgerDir === RESEARCH_LEDGER_DIR ? "research-ledger" : "test-ledger", variants: log.read().at(-1)?.hash, variantRecords: all.length },
     variantsTried, foldsConfig, folds, excludedBySplitAdjust: excluded, tickerDateCollisions, results,

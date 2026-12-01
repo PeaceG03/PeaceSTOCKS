@@ -1,0 +1,105 @@
+name: Research ideas (read-only)
+# Manual-only read-only development evaluation of the 13 pre-registered ideas. Syncs research inputs from R2 with ReadOnlyR2Client
+# (never write keys, never writes to R2, never calls Massive), then runs the 13 preregistered ideas on the
+# development window before the sealed held-out window. Emits and uploads aggregate counts only (zero
+# tickers, security IDs, FIGIs, or prices). Cannot invoke the sealed-window evaluator.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: research-ideas
+  cancel-in-progress: false
+jobs:
+  ideas:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Restore pinned zstd 1.5.7
+        id: zstd-cache
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zstd-1.5.7
+          key: zstd-1.5.7-eb33e51f49a15e02-${{ runner.os }}-ubuntu-24.04
+      - name: Build pinned zstd 1.5.7
+        if: ${{ steps.zstd-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+          echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-1.5.7.tar.gz" | sha256sum -c -
+          tar xzf zstd-1.5.7.tar.gz
+          make -C zstd-1.5.7 -j"$(nproc)" zstd-release
+          install -D -m 0755 zstd-1.5.7/programs/zstd ~/.local/zstd-1.5.7/bin/zstd
+      - name: Use pinned zstd 1.5.7
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ~/.local/zstd-1.5.7/bin/zstd --version | grep -F ' v1.5.7,'
+          echo "$HOME/.local/zstd-1.5.7/bin" >> "$GITHUB_PATH"
+      - name: Required read-only R2 secrets present (names only)
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          missing=0
+          for name in PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY; do
+            if [ -z "${!name}" ]; then echo "::error::missing secret: $name"; missing=1; fi
+          done
+          exit "$missing"
+      - name: Sync research data from R2
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/trim-step-env.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \
+            pnpm -s exec tsx src/research-r2-sync.ts --out "$RUNNER_TEMP/research-data" --from 2025-03-03 --heldout-from 2026-08-27
+      - name: Build development feature cache (v3)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dev-cache"
+          pnpm -s exec tsx src/research-dev-cache.ts \
+            --data "$RUNNER_TEMP/research-data" \
+            --out "$RUNNER_TEMP/dev-cache/features.jsonl" \
+            --from 2025-03-03 \
+            --heldout-from 2026-08-27
+      - name: Run development ideas
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/research-ideas-cli.ts ideas \
+            --data "$RUNNER_TEMP/research-data" \
+            --cache "$RUNNER_TEMP/dev-cache/features.jsonl" \
+            --out "$RUNNER_TEMP/research-out" \
+            --from 2025-03-03 \
+            --heldout-from 2026-08-27 \
+            --heldout-to 2026-11-20
+      - name: Write aggregate ideas summary
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/research-ideas-artifact.ts --in "$RUNNER_TEMP/research-out/ideas.json" --out ideas.json
+      - name: Upload aggregate ideas report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: research-ideas-report
+          path: ideas.json
+          if-no-files-found: error
+          retention-days: 30
