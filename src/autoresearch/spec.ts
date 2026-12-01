@@ -8,7 +8,8 @@
  *  - `costBpsPerSide` is NOT a spec field. It is an engine parameter with floor 10 bps/side.
  *  - `volFloorAnnualized >= 0.05` (VOL_FLOOR_ANNUALIZED) and `<= 0.50`.
  *  - `selection.topK` integer in [10, 60]; `selection.exitRank` integer in [topK, 120].
- *  - `weighting.maxSingleWeight` in [0.02, 0.20]; weights are long-only and sum <= 1.0.
+ *  - `weighting.maxSingleWeight` in [0.02, 0.20] AND `topK * maxSingleWeight >= 1` (the cap can never
+ *    force the sleeve into cash); weights are long-only and sum <= 1.0.
  *  - `weighting.volTargetAnnualized` optional, in [0.05, 0.40] (cash earns 0%, never levers up).
  *  - `eligibility.maxVolQuantile` optional, in [0.30, 1.0].
  *  - `signal.terms`: 1..6 distinct allowed features, `direction` +1 / -1, finite weight in [0.01, 1].
@@ -26,13 +27,14 @@ import { VOL_FLOOR_ANNUALIZED } from "./constants";
  * market regime switch.
  */
 export const PIT_FEATURES = [
-  "RETURN_5D",
-  "RETURN_20D",
+  // Canonical order: the first five are the hysteresis_hold_top25 composite in its exact summation order.
   "MOMENTUM_60D",
-  "VOLATILITY_20D",
-  "DRAWDOWN_60D",
-  "AVG_DOLLAR_VOLUME_20D",
+  "RETURN_20D",
   "RELATIVE_STRENGTH_MARKET_20D",
+  "VOLATILITY_20D",
+  "AVG_DOLLAR_VOLUME_20D",
+  "RETURN_5D",
+  "DRAWDOWN_60D",
   "improvement",
   "return1d",
   "return10d",
@@ -167,15 +169,29 @@ export function validateStrategySpec(raw: unknown): StrategySpec {
   if (w.volTargetAnnualized !== undefined && !finiteIn(w.volTargetAnnualized, VOL_TARGET_MIN, VOL_TARGET_MAX)) fail("weighting.volTargetAnnualized");
 
   if (!finiteIn(spec.volFloorAnnualized, VOL_FLOOR_ANNUALIZED, VOL_FLOOR_MAX)) fail("volFloorAnnualized");
+  // Cash-hiding loophole: topK names at the cap must be able to fill 100% (e.g. topK 10 x 0.02 = 20% is refused).
+  if ((s.topK as number) * (w.maxSingleWeight as number) < 1 - 1e-12) fail("weighting.maxSingleWeight:topK-times-cap-below-1");
   return raw as StrategySpec;
 }
 
-/** Deterministic canonical hash: sha256 of key-sorted JSON (term order is significant). */
-export function hashStrategySpec(spec: StrategySpec): string {
-  return configHash(validateStrategySpec(spec));
+/**
+ * Canonical form: `signal.terms` sorted by the fixed PIT_FEATURES order (features are distinct, so this
+ * is total). The evaluator sums terms in this order, so reordered identical specs hash AND score
+ * identically (floating-point summation order included).
+ */
+export function canonicalizeSpec(spec: StrategySpec): StrategySpec {
+  const out = cloneSpec(validateStrategySpec(spec));
+  const rank = (f: string): number => (PIT_FEATURES as readonly string[]).indexOf(f);
+  out.signal.terms.sort((a, b) => rank(a.feature) - rank(b.feature));
+  return out;
 }
 
-export const canonicalSpecJson = (spec: StrategySpec): string => stableJson(validateStrategySpec(spec));
+/** Deterministic canonical hash: sha256 of key-sorted JSON of the canonical spec (term order does not matter). */
+export function hashStrategySpec(spec: StrategySpec): string {
+  return configHash(canonicalizeSpec(spec));
+}
+
+export const canonicalSpecJson = (spec: StrategySpec): string => stableJson(canonicalizeSpec(spec));
 
 export function cloneSpec(spec: StrategySpec): StrategySpec {
   return JSON.parse(JSON.stringify(spec)) as StrategySpec;

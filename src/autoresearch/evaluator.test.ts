@@ -162,7 +162,7 @@ test("weight bounds: long-only, sum <= 1, every w <= maxSingleWeight; cap is a n
     const s = cloneSpec(LEGACY_SPECS.hysteresis_hold_top25);
     s.weighting.mode = mode;
     s.weighting.maxSingleWeight = 0.05;
-    s.selection = { topK: 10, exitRank: 12 };
+    s.selection = { topK: 20, exitRank: 24 };
     const d = decideWeights(data, s);
     for (let t = 0; t < data.sessionCount; t += 1) {
       let sum = 0;
@@ -183,29 +183,139 @@ test("vol quantile at 0.5 equals the Round 3 median bit-for-bit", () => {
 });
 
 for (const cadence of [1, 5, 10] as const) {
-  test(`rebalance cadence ${cadence}: trades only on t % ${cadence} === 0; holds weights unchanged otherwise (zero turnover)`, () => {
+  test(`rebalance cadence ${cadence}: decisions only on t % ${cadence} === 0; no trades (zero turnover) on other sessions`, () => {
     const data = columnarFromSessions(syntheticSessions({ emptySessionIndexes: [] }));
     const spec = cloneSpec(LEGACY_SPECS.hyst25_invvol_voltarget_10);
     spec.rebalanceCadence = cadence;
     const d = decideWeights(data, spec);
     const days = simulateRange(data, d, { start: 65, end: 127 }, 10);
+    assert.equal(d.driftMode, cadence > 1);
     let changes = 0;
     for (let t = 66; t < 127; t += 1) {
       const same = JSON.stringify(heldAt(d, t)) === JSON.stringify(heldAt(d, t - 1));
       if (t % cadence !== 0) {
-        assert.ok(same, `t=${t} not a rebalance session: weights must be held`);
-        assert.equal(days[t - 65]!.turnover, 0);
+        // Same names every non-rebalance day; the weights only drift (see the drift tests).
+        assert.deepEqual(heldAt(d, t).map(([s]) => s), heldAt(d, t - 1).map(([s]) => s), `t=${t} membership held`);
+        assert.equal(days[t - 65]!.turnover, 0, `t=${t} no trades, no cost`);
+        assert.equal(days[t - 65]!.cost, 0);
       } else if (!same) changes += 1;
     }
     assert.ok(changes > 0);
   });
 }
 
+/** Tiny deterministic dataset: `secs` names, constant features (stable ranks), caller-controlled outcomes. */
+function tiny(secs: number, n: number, outcome: (i: number, t: number) => number | null): DevCacheSession[] {
+  const dates = weekdays("2025-03-03", n);
+  return dates.map((sessionDate, t) => {
+    const trailing = t >= n - 2;
+    return {
+      sessionDate,
+      entryDate: trailing ? sessionDate : dates[t + 1]!,
+      exitDate: trailing ? sessionDate : dates[t + 2]!,
+      universeSize: secs,
+      universeMean: 0,
+      spy: 0,
+      candidates: Array.from({ length: secs }, (_, i) => ({
+        securityId: `T${String(i).padStart(2, "0")}`,
+        features: { MOMENTUM_60D: 1 - i * 0.01, VOLATILITY_20D: 0.2 },
+        improvement: null,
+        extra: {} as never,
+        outcome: outcome(i, t),
+      })),
+    };
+  });
+}
+const eqSpec = (cadence: 1 | 5 | 10, maxSingleWeight = 0.2): StrategySpec => ({
+  version: 1,
+  signal: { kind: "blend", terms: [{ feature: "MOMENTUM_60D", direction: 1, weight: 1, transform: "z" }], requirePositiveSignal: false },
+  eligibility: {},
+  selection: { topK: 10, exitRank: 12 },
+  rebalanceCadence: cadence,
+  weighting: { mode: "equal", maxSingleWeight },
+  volFloorAnnualized: 0.05,
+});
+/** The drift formula, written independently of the engine: w' = max(0, w (1 + r)) / V, V = 1 + sum w r. */
+function driftOnce(w: number[], r: Array<number | null>): number[] {
+  const rr = r.map((x) => (x === null || !Number.isFinite(x) ? 0 : x));
+  const V = 1 + w.reduce((s, x, i) => s + x * rr[i]!, 0);
+  return w.map((x, i) => Math.max(0, x * (1 + rr[i]!)) / V);
+}
+const unequal = (i: number, t: number): number => 0.02 * Math.sin(i + 1 + t) + (i % 3 === 0 ? 0.01 : -0.004);
+
+for (const cadence of [5, 10] as const) {
+  test(`B1 cadence ${cadence}: held weights DRIFT between rebalances (w' = w(1+r)/V) with 0 turnover, then rebalance turnover = sum |target - drifted|`, () => {
+    const data = columnarFromSessions(tiny(12, 40, unequal));
+    const d = decideWeights(data, eqSpec(cadence));
+    const days = simulateRange(data, d, { start: 0, end: 30 }, 10);
+    const held = (t: number) => heldAt(d, t);
+    // 12 names, topK 10: the same 10 names (ties by ordinal) at every rebalance; target = 0.1 each.
+    for (const [, w] of held(0)) assert.ok(Math.abs(w - 0.1) < 1e-15);
+    let sawDriftDays = 0;
+    // t = 30 is the range end (close-out sale adds sum w), so check sessions 1..29.
+    for (let t = 1; t <= 29; t += 1) {
+      const prev = held(t - 1);
+      const expected = driftOnce(prev.map(([, w]) => w), [...Array(prev.length).keys()].map((k) => d.heldR[d.heldOffsets[t - 1]! + k]!));
+      if (t % cadence !== 0) {
+        sawDriftDays += 1;
+        // weights visibly drift (unequal returns) ...
+        const cur = held(t).map(([, w]) => w);
+        for (const [k, w] of cur.entries()) assert.ok(Math.abs(w - expected[k]!) < 1e-15, `t=${t} drifted weight`);
+        assert.ok(Math.max(...cur) - Math.min(...cur) > 1e-4, `t=${t} weights are no longer equal`);
+        assert.ok(cur.reduce((a, b) => a + b, 0) <= 1 + 1e-12);
+        // ... with zero turnover and zero cost.
+        assert.equal(days[t]!.turnover, 0);
+        assert.equal(days[t]!.cost, 0);
+      } else {
+        // Rebalance: membership and target weights are UNCHANGED (0.1 each) yet turnover is strictly > 0,
+        // exactly sum |target - drifted| (winners grew, losers shrank), charged at 10 bps/side.
+        for (const [, w] of held(t)) assert.ok(Math.abs(w - 0.1) < 1e-15);
+        const exp = expected.reduce((s, w) => s + Math.abs(0.1 - w), 0);
+        assert.ok(exp > 1e-4);
+        assert.ok(Math.abs(days[t]!.turnover - exp) < 1e-12, `t=${t} turnover ${days[t]!.turnover} vs ${exp}`);
+        assert.ok(days[t]!.turnover > 0);
+        assert.ok(Math.abs(days[t]!.cost - exp * 0.001) < 1e-14);
+      }
+    }
+    assert.ok(sawDriftDays >= 20);
+  });
+
+  test(`B1 cadence ${cadence}: cash drifts as c/V; missing outcome => r = 0, never renormalized onto survivors`, () => {
+    // 4 names at cap 0.2 => weights 0.2 each, 20% cash. Name 1 has a missing outcome on every day.
+    const data = columnarFromSessions(tiny(4, 30, (i, t) => (i === 1 ? null : i === 0 ? 0.05 : -0.02 + 0.001 * t)));
+    const d = decideWeights(data, eqSpec(cadence));
+    for (let t = 1; t < cadence; t += 1) {
+      const prev = heldAt(d, t - 1).map(([, w]) => w);
+      const r = [0.05, null, -0.02 + 0.001 * (t - 1), -0.02 + 0.001 * (t - 1)];
+      const V = 1 + 0.2 * 0.05 + 0.2 * 0 + 0.2 * r[2]! + 0.2 * r[3]!;
+      const cur = heldAt(d, t).map(([, w]) => w);
+      assert.deepEqual(prev, t === 1 ? [0.2, 0.2, 0.2, 0.2] : prev);
+      if (t === 1) {
+        for (const [k, w] of cur.entries()) assert.ok(Math.abs(w - (0.2 * (1 + (r[k] ?? 0))) / V) < 1e-15);
+        assert.ok(Math.abs(cur[1]! - 0.2 / V) < 1e-15, "missing outcome: r = 0 exactly");
+        assert.ok(Math.abs(1 - cur.reduce((a, b) => a + b, 0) - 0.2 / V) < 1e-12, "cash drifts to c / V");
+        assert.ok(cur.reduce((a, b) => a + b, 0) < 1, "no ex-post renormalization of survivors");
+      }
+    }
+  });
+}
+
+test("B1 cadence 1 keeps the daily-harness convention (no drift mode); wipe-out V <= 0 zeroes the portfolio", () => {
+  const d1 = decideWeights(columnarFromSessions(tiny(12, 20, unequal)), eqSpec(1));
+  assert.equal(d1.driftMode, false);
+  assert.equal(d1.entrySec.length, 0);
+  const wipe = decideWeights(columnarFromSessions(tiny(12, 20, () => -1)), eqSpec(5));
+  for (let t = 1; t < 5; t += 1) assert.ok(heldAt(wipe, t).every(([, w]) => w === 0), "V = 0 => weights 0");
+  const data = columnarFromSessions(tiny(12, 20, () => -1));
+  const days = simulateRange(data, wipe, { start: 0, end: 12 }, 10);
+  assert.ok(days.every((x) => Number.isFinite(x.net) && x.turnover >= 0));
+});
+
 function perturbAfter(sessions: DevCacheSession[], D: number): DevCacheSession[] {
   const out = JSON.parse(JSON.stringify(sessions)) as DevCacheSession[];
   for (const [t, s] of out.entries()) {
     for (const c of s.candidates) {
-      // Outcomes of D-1 and D settle on/after D+1: unknown at D. Features of t > D are the future.
+      // Outcomes of D-1 and D settle on/after D+1: unknown when D is decided. Features of t > D are the future.
       if (t >= D - 1) c.outcome = c.outcome === null ? 0.5 : -c.outcome * 7 + 0.3;
       if (t > D) for (const k of Object.keys(c.features)) c.features[k] = Math.random();
     }
@@ -214,7 +324,7 @@ function perturbAfter(sessions: DevCacheSession[], D: number): DevCacheSession[]
   return out;
 }
 
-test("lookahead perturbation: future features and unsettled outcomes never change session-D weights", () => {
+test("lookahead perturbation: future features and unsettled outcomes never change what is DECIDED at D (cadence 1, 5, 10)", () => {
   const sessions = syntheticSessions({ emptySessionIndexes: [] });
   for (const cadence of [1, 5, 10] as const) {
     for (const base of [LEGACY_SPECS.hyst25_invvol_voltarget_10, LEGACY_SPECS.lowvol_q50_comp_hyst25_invvol, LEGACY_SPECS.risk_adj_comp_hyst25_ew]) {
@@ -223,7 +333,15 @@ test("lookahead perturbation: future features and unsettled outcomes never chang
       for (const D of [100, 201, 290]) {
         const a = decideWeights(columnarFromSessions(sessions), spec);
         const b = decideWeights(columnarFromSessions(perturbAfter(sessions, D)), spec);
-        for (let t = 0; t <= D; t += 1) assert.deepEqual(heldAt(b, t), heldAt(a, t), `cadence=${cadence} D=${D} t=${t}`);
+        for (let t = 0; t <= D; t += 1) {
+          // Membership is never a function of any outcome or future feature.
+          assert.deepEqual(heldAt(b, t).map(([s]) => s), heldAt(a, t).map(([s]) => s), `cadence=${cadence} D=${D} t=${t} membership`);
+          // Target weights (rebalance sessions) are decisions at D: identical. At cadence 1 every session is one.
+          if (t % cadence === 0) assert.deepEqual(heldAt(b, t), heldAt(a, t), `cadence=${cadence} D=${D} t=${t} target`);
+          // Drifted holdings on non-rebalance sessions are accounting from RETURNS ALREADY REALIZED when the
+          // session starts (r_{t-1}); perturbation only touches outcomes of sessions >= D-1, so t <= D-1 is unchanged.
+          if (t <= D - 1) assert.deepEqual(heldAt(b, t), heldAt(a, t), `cadence=${cadence} D=${D} t=${t} drifted`);
+        }
       }
     }
   }

@@ -12,7 +12,7 @@ import { DEFAULT_FOLDS, evaluateSpec, TransformCache } from "./evaluator";
 import { judgeTrial, type TrialStatus } from "./judge";
 import { AutoresearchLedger, type TrialRecord } from "./ledger";
 import { proposeChild, trialRng } from "./mutator";
-import { DEFAULT_SEED_SPEC, hashStrategySpec, validateStrategySpec, type StrategySpec } from "./spec";
+import { canonicalizeSpec, DEFAULT_SEED_SPEC, hashStrategySpec, type StrategySpec } from "./spec";
 
 export interface LoopOptions {
   data: ColumnarDevData;
@@ -61,7 +61,7 @@ export function runAutoresearchLoop(options: LoopOptions): LoopSummary {
   const started = clock();
   const ledger = new AutoresearchLedger(options.ledgerDir);
   const cache = new TransformCache(data);
-  const seedSpec = validateStrategySpec(options.seedSpec ?? DEFAULT_SEED_SPEC);
+  const seedSpec = canonicalizeSpec(options.seedSpec ?? DEFAULT_SEED_SPEC);
 
   let records = ledger.read();
   const startTrialSeq = records.length;

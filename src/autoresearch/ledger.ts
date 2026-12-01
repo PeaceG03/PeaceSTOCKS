@@ -165,14 +165,37 @@ export function verifyTrialsText(text: string): { records: TrialRecord[]; proble
   return { records: rows, problems };
 }
 
+/** Exact `YYYY-MM-DD` that is a real calendar date (no trailing junk, no 2026-02-30). */
+export function isStrictDate(v: unknown): v is string {
+  if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(v)) return false;
+  const d = new Date(`${v}T00:00:00.000Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+}
+
+/** Exact `YYYY-MM-DD` or `YYYY-MM-DDTHH:mm:ss(.sss)?Z` with a real calendar date and a real time of day. */
+export function isStrictTimestamp(v: unknown): v is string {
+  if (typeof v !== "string") return false;
+  if (isStrictDate(v)) return true;
+  const m = /^(\d{4}-\d{2}-\d{2})T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(\.\d{3})?Z$/u.exec(v);
+  return !!m && isStrictDate(m[1]);
+}
+
 /** Every problem with a promoted.jsonl text against the trials it refers to. */
 export function verifyPromotedText(text: string, trials: readonly TrialRecord[]): string[] {
   const problems: string[] = [];
   if (/\bPROVEN\b/u.test(text)) problems.push("promoted:forbidden-status-PROVEN");
   const rows = splitLines(text, "promoted", problems) as PromotedRecord[];
   let prev = GENESIS_HASH;
+  const promotedHashes = new Set<string>();
   for (const [k, r] of rows.entries()) {
     const at = `promoted:line-${k}`;
+    try {
+      assertAutoresearchArtifactAggregateOnly(r, at);
+    } catch (e) {
+      problems.push(`${at}:aggregate-only:${e instanceof Error ? e.message : "error"}`);
+    }
+    if (promotedHashes.has(r.strategyHash)) problems.push(`${at}:duplicate-promotion`);
+    promotedHashes.add(r.strategyHash);
     if (r.promotedSeq !== k) problems.push(`${at}:promotedSeq`);
     if (r.prevHash !== prev) problems.push(`${at}:prevHash`);
     if (r.hash !== recordHash(r as unknown as Record<string, unknown>)) problems.push(`${at}:hash`);
@@ -180,8 +203,10 @@ export function verifyPromotedText(text: string, trials: readonly TrialRecord[])
     if (r.heldOutEvaluated !== false) problems.push(`${at}:heldOutEvaluated`);
     const src = trials[r.sourceTrialSeq];
     if (!src || src.strategyHash !== r.strategyHash || src.decision !== "EXPLORATORY_KEEP") problems.push(`${at}:not-a-kept-trial`);
-    const promotedDay = typeof r.promotedAt === "string" ? r.promotedAt.slice(0, 10) : "";
-    if (!/^\d{4}-\d{2}-\d{2}$/u.test(promotedDay) || !/^\d{4}-\d{2}-\d{2}$/u.test(String(r.firstScoredSessionDate))) problems.push(`${at}:dates`);
+    const promotedDay = isStrictTimestamp(r.promotedAt) ? r.promotedAt.slice(0, 10) : "";
+    if (!isStrictTimestamp(r.promotedAt)) problems.push(`${at}:promotedAt-not-strict-iso`);
+    if (!isStrictDate(r.firstScoredSessionDate)) problems.push(`${at}:firstScoredSessionDate-not-strict-date`);
+    if (!promotedDay || !isStrictDate(r.firstScoredSessionDate)) problems.push(`${at}:dates`);
     else {
       if (!(promotedDay < r.firstScoredSessionDate)) problems.push(`${at}:retroactive:promotedAt>=firstScoredSessionDate`);
       if (!(r.firstScoredSessionDate > HOLDOUT_END)) problems.push(`${at}:first-scored-not-after-holdout`);

@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { DevMetrics } from "./evaluator";
+import { evaluateSpec } from "./evaluator";
+import { columnarFromSessions } from "./columnar";
+import { syntheticSessions } from "./fixture";
+import { cloneSpec, LEGACY_SPECS } from "./spec";
 import { judgeTrial, MIN_IMPROVEMENT_EPSILON, searchObjective, TRIAL_STATUSES } from "./judge";
 import { mulberry32 } from "./mutator";
 import { passingMetrics } from "./fixture";
@@ -34,6 +38,22 @@ test("gate: anti-cash-hiding (active sessions >= 80% AND mean holdings >= 10)", 
   assert.equal(judge(passingMetrics({ activeSessionFraction: 0.8 })).decision, "EXPLORATORY_KEEP");
   assert.deepEqual(judge(passingMetrics({ meanHoldingsOnActiveDays: 9.9 })).gateFailures, ["mean-holdings-below-10"]);
   assert.equal(judge(passingMetrics({ meanHoldingsOnActiveDays: 10 })).decision, "EXPLORATORY_KEEP");
+});
+
+test("M1 gate: meanInvestedWeight >= 0.80 (cash-hiding via a tight vol target is rejected)", () => {
+  assert.deepEqual(judge(passingMetrics({ meanInvestedWeight: 0.79 })).gateFailures, ["MEAN_INVESTED_WEIGHT_BELOW_MIN"]);
+  assert.equal(judge(passingMetrics({ meanInvestedWeight: 0.79 })).decision, "EXPLORATORY_REJECT_GATE");
+  assert.equal(judge(passingMetrics({ meanInvestedWeight: 0.8 })).decision, "EXPLORATORY_KEEP");
+  assert.deepEqual(judge(passingMetrics({ meanInvestedWeight: Number.NaN })).gateFailures, ["MEAN_INVESTED_WEIGHT_BELOW_MIN"]);
+  // End to end: a tight volTarget really does sit in cash, passes the drawdown gates, and is still rejected.
+  const tight = cloneSpec(LEGACY_SPECS.hyst25_voltarget_10);
+  tight.weighting.volTargetAnnualized = 0.05;
+  const r = evaluateSpec(columnarFromSessions(syntheticSessions({ emptySessionIndexes: [] })), tight, { costBpsPerSide: 10 });
+  assert.ok(r.metrics.meanInvestedWeight < 0.8, `meanInvestedWeight=${r.metrics.meanInvestedWeight}`);
+  assert.ok(r.metrics.activeSessionFraction >= 0.8 && r.metrics.meanHoldingsOnActiveDays >= 10, "coverage gates alone would not catch it");
+  const j = judgeTrial({ metrics: r.metrics, costBpsPerSide: 10, heldOutEvaluated: false, championScore: null, cumulativeSearchTrials: 1 });
+  assert.equal(j.decision, "EXPLORATORY_REJECT_GATE");
+  assert.ok(j.gateFailures.includes("MEAN_INVESTED_WEIGHT_BELOW_MIN"));
 });
 
 test("gate: heldOutEvaluated must be false", () => {

@@ -60,10 +60,17 @@ same for every name on a session, so they could only act as a regime switch.
 - `topK >= 10`, `exitRank >= topK`; `maxSingleWeight <= 0.20`, enforced by iterative
   cap-and-redistribute (`capWeights`); excess that cannot be placed stays in 0% cash. Always
   `w_i >= 0` and `sum w_i <= 1` (asserted per session).
+- **`topK * maxSingleWeight >= 1 - 1e-12`** (cash-hiding loophole): a cap that cannot be filled by `topK`
+  names is refused at validation (`topK: 10, maxSingleWeight: 0.02` is invalid), so the cap alone can
+  never force the sleeve into cash. The mutator validates every child, so it cannot propose such a pair.
+  The Judge adds a second, independent gate (`meanInvestedWeight >= 0.80`, section 4).
 - Term weights finite in `[0.01, 1]` (direction carries the sign, so negative/NaN weights are refused).
 
-**Hash**: `hashStrategySpec(spec) = sha256(stableJson(spec))` (key-sorted; term order is significant
-because it fixes the floating-point summation order).
+**Hash**: `hashStrategySpec(spec) = sha256(stableJson(canonicalizeSpec(spec)))`. `canonicalizeSpec` sorts
+`signal.terms` by the fixed `PIT_FEATURES` order (features are distinct, so the order is total; the
+first five entries are the `hysteresis_hold_top25` composite in its exact summation order). The evaluator
+also sums terms in canonical order, so reordered identical specs get the same hash **and** bit-identical
+scores (`hash(terms [A, B]) === hash(terms [B, A])`, unit-tested). The mutator canonicalizes children.
 
 ## 3. Columnar `Float64Array` evaluator and exact parity
 
@@ -78,7 +85,7 @@ memory to build indexes and the tie-break ordinal (same as `rankScores`: `locale
 `walkForwardFolds`, identical to `research-ideas`), with:
 1. Per term, a per-row transformed column cached across trials: winsorized (1%/99%) cross-sectional
    z (population sd; zero sd => 0), bit-identical to `crossSectionalZ`; or a percentile rank.
-2. Score = `sum_k weight_k * x_k` in term order; any missing term excludes the name.
+2. Score = `sum_k weight_k * x_k` in canonical term order (`PIT_FEATURES` order); any missing term excludes the name.
    `risk_adjusted`: requires valid vol `> 0`, `blend > 0`, score `= blend / max(vol, volFloor)`.
 3. Eligibility: missing/NaN/non-finite features are **always excluded** (never coerced to 0 or to
    a low vol). `maxVolQuantile`: quantile over all session-D names with valid vol, `v[lo]*(1-f) + v[hi]*f`
@@ -93,15 +100,35 @@ memory to build indexes and the tie-break ordinal (same as `rankScores`: `locale
    `net_t = gross_t - cost_t`, `gross_t = sum_i w_{i,t} r_{i,t}`; a missing outcome contributes 0 with
    **no ex-post renormalization of survivors**.
 
-**Rebalance cadence and the settlement lag (pinned).** Session `t` is decided before the open of
-`t+1`, and its return runs `open(t+1) -> open(t+2)`. So on session `t` the return of session `t-1`
-(`open(t) -> open(t+1)`) is **not yet known**, and neither is `t`'s own. Drifting weights by
-`w_i (1 + r_{i,t-1}) / (1 + sum_j w_j r_{j,t-1})` would therefore be lookahead. On non-rebalance
-sessions (`t % cadence !== 0`, a fixed session-index schedule) the engine holds the last decided
-weights unchanged: `w_{i,t} = w_{i,t-1}`, zero voluntary trades, zero turnover cost. A held name with
-no row that day contributes 0. Verified by the lookahead perturbation test (future features and the
-unsettled outcomes of `D-1` and `D` are shocked; weights for every session `<= D` are unchanged at
-cadence 1, 5 and 10).
+**Rebalance cadence, settlement lag and drifted-weight accounting (pinned).** Session `t` is decided
+before the open of `t+1`, and its return runs `open(t+1) -> open(t+2)`. So when `t` is *decided*, the
+return of session `t-1` (`open(t) -> open(t+1)`) is not yet known, and neither is `t`'s own. Decisions
+(membership, target weights, vol-target scale) therefore never read it; the vol-target history only
+uses returns with `exitDate <= D`. Rebalances happen on a fixed session-index schedule (`t % cadence === 0`).
+
+- **`rebalanceCadence === 1`** keeps the existing daily-harness convention (`simulateList`):
+  `turnover_t = sum_i |w_t - w_{t-1}|` against the previous *target*, drift inside a session ignored.
+  This is what gives exact parity (`maxAbsDiff = 0`) with the streaming evaluator.
+- **`rebalanceCadence` 5 or 10** never gets free daily rebalancing. Between rebalances (`t % k !== 0`)
+  there is no decision and no trade, but the portfolio is not frozen at its target weights: it holds
+  what it owns, and that drifts honestly with realized returns. After session `t`, with `r_i` the
+  realized outcome (**missing / NaN = 0**, no survivor renormalization, a return below -1 floored at -1
+  for the drift only), cash earning 0, and
+  - `V = 1 + sum_j w_j r_j` (if `V <= 0` the portfolio is wiped to 0),
+  - `w_i' = max(0, w_i (1 + r_i)) / V` (so `sum_i w_i' <= 1`; cash drifts to `c / V`),
+  the next session starts from `w'`. Gross on a non-rebalance session is `sum_i w'_i r_i`; turnover and
+  cost are exactly 0. This drift is accounting for what is already owned (returns realized by the time
+  the session's holding period starts), not an input to any decision.
+- **On a rebalance session** of a multi-day cadence, `turnover = sum_i |w_target_i - w_drifted_i|`
+  (union of names), charged at `costBpsPerSide >= 10`. It is strictly `> 0` even when membership and
+  target weights are unchanged, because winners grew and losers shrank. As in the daily harness, each
+  walk-forward fold's first session buys its whole book and its last also sells it; a session with no
+  holdings resets the book, so the next one is charged as a fresh buy.
+- Tests: weights visibly drift (`w_i (1 + r_i) / V`) with 0 turnover on non-rebalance days at 5d and
+  10d; rebalance-day turnover equals the exact `sum |target - drifted|`; cash drifts as `c / V`; a
+  missing outcome drifts with `r = 0`; wipe-out; and the lookahead perturbation test at 1d/5d/10d
+  (future features and the unsettled outcomes of `D-1`, `D` never change membership or target weights
+  decided at `D`; drifted holdings of sessions `<= D-1` are likewise unchanged).
 
 **Metrics** (pooled over the 5 test windows and per fold): net/gross, excess vs SPY and vs the
 equal-weight universe (mean, t, one-sided p), `rawP = max(pUniverse, pSpy)`, net Sharpe, excess
@@ -133,6 +160,8 @@ and a separate test pins the difference.
   2. `maxDrawdownNet <= 0.15` AND `maxDrawdownNet <= 1.25 * maxDrawdownSpy`
   3. `activeSessionFraction >= 0.80` AND `meanHoldingsOnActiveDays >= 10` (cannot hide in cash)
   4. `heldOutEvaluated === false`
+  5. `meanInvestedWeight >= 0.80` (failure reason `MEAN_INVESTED_WEIGHT_BELOW_MIN`): a tight vol target
+     cannot pass the drawdown gate by sitting in 80% cash while staying "active" with 10+ names
   Objective (all gates pass): `score = min(excessSpySharpe, excessUniverseSharpe) + 0.01 * foldsPositive`
   (annualized Sharpe of the pooled daily net-minus-benchmark series). `EXPLORATORY_KEEP` iff
   `score >= championScore + 0.02` (no Champion: `-Infinity`), else `EXPLORATORY_REVERT`.
@@ -174,6 +203,10 @@ verifies the chain, head, monotonic counters, statuses, `heldOutEvaluated`, cost
 
 - `.github/workflows/autoresearch.yml`: standalone, read-only data, budget-capped run of
   `src/autoresearch-cli.ts`, uploads the aggregate-only report, commits nothing without review.
+- `promoted.jsonl` verifier (already enforced in CI by this PR): `promotedAt` must be strict ISO-8601
+  (`YYYY-MM-DDTHH:mm:ss(.sss)?Z` or an exact `YYYY-MM-DD`, real calendar dates, no trailing junk);
+  `firstScoredSessionDate` an exact real `YYYY-MM-DD`; every entry passes the aggregate-only assertion;
+  a `strategyHash` can be promoted at most once.
 - Zone 2 forward paper-tracker: freezes a Champion into `promoted.jsonl` **before** its first scored
   session (`promotedAt < firstScoredSessionDate`, after `2026-11-20`) and scores it on new days only.
 - Bars-only daily catch-up workflow: collects daily bars from Nov 25 onward; no scanner alerts, no

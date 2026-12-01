@@ -8,6 +8,8 @@ import { autoresearchCheckBase, autoresearchLedgerProblems } from "../autoresear
 import { passingMetrics } from "./fixture";
 import {
   assertAutoresearchArtifactAggregateOnly,
+  isStrictDate,
+  isStrictTimestamp,
   assertAutoresearchLedgerDir,
   AutoresearchLedger,
   GENESIS_HASH,
@@ -91,6 +93,11 @@ test("aggregate-only artifact assertion", () => {
   }
 });
 
+test("strict date helpers", () => {
+  assert.ok(isStrictDate("2024-02-29") && !isStrictDate("2026-02-29") && !isStrictDate("2026-12-01garbage"));
+  assert.ok(isStrictTimestamp("2026-12-01T00:00:00.000Z") && isStrictTimestamp("2026-12-01") && !isStrictTimestamp("2026-12-01T24:00:00Z"));
+});
+
 test("ledger location: research-ledger/ is refused", () => {
   assert.throws(() => new AutoresearchLedger("/tmp/x/research-ledger"), /official-research-ledger/u);
   assert.throws(() => assertAutoresearchLedgerDir("/repo/research-ledger/sub"), /official-research-ledger/u);
@@ -116,6 +123,23 @@ test("promoted.jsonl: anti-retroactive promotedAt < firstScoredSessionDate, afte
     assert.match(verifyPromotedText(mk({ promotedAt: "2026-08-01T00:00:00Z", firstScoredSessionDate: "2026-09-01" }), trials).join(), /first-scored-not-after-holdout/u);
     assert.match(verifyPromotedText(mk({ sourceTrialSeq: 1, strategyHash: trials[1]!.strategyHash }), trials).join(), /not-a-kept-trial/u);
     assert.match(verifyPromotedText(mk({ status: "PROVEN" }), trials).join(), /PROVEN/u);
+    // M2: strict ISO-8601 (or exact YYYY-MM-DD) and real calendar dates only.
+    assert.deepEqual(verifyPromotedText(mk({ promotedAt: "2026-12-01" }), trials), []);
+    assert.deepEqual(verifyPromotedText(mk({ promotedAt: "2026-12-01T20:00:00Z" }), trials), []);
+    for (const bad of ["2026-12-01garbage", "2026-12-01T20:00:00", "2026-12-01T20:00:00+00:00", "2026-02-30", "2026-13-01T00:00:00Z", "2026-12-01T25:00:00Z", "2026-12-01T20:00:00.5Z", " 2026-12-01", "2026-12-01\n", "", 5]) {
+      assert.match(verifyPromotedText(mk({ promotedAt: bad }), trials).join(), /promotedAt-not-strict-iso/u, String(bad));
+    }
+    for (const bad of ["2026-12-02garbage", "2026-02-30", "2026-12-2", "20261202"]) {
+      assert.match(verifyPromotedText(mk({ firstScoredSessionDate: bad }), trials).join(), /firstScoredSessionDate-not-strict-date/u, bad);
+    }
+    // M3: aggregate-only on every promoted entry; no duplicate promotions of one strategyHash.
+    assert.match(verifyPromotedText(mk({ securityIds: ["x"] }), trials).join(), /aggregate-only/u);
+    assert.match(verifyPromotedText(mk({ note: "ticker AAPL" }), trials).join(), /aggregate-only/u);
+    const first = JSON.parse(mk({}).trim()) as Record<string, unknown>;
+    const second: Record<string, unknown> = { ...first, promotedSeq: 1, prevHash: first.hash, firstScoredSessionDate: "2026-12-03" };
+    second.hash = recordHash(second);
+    const dup = `${JSON.stringify(first)}\n${JSON.stringify(second)}\n`;
+    assert.match(verifyPromotedText(dup, trials).join(), /line-1:duplicate-promotion/u);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

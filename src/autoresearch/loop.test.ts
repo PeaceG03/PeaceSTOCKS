@@ -56,6 +56,7 @@ test("mutator: hard bounds cannot be mutated around (topK >= 10, maxSingleWeight
     assert.ok(spec.selection.topK >= 10 && spec.selection.exitRank >= spec.selection.topK);
     assert.ok(spec.weighting.maxSingleWeight <= 0.2);
     assert.ok(spec.volFloorAnnualized >= 0.05);
+    assert.ok(spec.selection.topK * spec.weighting.maxSingleWeight >= 1 - 1e-12, "never proposes topK x cap < 1");
     assert.ok(!("costBpsPerSide" in spec));
   }
 });

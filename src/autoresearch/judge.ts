@@ -10,6 +10,7 @@
  *  2. maxDrawdownNet <= 0.15 AND maxDrawdownNet <= 1.25 * maxDrawdownSpy (SPY drawdown required)
  *  3. activeSessionFraction >= 0.80 AND meanHoldingsOnActiveDays >= 10 (cannot hide in cash)
  *  4. heldOutEvaluated === false
+ *  5. meanInvestedWeight >= 0.80 (a tight vol target cannot pass the drawdown gate by sitting in cash)
  * Objective (only when every gate passes):
  *   score = min(excessSpySharpe, excessUniverseSharpe) + 0.01 * foldsPositive
  * (annualized Sharpe of the pooled daily net-minus-benchmark series; fold count as tie-breaker).
@@ -27,6 +28,8 @@ export const GATE_MAX_DRAWDOWN = 0.15;
 export const GATE_MAX_DRAWDOWN_VS_SPY = 1.25;
 export const GATE_MIN_ACTIVE_FRACTION = 0.8;
 export const GATE_MIN_MEAN_HOLDINGS = 10;
+export const GATE_MIN_MEAN_INVESTED_WEIGHT = 0.8;
+export const MEAN_INVESTED_WEIGHT_BELOW_MIN = "MEAN_INVESTED_WEIGHT_BELOW_MIN";
 export const MIN_IMPROVEMENT_EPSILON = 0.02;
 export const FOLD_TIEBREAK_WEIGHT = 0.01;
 
@@ -59,6 +62,7 @@ export function gateFailures(input: Pick<JudgeInput, "metrics" | "costBpsPerSide
   else if (!(m.maxDrawdownNet <= GATE_MAX_DRAWDOWN_VS_SPY * m.maxDrawdownSpy)) out.push("max-drawdown-above-1.25x-spy");
   if (!(m.activeSessionFraction >= GATE_MIN_ACTIVE_FRACTION)) out.push("active-sessions-below-80pct");
   if (!(m.meanHoldingsOnActiveDays >= GATE_MIN_MEAN_HOLDINGS)) out.push("mean-holdings-below-10");
+  if (!(m.meanInvestedWeight >= GATE_MIN_MEAN_INVESTED_WEIGHT)) out.push(MEAN_INVESTED_WEIGHT_BELOW_MIN);
   if (input.heldOutEvaluated !== false) out.push("held-out-evaluated");
   if (!Number.isFinite(searchObjective(m))) out.push("objective-not-finite");
   return out;

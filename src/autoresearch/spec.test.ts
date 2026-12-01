@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { assertEngineCost, MIN_COST_BPS_PER_SIDE, VOL_FLOOR_ANNUALIZED } from "./constants";
-import { cloneSpec, hashStrategySpec, LEGACY_SPECS, PIT_FEATURES, validateStrategySpec, type StrategySpec } from "./spec";
+import { canonicalizeSpec, cloneSpec, hashStrategySpec, LEGACY_SPECS, PIT_FEATURES, validateStrategySpec, type StrategySpec } from "./spec";
 
 const base = (): StrategySpec => cloneSpec(LEGACY_SPECS.lowvol_q50_comp_hyst25_ew);
 const bad = (mutate: (s: Record<string, any>) => void, re: RegExp): void => {
@@ -33,6 +33,7 @@ test("hard bounds fail closed", () => {
   bad((s) => (s.selection.exitRank = 20), /selection.exitRank/u);
   bad((s) => (s.selection.exitRank = 121), /selection.exitRank/u);
   bad((s) => (s.weighting.maxSingleWeight = 0.21), /maxSingleWeight/u);
+  bad((s) => (s.weighting.maxSingleWeight = 0.02), /topK-times-cap-below-1/u); // topK 25 x 0.02 = 50% < 100%
   bad((s) => (s.weighting.maxSingleWeight = 1), /maxSingleWeight/u);
   bad((s) => (s.weighting.volTargetAnnualized = 0.5), /volTargetAnnualized/u);
   bad((s) => (s.weighting.volTargetAnnualized = 0.01), /volTargetAnnualized/u);
@@ -77,21 +78,48 @@ test("risk_adjusted requires requirePositiveSignal (no sign inversion)", () => {
   assert.throws(() => validateStrategySpec(s), /risk_adjusted-requires-positive/u);
 });
 
-test("hashStrategySpec is canonical (key order independent), deterministic, and term-order sensitive", () => {
+test("M1: topK * maxSingleWeight >= 1 (cap can never force cash): topK 10 with maxSingleWeight 0.02 is refused", () => {
+  const s = base() as unknown as Record<string, any>;
+  s.selection = { topK: 10, exitRank: 60 };
+  s.weighting.maxSingleWeight = 0.02;
+  assert.throws(() => validateStrategySpec(s), /topK-times-cap-below-1/u);
+  s.weighting.maxSingleWeight = 0.09; // 10 x 0.09 = 0.9 < 1
+  assert.throws(() => validateStrategySpec(s), /topK-times-cap-below-1/u);
+  s.weighting.maxSingleWeight = 0.1; // exactly 1.0
+  assert.doesNotThrow(() => validateStrategySpec(s));
+  s.selection = { topK: 20, exitRank: 60 };
+  s.weighting.maxSingleWeight = 0.05;
+  assert.doesNotThrow(() => validateStrategySpec(s));
+  s.weighting.maxSingleWeight = 0.049;
+  assert.throws(() => validateStrategySpec(s), /topK-times-cap-below-1/u);
+});
+
+test("hashStrategySpec is canonical: key order AND term order independent, deterministic", () => {
   const a = base();
-  const b = JSON.parse(JSON.stringify(a, Object.keys(a).reverse())) as StrategySpec;
   const reordered: Record<string, unknown> = {};
   for (const k of Object.keys(a).reverse()) reordered[k] = (a as unknown as Record<string, unknown>)[k];
   assert.equal(hashStrategySpec(reordered as unknown as StrategySpec), hashStrategySpec(a));
   assert.equal(hashStrategySpec(cloneSpec(a)), hashStrategySpec(a));
   assert.match(hashStrategySpec(a), /^[0-9a-f]{64}$/u);
-  void b;
-  const c = cloneSpec(a);
-  c.signal.terms.reverse();
-  assert.notEqual(hashStrategySpec(c), hashStrategySpec(a));
+  // hash(terms [A, B]) === hash(terms [B, A]) (and every permutation of the 5-term composite)
+  const two = cloneSpec(a);
+  two.signal.terms = two.signal.terms.slice(0, 2);
+  const swapped = cloneSpec(two);
+  swapped.signal.terms.reverse();
+  assert.notDeepEqual(swapped.signal.terms, two.signal.terms);
+  assert.equal(hashStrategySpec(swapped), hashStrategySpec(two));
+  const rev = cloneSpec(a);
+  rev.signal.terms.reverse();
+  assert.equal(hashStrategySpec(rev), hashStrategySpec(a));
+  assert.deepEqual(canonicalizeSpec(rev), canonicalizeSpec(a));
+  // Canonical form follows PIT_FEATURES order; the legacy composite order is canonical.
+  assert.deepEqual(canonicalizeSpec(rev).signal.terms.map((t) => t.feature), a.signal.terms.map((t) => t.feature));
   const d = cloneSpec(a);
   d.selection.topK = 30;
   assert.notEqual(hashStrategySpec(d), hashStrategySpec(a));
+  const w = cloneSpec(a);
+  w.signal.terms[0]!.weight = 0.3;
+  assert.notEqual(hashStrategySpec(w), hashStrategySpec(a));
 });
 
 test("every legacy spec validates", () => {

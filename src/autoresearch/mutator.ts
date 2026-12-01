@@ -3,11 +3,13 @@
  *
  * PRNG: mulberry32, seeded per trial from sha256(`${seed}:${trialSeq}`) so a resumed run proposes
  * exactly what an uninterrupted run would have proposed at the same trialSeq. Every child is
- * validated by `validateStrategySpec` (the hard bounds cannot be mutated around) and any
+ * validated by `validateStrategySpec` (the hard bounds, including topK * maxSingleWeight >= 1, cannot be
+ * mutated around) and canonicalized (terms sorted) and any
  * `strategyHash` already in `seenHashes` (every trial ever logged) is skipped.
  */
 import { createHash } from "node:crypto";
 import {
+  canonicalizeSpec,
   cloneSpec,
   EXIT_RANK_MAX,
   hashStrategySpec,
@@ -128,7 +130,7 @@ export function proposeChild(parent: StrategySpec, rng: Rng, seenHashes: Readonl
     const child = applyMutation(parent, op, rng);
     let valid: StrategySpec;
     try {
-      valid = validateStrategySpec(child);
+      valid = canonicalizeSpec(validateStrategySpec(child)); // also refuses topK * maxSingleWeight < 1
     } catch {
       continue;
     }

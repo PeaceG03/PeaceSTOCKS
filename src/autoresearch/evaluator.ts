@@ -9,10 +9,17 @@
  * Point-in-time rules (pinned; see docs/AUTORESEARCH_DESIGN.md):
  *  - Session D's weights use only row features of session D (bars <= D) and, for vol targeting, sleeve
  *    returns whose exit is already known at D (`exitDate > sessionDate && exitDate <= D`).
- *  - Settlement lag: the return of session t-1 runs open(t) -> open(t+1), so it is NOT known on t.
- *    On a non-rebalance session (`t % cadence !== 0`) the engine therefore cannot drift weights by
- *    realized returns without lookahead; it holds the last decided weights unchanged
- *    (`w_{i,t} = w_{i,t-1}`, zero voluntary trades, zero turnover cost).
+ *  - Settlement lag: the return of session t-1 runs open(t) -> open(t+1), so it is NOT known when
+ *    session t is DECIDED. Decisions (membership, target weights, vol-target scale) therefore never
+ *    read it. On a non-rebalance session (`t % cadence !== 0`) there is no decision and no trade; the
+ *    portfolio simply holds what it owns, which has DRIFTED by realized returns (accounting, not a
+ *    decision input): after session t, with r = realized return (missing/NaN = 0, r < -1 floored at -1),
+ *    V = 1 + sum_j w_j r_j (cash earns 0) and w_i' = max(0, w_i (1 + r_i)) / V (cash c' = c / V,
+ *    sum w' <= 1; V <= 0 wipes the portfolio to 0). Non-rebalance turnover and cost are 0.
+ *  - On a rebalance session of a multi-day cadence, turnover = sum_i |w_target_i - w_drifted_i|
+ *    (no free daily rebalancing). `rebalanceCadence === 1` keeps the existing daily-harness convention
+ *    sum_i |w_t - w_{t-1}| (previous target, drift within a session ignored), which is what makes
+ *    parity with the streaming evaluator exact.
  *  - Missing / non-finite features exclude the name from eligibility and ranking. A missing outcome
  *    contributes 0 to gross (like 0% cash) with NO renormalization of the survivors.
  *  - Costs: turnover_t = sum_i |w_{i,t} - w_{i,t-1}| (each fold's first session buys everything,
@@ -25,7 +32,7 @@ import { isCompletedPortfolioReturn, volTargetScale } from "../research-round2";
 import { seriesMetrics, type SeriesMetrics } from "../research-stats";
 import type { ColumnarDevData } from "./columnar";
 import { assertDevDate, assertEngineCost, TRADING_DAYS_PER_YEAR, VOL_FLOOR_ANNUALIZED } from "./constants";
-import { validateStrategySpec, VOL_FEATURE, type SignalTerm, type StrategySpec } from "./spec";
+import { canonicalizeSpec, VOL_FEATURE, type SignalTerm, type StrategySpec } from "./spec";
 
 export const WINSORIZE = 0.01;
 export const DEFAULT_FOLDS: FoldConfig = { trainSessions: 63, testSessions: 63, embargoSessions: 2, mode: "rolling" };
@@ -154,10 +161,16 @@ export interface Decisions {
   heldSec: Int32Array;
   heldW: Float64Array;
   heldR: Float64Array;
+  /** true for cadence > 1: held weights drift between rebalances and turnover is vs the drifted entry weights. */
+  driftMode: boolean;
+  /** Pre-trade (drifted) weights at the start of each session; only filled when driftMode. */
+  entryOffsets: Int32Array;
+  entrySec: Int32Array;
+  entryW: Float64Array;
 }
 
 export function decideWeights(data: ColumnarDevData, raw: StrategySpec, cache = new TransformCache(data)): Decisions {
-  const spec = validateStrategySpec(raw);
+  const spec = canonicalizeSpec(raw);
   if (!(spec.volFloorAnnualized >= VOL_FLOOR_ANNUALIZED)) throw new Error("AUTORESEARCH_VOL_FLOOR");
   const floor = spec.volFloorAnnualized;
   const terms = spec.signal.terms;
@@ -174,6 +187,10 @@ export function decideWeights(data: ColumnarDevData, raw: StrategySpec, cache = 
   const target = spec.weighting.volTargetAnnualized;
   const history: Array<{ sessionDate: string; exitDate: string; gross: number }> = [];
 
+  const drift = cadence > 1;
+  const entryOff = new Int32Array(data.sessionCount + 1);
+  const entrySecOut: number[] = [];
+  const entryWOut: number[] = [];
   const outOff = new Int32Array(data.sessionCount + 1);
   const secOut: number[] = [];
   const wOut: number[] = [];
@@ -184,6 +201,7 @@ export function decideWeights(data: ColumnarDevData, raw: StrategySpec, cache = 
 
   for (let t = 0; t < data.sessionCount; t += 1) {
     outOff[t] = secOut.length;
+    entryOff[t] = entrySecOut.length;
     const lo = off[t]!;
     const hi = off[t + 1]!;
     const date = data.dates[t]!;
@@ -266,14 +284,29 @@ export function decideWeights(data: ColumnarDevData, raw: StrategySpec, cache = 
       if (!(scale >= 0 && scale <= 1)) throw new Error("AUTORESEARCH_SCALE");
       const w = new Float64Array(n);
       for (let i = 0; i < n; i += 1) w[i] = sleeve[i]! * scale;
+      if (drift && carrySec && carryW) {
+        // Pre-trade holdings are the DRIFTED weights; turnover is measured against them.
+        for (let i = 0; i < carrySec.length; i += 1) {
+          entrySecOut.push(carrySec[i]!);
+          entryWOut.push(carryW[i]!);
+        }
+      }
       carrySec = Int32Array.from(heldRows.map((r) => data.securityIdx[r]!));
       carrySleeve = sleeve;
       carryW = w;
     }
 
+    if (drift && t % cadence !== 0 && carrySec && carryW) {
+      for (let i = 0; i < carrySec.length; i += 1) {
+        entrySecOut.push(carrySec[i]!);
+        entryWOut.push(carryW[i]!);
+      }
+    }
+
     if (carrySec && carryW && carrySleeve) {
       let exposure = 0;
       let sleeveGross = 0;
+      const rs = new Float64Array(carrySec.length);
       for (let i = 0; i < carrySec.length; i += 1) {
         const s = carrySec[i]!;
         const w = carryW[i]!;
@@ -284,15 +317,45 @@ export function decideWeights(data: ColumnarDevData, raw: StrategySpec, cache = 
         secOut.push(s);
         wOut.push(w);
         rOut.push(r);
+        rs[i] = r;
         if (Number.isFinite(r)) sleeveGross += carrySleeve[i]! * r;
       }
       if (exposure > 1 + 1e-12) throw new Error("AUTORESEARCH_EXPOSURE");
+      if (drift) {
+        // Honest drift of what the portfolio owns after this session (no trade; cash earns 0).
+        let v = 1;
+        let vs = 1;
+        const rc = new Float64Array(rs.length);
+        for (let i = 0; i < rs.length; i += 1) {
+          rc[i] = Number.isFinite(rs[i]!) ? Math.max(rs[i]!, -1) : 0;
+          v += carryW[i]! * rc[i]!;
+          vs += carrySleeve[i]! * rc[i]!;
+        }
+        const nextW = new Float64Array(rs.length);
+        const nextSleeve = new Float64Array(rs.length);
+        for (let i = 0; i < rs.length; i += 1) {
+          nextW[i] = v > 0 ? Math.max(0, carryW[i]! * (1 + rc[i]!)) / v : 0;
+          nextSleeve[i] = vs > 0 ? Math.max(0, carrySleeve[i]! * (1 + rc[i]!)) / vs : 0;
+        }
+        carryW = nextW;
+        carrySleeve = nextSleeve;
+      }
       history.push({ sessionDate: date, exitDate: data.exitDates[t]!, gross: sleeveGross });
     } else history.push({ sessionDate: date, exitDate: data.exitDates[t]!, gross: 0 });
     for (let r = lo; r < hi; r += 1) rowOf[data.securityIdx[r]!] = -1;
   }
   outOff[data.sessionCount] = secOut.length;
-  return { heldOffsets: outOff, heldSec: Int32Array.from(secOut), heldW: Float64Array.from(wOut), heldR: Float64Array.from(rOut) };
+  entryOff[data.sessionCount] = entrySecOut.length;
+  return {
+    heldOffsets: outOff,
+    heldSec: Int32Array.from(secOut),
+    heldW: Float64Array.from(wOut),
+    heldR: Float64Array.from(rOut),
+    driftMode: drift,
+    entryOffsets: entryOff,
+    entrySec: Int32Array.from(entrySecOut),
+    entryW: Float64Array.from(entryWOut),
+  };
 }
 
 /** Same accounting as `simulateList` (weights path) over one session range. */
@@ -306,6 +369,9 @@ export function simulateRange(
   const prevW = new Float64Array(data.securityCount);
   const cur = new Uint8Array(data.securityCount);
   let prevList: number[] = [];
+  const driftScratch = new Float64Array(data.securityCount);
+  const driftSeen = new Uint8Array(data.securityCount);
+  let driftHeld = false;
   const out: Array<DailyResult & { invested: number }> = [];
   for (let i = range.start; i <= range.end; i += 1) {
     const h0 = d.heldOffsets[i]!;
@@ -324,6 +390,26 @@ export function simulateRange(
     }
     let turnover = 0;
     const nowList: number[] = [];
+    if (d.driftMode) {
+      // Multi-day cadence: turnover vs the DRIFTED pre-trade weights (0 on non-rebalance sessions).
+      if (h1 === h0) driftHeld = false;
+      else if (!driftHeld || i === range.start) for (let k = h0; k < h1; k += 1) turnover += d.heldW[k]!;
+      else {
+        const e0 = d.entryOffsets[i]!;
+        const e1 = d.entryOffsets[i + 1]!;
+        for (let k = e0; k < e1; k += 1) driftScratch[d.entrySec[k]!] = d.entryW[k]!;
+        for (let k = h0; k < h1; k += 1) {
+          const sec = d.heldSec[k]!;
+          turnover += Math.abs(d.heldW[k]! - driftScratch[sec]!);
+          driftSeen[sec] = 1;
+        }
+        for (let k = e0; k < e1; k += 1) if (!driftSeen[d.entrySec[k]!]) turnover += d.entryW[k]!;
+        for (let k = e0; k < e1; k += 1) driftScratch[d.entrySec[k]!] = 0;
+        for (let k = h0; k < h1; k += 1) driftSeen[d.heldSec[k]!] = 0;
+      }
+      if (h1 > h0) driftHeld = true;
+      if (i === range.end) for (let k = h0; k < h1; k += 1) turnover += d.heldW[k]!;
+    } else {
     for (let k = h0; k < h1; k += 1) {
       const w = d.heldW[k]!;
       if (!(w > 0)) continue;
@@ -341,6 +427,7 @@ export function simulateRange(
       cur[s] = 0;
       prevW[s] = d.heldW[k]!;
       prevList.push(s);
+    }
     }
     const cost = turnover * rate;
     const spy = data.spyReturns[i]!;
