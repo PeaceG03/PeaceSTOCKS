@@ -12,9 +12,11 @@
  * refused anywhere); heldOutEvaluated === false; dev window strictly before the holdout;
  * cost >= 10 bps/side; strategyHash = hashStrategySpec(spec) and unique; aggregate-only content.
  *
- * promoted.jsonl (Zone 2, used by PR #153): hash-chained the same way; each line freezes a Champion
- * `strategyHash` that must be an EXPLORATORY_KEEP trial, with `promotedAt` (UTC date part)
- * strictly before `firstScoredSessionDate`, which must be after the holdout end (true forward days).
+ * promoted.jsonl (Zone 2, read by src/autoresearch/forward-tracker.ts): hash-chained the same way;
+ * each line freezes a Champion: `strategyHash`, its full `spec` (hash must match), the source
+ * EXPLORATORY_KEEP trial (`sourceTrialSeq` + `sourceTrialHash`, the trial line's own chain hash),
+ * `promotedAt` (ISO timestamp; its UTC date part strictly before `firstScoredSessionDate`), and
+ * `firstScoredSessionDate` strictly after the holdout end (true forward days). One line per Champion.
  */
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -61,12 +63,26 @@ export interface TrialRecord extends TrialBody {
   hash: string;
 }
 
+export interface PromotedBody {
+  strategyHash: string;
+  spec: StrategySpec;
+  sourceTrialSeq: number;
+  /** The source trial line's own chain `hash` (pins the exact KEEP record, not only its spec). */
+  sourceTrialHash: string;
+  promotedAt: string;
+  firstScoredSessionDate: string;
+  status: typeof PROMOTED_STATUS;
+  heldOutEvaluated: false;
+}
+
 export interface PromotedRecord {
   promotedSeq: number;
   prevHash: string;
   hash: string;
   strategyHash: string;
+  spec: StrategySpec;
   sourceTrialSeq: number;
+  sourceTrialHash: string;
   promotedAt: string;
   firstScoredSessionDate: string;
   status: typeof PROMOTED_STATUS;
@@ -180,6 +196,32 @@ export function isStrictTimestamp(v: unknown): v is string {
   return !!m && isStrictDate(m[1]);
 }
 
+/**
+ * Anti-retroactive / post-holdout problems of ONE promoted entry (empty = ok). Shared by the ledger
+ * verifier and the forward tracker (which re-checks every entry before scoring it):
+ *  - `promotedAt` is a strict ISO timestamp and its date part is strictly before `firstScoredSessionDate`
+ *  - `firstScoredSessionDate` is a strict real date strictly after the sealed holdout end (`> 2026-11-20`)
+ *  - `spec` is a valid StrategySpec whose hash equals `strategyHash`
+ */
+export function promotedEntryProblems(r: Partial<PromotedBody> | undefined): string[] {
+  const out: string[] = [];
+  if (!r || typeof r !== "object") return ["not-object"];
+  if (!isStrictTimestamp(r.promotedAt)) out.push("promotedAt-not-strict-iso");
+  if (!isStrictDate(r.firstScoredSessionDate)) out.push("firstScoredSessionDate-not-strict-date");
+  if (!isStrictTimestamp(r.promotedAt) || !isStrictDate(r.firstScoredSessionDate)) out.push("dates");
+  else {
+    const promotedDay = r.promotedAt.slice(0, 10);
+    if (!(promotedDay < r.firstScoredSessionDate)) out.push("retroactive:promotedAt>=firstScoredSessionDate");
+    if (!(r.firstScoredSessionDate > HOLDOUT_END)) out.push("first-scored-not-after-holdout");
+  }
+  try {
+    if (hashStrategySpec(validateStrategySpec(r.spec)) !== r.strategyHash) out.push("spec-hash-mismatch");
+  } catch {
+    out.push("spec-invalid");
+  }
+  return out;
+}
+
 /** Every problem with a promoted.jsonl text against the trials it refers to. */
 export function verifyPromotedText(text: string, trials: readonly TrialRecord[]): string[] {
   const problems: string[] = [];
@@ -189,6 +231,10 @@ export function verifyPromotedText(text: string, trials: readonly TrialRecord[])
   const promotedHashes = new Set<string>();
   for (const [k, r] of rows.entries()) {
     const at = `promoted:line-${k}`;
+    if (!r || typeof r !== "object") {
+      problems.push(`${at}:not-object`);
+      continue;
+    }
     try {
       assertAutoresearchArtifactAggregateOnly(r, at);
     } catch (e) {
@@ -201,16 +247,10 @@ export function verifyPromotedText(text: string, trials: readonly TrialRecord[])
     if (r.hash !== recordHash(r as unknown as Record<string, unknown>)) problems.push(`${at}:hash`);
     if (r.status !== PROMOTED_STATUS) problems.push(`${at}:status`);
     if (r.heldOutEvaluated !== false) problems.push(`${at}:heldOutEvaluated`);
-    const src = trials[r.sourceTrialSeq];
+    const src = Number.isInteger(r.sourceTrialSeq) ? trials[r.sourceTrialSeq] : undefined;
     if (!src || src.strategyHash !== r.strategyHash || src.decision !== "EXPLORATORY_KEEP") problems.push(`${at}:not-a-kept-trial`);
-    const promotedDay = isStrictTimestamp(r.promotedAt) ? r.promotedAt.slice(0, 10) : "";
-    if (!isStrictTimestamp(r.promotedAt)) problems.push(`${at}:promotedAt-not-strict-iso`);
-    if (!isStrictDate(r.firstScoredSessionDate)) problems.push(`${at}:firstScoredSessionDate-not-strict-date`);
-    if (!promotedDay || !isStrictDate(r.firstScoredSessionDate)) problems.push(`${at}:dates`);
-    else {
-      if (!(promotedDay < r.firstScoredSessionDate)) problems.push(`${at}:retroactive:promotedAt>=firstScoredSessionDate`);
-      if (!(r.firstScoredSessionDate > HOLDOUT_END)) problems.push(`${at}:first-scored-not-after-holdout`);
-    }
+    else if (src.hash !== r.sourceTrialHash) problems.push(`${at}:sourceTrialHash`);
+    for (const p of promotedEntryProblems(r)) problems.push(`${at}:${p}`);
     prev = typeof r.hash === "string" ? r.hash : prev;
   }
   return problems;
@@ -263,6 +303,50 @@ export class AutoresearchLedger {
     appendFileSync(this.trialsPath, `${JSON.stringify(rec)}\n`, { flag: "a" });
     writeFileSync(`${this.headPath}.tmp`, `${JSON.stringify({ trialSeq, hash: rec.hash })}\n`);
     renameSync(`${this.headPath}.tmp`, this.headPath);
+    return rec;
+  }
+
+  get promotedPath(): string {
+    return join(this.dir, PROMOTED_FILE);
+  }
+
+  /** Verified promoted records (throws AUTORESEARCH_LEDGER_TAMPERED on any problem). */
+  readPromoted(trials: readonly TrialRecord[] = this.read()): PromotedRecord[] {
+    const text = existsSync(this.promotedPath) ? readFileSync(this.promotedPath, "utf8") : "";
+    const problems = verifyPromotedText(text, trials);
+    if (problems.length) throw new Error(`${AUTORESEARCH_LEDGER_TAMPERED}:${problems.join(",")}`);
+    return text.split("\n").filter((l) => l.length > 0).map((l) => JSON.parse(l) as PromotedRecord);
+  }
+
+  /**
+   * Freeze an EXPLORATORY_KEEP trial as a Zone 2 Champion. `promotedAt` is stamped from the clock
+   * (never caller-supplied), so `firstScoredSessionDate` must be a future day (> today, UTC) and
+   * after the holdout. The line only counts once it is committed and merged before that day (the
+   * forward CLI's --require-committed check reads the commit date of every line).
+   */
+  promote(input: { sourceTrialSeq: number; firstScoredSessionDate: string; now?: () => string }): PromotedRecord {
+    const trials = this.read();
+    const existing = this.readPromoted(trials);
+    const src = trials[input.sourceTrialSeq];
+    if (!src || src.decision !== "EXPLORATORY_KEEP") throw new Error(`${AUTORESEARCH_LEDGER_TAMPERED}:promote:not-a-kept-trial`);
+    const promotedAt = (input.now ?? (() => new Date().toISOString()))();
+    const body: PromotedBody = {
+      strategyHash: src.strategyHash,
+      spec: src.spec,
+      sourceTrialSeq: src.trialSeq,
+      sourceTrialHash: src.hash,
+      promotedAt,
+      firstScoredSessionDate: input.firstScoredSessionDate,
+      status: PROMOTED_STATUS,
+      heldOutEvaluated: false,
+    };
+    const unhashed = finiteJson({ promotedSeq: existing.length, prevHash: existing.at(-1)?.hash ?? GENESIS_HASH, ...body });
+    const rec = { ...unhashed, hash: recordHash(unhashed as unknown as Record<string, unknown>) } as PromotedRecord;
+    const before = existsSync(this.promotedPath) ? readFileSync(this.promotedPath, "utf8") : "";
+    const problems = verifyPromotedText(`${before}${JSON.stringify(rec)}\n`, trials);
+    if (problems.length) throw new Error(`${AUTORESEARCH_LEDGER_TAMPERED}:refusing-promote:${problems.join(",")}`);
+    mkdirSync(this.dir, { recursive: true });
+    appendFileSync(this.promotedPath, `${JSON.stringify(rec)}\n`, { flag: "a" });
     return rec;
   }
 }

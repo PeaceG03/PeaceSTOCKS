@@ -229,6 +229,13 @@ async function main(): Promise<number> {
 }
 
 /**
+ * bars-only-catchup.yml runs the full missing-session refill with this flag: same fetch, write guard,
+ * verify, and coverage check as the weekly refill, but no health check-in (so no health-raised issue),
+ * and the workflow has no scanner dispatch, no chain release, and no alert step. Bars only.
+ */
+export const BARS_ONLY_FLAG = "--bars-only";
+
+/**
  * Pure: the health check-in a gap-refill run writes, or undefined for the read-only probes (--check,
  * --check-asof check coverage for other jobs and never check in). The refill itself checks in both as
  * the weekly run (no argument) and after a scan (--after-scan), on the success and the failure path.
@@ -237,6 +244,7 @@ export function refillCheckin(
   argv: readonly string[],
   outcome: { readonly code: number; readonly behind?: { readonly remaining: number }; readonly runsCheckFailed?: boolean } | { readonly fail: string },
 ): { state: "OK" | "ERROR" | "BEHIND"; message?: string; remaining?: number } | undefined {
+  if (argv.includes(BARS_ONLY_FLAG)) return undefined;
   const afterScan = argv.includes("--after-scan");
   if (argv.length > 0 && !afterScan) return undefined;
   const tag = afterScan ? " (after-scan)" : "";

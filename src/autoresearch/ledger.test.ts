@@ -112,7 +112,7 @@ test("promoted.jsonl: anti-retroactive promotedAt < firstScoredSessionDate, afte
     l.append(body(1, { decision: "EXPLORATORY_REVERT" }));
     const trials = l.read();
     const mk = (over: Record<string, unknown>) => {
-      const r: Record<string, unknown> = { promotedSeq: 0, prevHash: GENESIS_HASH, strategyHash: keep.strategyHash, sourceTrialSeq: 0, promotedAt: "2026-12-01T20:00:00.000Z", firstScoredSessionDate: "2026-12-02", status: "FORWARD_PAPER_EXPLORATORY", heldOutEvaluated: false, ...over };
+      const r: Record<string, unknown> = { promotedSeq: 0, prevHash: GENESIS_HASH, strategyHash: keep.strategyHash, spec: keep.spec, sourceTrialSeq: 0, sourceTrialHash: keep.hash, promotedAt: "2026-12-01T20:00:00.000Z", firstScoredSessionDate: "2026-12-02", status: "FORWARD_PAPER_EXPLORATORY", heldOutEvaluated: false, ...over };
       r.hash = recordHash(r);
       return `${JSON.stringify(r)}\n`;
     };
@@ -140,6 +140,33 @@ test("promoted.jsonl: anti-retroactive promotedAt < firstScoredSessionDate, afte
     second.hash = recordHash(second);
     const dup = `${JSON.stringify(first)}\n${JSON.stringify(second)}\n`;
     assert.match(verifyPromotedText(dup, trials).join(), /line-1:duplicate-promotion/u);
+    // PR #153 schema: the frozen spec and the source trial's own chain hash are pinned.
+    assert.match(verifyPromotedText(mk({ sourceTrialHash: "f".repeat(64) }), trials).join(), /sourceTrialHash/u);
+    assert.match(verifyPromotedText(mk({ spec: trials[1]!.spec }), trials).join(), /spec-hash-mismatch/u);
+    assert.match(verifyPromotedText(mk({ spec: { version: 1 } }), trials).join(), /spec-invalid/u);
+    assert.match(verifyPromotedText(mk({ firstScoredSessionDate: "2026-11-20", promotedAt: "2026-11-01T00:00:00Z" }), trials).join(), /first-scored-not-after-holdout/u);
+    assert.deepEqual(verifyPromotedText(mk({ firstScoredSessionDate: "2026-11-21", promotedAt: "2026-11-20T23:59:59Z" }), trials), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("promote(): stamps promotedAt from the clock, pins spec + source hash, refuses retroactive / holdout / non-KEEP", () => {
+  const dir = tmp();
+  try {
+    const l = new AutoresearchLedger(dir);
+    const keep = l.append(body(0));
+    l.append(body(1, { decision: "EXPLORATORY_REVERT" }));
+    const now = () => "2026-12-01T20:00:00.000Z";
+    assert.throws(() => l.promote({ sourceTrialSeq: 1, firstScoredSessionDate: "2026-12-03", now }), /not-a-kept-trial/u);
+    assert.throws(() => l.promote({ sourceTrialSeq: 0, firstScoredSessionDate: "2026-12-01", now }), /retroactive/u);
+    assert.throws(() => l.promote({ sourceTrialSeq: 0, firstScoredSessionDate: "2026-11-30", now }), /retroactive/u);
+    assert.throws(() => l.promote({ sourceTrialSeq: 0, firstScoredSessionDate: "2026-11-20", now: () => "2026-11-01T00:00:00.000Z" }), /first-scored-not-after-holdout/u);
+    const rec = l.promote({ sourceTrialSeq: 0, firstScoredSessionDate: "2026-12-02", now });
+    assert.equal(rec.promotedAt, "2026-12-01T20:00:00.000Z");
+    assert.equal(rec.sourceTrialHash, keep.hash);
+    assert.equal(rec.strategyHash, keep.strategyHash);
+    assert.deepEqual(rec.spec, keep.spec);
+    assert.equal(l.readPromoted().length, 1);
+    assert.throws(() => l.promote({ sourceTrialSeq: 0, firstScoredSessionDate: "2026-12-04", now }), /duplicate-promotion/u);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

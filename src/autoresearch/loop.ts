@@ -53,6 +53,7 @@ export function runAutoresearchLoop(options: LoopOptions): LoopSummary {
   if (!(Number.isInteger(options.seed) && options.seed >= 0)) throw new Error("AUTORESEARCH_SEED");
   const { data } = options;
   if (data.devCacheVersion !== 3) throw new Error("AUTORESEARCH_DEV_CACHE:version");
+  if (data.zone !== "dev") throw new Error(`AUTORESEARCH_ZONE:loop-dev-only:${String(data.zone)}`);
   for (const d of data.dates) assertDevDate(d, "loop-session");
   for (const d of data.exitDates) assertDevDate(d, "loop-exit");
   const devWindow = { from: data.dates[0]!, to: data.dates.at(-1)! };
