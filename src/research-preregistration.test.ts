@@ -71,9 +71,9 @@ test("pre-registration file lists <= 20 well-formed, unrun candidate scoring ide
     }
   }
 
-  // Ledger carries the three official baselines (5+5+5) plus 13 Round 1 and 4 Round 2 idea results.
+  // Ledger carries the three official baselines (5+5+5) plus 13 Round 1, 4 Round 2, and 4 Round 3 idea results.
   const ledger = new AppendOnlyLog<VariantRecord>(`${RESEARCH_LEDGER_DIR}/variants.jsonl`).entries();
-  assert.equal(ledger.length, 32);
+  assert.equal(ledger.length, 36);
 });
 
 test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 27-Nov 19 peek disclosure", async () => {
@@ -101,7 +101,7 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
   assert.equal(poolSize, 36); // 15 baseline + 13 Round 1 ideas + 4 Round 2 sizing variants + 4 Round 3 low-vol variants
   const fam = holmFamily(variants, poolSize);
   assert.equal(fam.familySize, 36);
-  assert.equal(holmFamily(variants).familySize, 32); // only 32 variants have actually been evaluated
+  assert.equal(holmFamily(variants).familySize, 36); // 36 variants have actually been evaluated
 
   const post = entries.find((e) => e.type === "PREREGISTER" && e.baselineVariantsCount === 15) as Record<string, unknown> | undefined;
   assert.ok(post, "post-backfill PREREGISTER missing");
@@ -146,11 +146,29 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
     "hyst25_invvol_voltarget_12",
   ]);
   assert.ok(Object.values(round2Verdicts).every((v) => v === "NOT_PROVEN"));
+  const round3Ideas = entries.find((e) => e.type === "IDEAS_PROVENANCE" && e.runId === "46720126362") as Record<string, unknown> | undefined;
+  assert.ok(round3Ideas, "Round 3 IDEAS_PROVENANCE missing");
+  assert.equal(round3Ideas.mainSha, "a4f115930f40c8de6cd32ad69ad41aa10e516bde");
+  assert.equal(round3Ideas.devCacheVersion, 3);
+  assert.equal(round3Ideas.preregistrationHead, "00a09477c9f5b03b1739ff60edd7e7f580e6bdbba1b9ddf0d223d537c5812b5b");
+  assert.equal(round3Ideas.holmFamilySize, 36);
+  assert.equal(round3Ideas.variantsTried, 36);
+  assert.equal(round3Ideas.heldOutEvaluated, false);
+  assert.equal(round3Ideas.passedDevCount, 0);
+  assert.equal(round3Ideas.variantRecords, 4);
+  const round3Verdicts = round3Ideas.verdicts as Record<string, string>;
+  assert.deepEqual(Object.keys(round3Verdicts), [
+    "lowvol_q50_comp_hyst25_ew",
+    "lowvol_q50_comp_hyst25_invvol",
+    "risk_adj_comp_hyst25_ew",
+    "risk_adj_comp_hyst25_invvol",
+  ]);
+  assert.ok(Object.values(round3Verdicts).every((v) => v === "NOT_PROVEN"));
+  assert.equal(log.read().at(-1)?.entry.type, "IDEAS_PROVENANCE");
   const round2PreregLine = log.read().find((line) => line.entry.type === "PREREGISTER" && line.entry.version === "research-preregistration-round2");
-  assert.equal(log.read().at(-1)?.entry.type, "PREREGISTER");
-  assert.equal(log.read().at(-1)?.entry.version, "research-preregistration-round3");
-  const round3Prereg = log.read().at(-1)?.entry as Record<string, unknown>;
-  assert.equal(log.read().at(-1)?.seq, 7);
+  const round3PreregLine = log.read().find((line) => line.entry.type === "PREREGISTER" && line.entry.version === "research-preregistration-round3");
+  assert.equal(round3PreregLine?.seq, 7);
+  const round3Prereg = round3PreregLine?.entry as Record<string, unknown>;
   assert.equal(round3Prereg.baselineVariantsCount, 32);
   assert.equal(round3Prereg.candidateCount, 4);
   assert.equal(round3Prereg.holmFamilySize, 36);
@@ -186,4 +204,10 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
   assert.equal(verified2.candidateCount, 4);
   assert.equal(verified2.preregistrationHead, lastPreregLine!.hash);
   assert.equal(verified2.preregistrationHead, "a0d90d533f9ed55996bf17548f1f2b9e2a0b94e14704f0243c88cefe8218fdea");
+  const verified3 = verifyCommittedPreregistration(RESEARCH_LEDGER_DIR, { round: 3 });
+  assert.equal(verified3.holmFamilySize, 36);
+  assert.equal(verified3.baselineVariantsCount, 32);
+  assert.equal(verified3.candidateCount, 4);
+  assert.equal(verified3.preregistrationHead, round3PreregLine!.hash);
+  assert.equal(verified3.preregistrationHead, "00a09477c9f5b03b1739ff60edd7e7f580e6bdbba1b9ddf0d223d537c5812b5b");
 });

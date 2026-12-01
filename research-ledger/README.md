@@ -47,6 +47,10 @@ evaluated.
 Then a Round 3 PREREGISTER (2026-12-01) adds four strictly long-only, 100%-invested low-volatility
 selection variants (`lowvol_q50_comp_hyst25_ew`, `lowvol_q50_comp_hyst25_invvol`,
 `risk_adj_comp_hyst25_ew`, `risk_adj_comp_hyst25_invvol`). baselineVariantsCount is 32 (the
-already-registered pool) and holmFamilySize is 36. These four are NOT_RUN: no Round 3 variant or
-held-out registration exists yet, variants tried stays 32 until the dev run, and the held-out window
-is still sealed and not evaluated.
+already-registered pool) and holmFamilySize is 36.
+Then the 4 Round 3 idea evaluations (2026-12-01, GitHub Actions run 46720126362 on main
+a4f11593, derived scanner label "a4f115930f40 scanner-v0.1 config-d003c0562045", DevCacheMeta v3):
+4 variant records and 4 registrations (same sealed held-out window, not evaluated). All 4
+verdicts are NOT_PROVEN (`passedDevCount: 0`). An IDEAS_PROVENANCE entry records the run; the
+latest PREREGISTER remains the Round 3 m=36 record. variants tried = 36. Held-out still not
+evaluated.
