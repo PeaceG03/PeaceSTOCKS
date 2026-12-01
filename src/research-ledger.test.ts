@@ -158,42 +158,48 @@ test("the committed ledger carries the post-floor (v2) baseline under its own de
   assert.ok(derived.some((l) => seal.filter((e) => e.includes(`"scanner":"${l}"`)).length === 5));
   assert.ok(derived.some((l) => l.startsWith("a1d3da46a192") && seal.filter((e) => e.includes(`"scanner":"${l}"`)).length === 13));
   assert.ok(derived.some((l) => l.startsWith("e444ebad8fb0") && seal.filter((e) => e.includes(`"scanner":"${l}"`)).length === 4));
+  assert.ok(derived.some((l) => l.startsWith("a4f115930f40") && seal.filter((e) => e.includes(`"scanner":"${l}"`)).length === 4));
   // Held-out stays sealed: registrations only, all on the reserved window.
   assert.ok(seal.every((e) => /"window":\{"from":"2026-08-27","to":"2026-11-20"\}/u.test(e)), "window");
   assert.ok(seal.every((e) => !/EVALUAT|UNSEAL/u.test(e)), "no evaluation or unseal");
   assert.deepEqual(readdirSync(RESEARCH_LEDGER_DIR).filter((f) => f === "heldout-markers"), []);
 });
 
-test("the committed ledger carries the post-backfill baseline and official idea results: 32 variants, held-out still sealed", async () => {
+test("the committed ledger carries the post-backfill baseline and official idea results: 36 variants, held-out still sealed", async () => {
   const { holmFamily, preregisteredPoolSize } = await import("./research-variants");
   const anchored = (path: string) => ({ anchor: () => gitCommittedHead(path) });
   const variantsPath = join(RESEARCH_LEDGER_DIR, "variants.jsonl");
   const sealPath = join(RESEARCH_LEDGER_DIR, "heldout.jsonl");
   const entries = new AppendOnlyLog<VariantRecord>(variantsPath, undefined, anchored(variantsPath)).entries();
-  assert.equal(entries.length, 32);
+  assert.equal(entries.length, 36);
   const family = holmFamily(entries);
-  assert.equal(family.variantsTried, 32);
-  assert.equal(family.familySize, 32);
+  assert.equal(family.variantsTried, 36);
+  assert.equal(family.familySize, 36);
   const pool = preregisteredPoolSize(RESEARCH_LEDGER_DIR);
-  assert.equal(pool, 36); // 32 registered + 4 Round 3 variants (PREREGISTER only; not evaluated yet)
+  assert.equal(pool, 36);
   assert.equal(holmFamily(entries, pool).familySize, 36);
-  assert.equal(holmFamily(entries).familySize, 32);
+  assert.equal(holmFamily(entries).familySize, 36);
   const baselineNames = ["TOP_15_OVERALL", "TOP_50_OVERALL", "STRONGEST_MOMENTUM", "FASTEST_IMPROVING", "DEFENSIVE_LOW_RISK"];
   const baseline = entries.filter((e) => baselineNames.includes(e.name));
   assert.equal(baseline.length, 15);
   const round2Names = ["hyst25_invvol", "hyst25_voltarget_10", "hyst25_invvol_voltarget_10", "hyst25_invvol_voltarget_12"];
   const round2 = entries.filter((e) => round2Names.includes(e.name));
   assert.equal(round2.length, 4);
+  const round3Names = ["lowvol_q50_comp_hyst25_ew", "lowvol_q50_comp_hyst25_invvol", "risk_adj_comp_hyst25_ew", "risk_adj_comp_hyst25_invvol"];
+  const round3 = entries.filter((e) => round3Names.includes(e.name));
+  assert.equal(round3.length, 4);
   const ideas = entries.filter((e) => !baselineNames.includes(e.name));
-  assert.equal(ideas.length, 17);
+  assert.equal(ideas.length, 21);
   const seal = new AppendOnlyLog<Record<string, unknown>>(sealPath, undefined, anchored(sealPath)).read().map((l) => JSON.stringify(l.entry));
-  assert.equal(seal.length, 32);
+  assert.equal(seal.length, 36);
   const post = seal.filter((e) => e.includes('"scanner":"4bd94e9204d5 scanner-v0.1 config-d003c0562045"'));
   assert.equal(post.length, 5);
   const ideaRegs = seal.filter((e) => e.includes('"scanner":"a1d3da46a192 scanner-v0.1 config-d003c0562045"'));
   assert.equal(ideaRegs.length, 13);
   const round2Regs = seal.filter((e) => e.includes('"scanner":"e444ebad8fb0 scanner-v0.1 config-d003c0562045"'));
   assert.equal(round2Regs.length, 4);
+  const round3Regs = seal.filter((e) => e.includes('"scanner":"a4f115930f40 scanner-v0.1 config-d003c0562045"'));
+  assert.equal(round3Regs.length, 4);
   assert.ok(seal.every((e) => /"window":\{"from":"2026-08-27","to":"2026-11-20"\}/u.test(e)), "window");
   assert.ok(seal.every((e) => !/EVALUAT|UNSEAL/u.test(e)), "no evaluation or unseal");
 });
