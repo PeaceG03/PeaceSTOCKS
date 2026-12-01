@@ -1,4 +1,4 @@
-/** Offline only. Evaluates pre-registered Round 1 (13 ideas, m=28) or Round 2 (4 sizing variants, m=32) on the development window. No provider, object store, network, or credentials. */
+/** Offline only. Evaluates pre-registered Round 1 (13 ideas, m=28), Round 2 (4 sizing variants, m=32), or Round 3 (4 low-vol selection variants, m=36) on the development window. No provider, object store, network, or credentials. */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +18,7 @@ import { dateArg, loadResearchData, researchDataWarning, RESEARCH_LEDGER_DIR, ty
 import { HeldOutSeal, walkForwardFolds, type FoldConfig } from "./research-folds";
 import { ideaListsFromDevFeatureCache, PREREGISTERED_IDEA_IDS, type IdeaSpec } from "./research-idea-scores";
 import { HYST25_REBALANCE_RULE, ROUND2_IDEA_IDS } from "./research-round2";
+import { ROUND3_IDEA_IDS } from "./research-round3";
 import { deriveScannerLabel, SCANNER_LABEL_IS_DERIVED } from "./research-scanner-label";
 import { evaluateStrategy, holmFamily, preregisteredPoolSize, type StrategyConfig, type VariantRecord } from "./research-variants";
 import { assertCostFloor, verdictFor } from "./research-verdict";
@@ -41,6 +42,7 @@ export interface PreregistrationFile {
 
 export const PREREGISTRATION_CONFIG_PATH = new URL("../config/research-preregistration-v1.json", import.meta.url);
 export const PREREGISTRATION_ROUND2_CONFIG_PATH = new URL("../config/research-preregistration-round2.json", import.meta.url);
+export const PREREGISTRATION_ROUND3_CONFIG_PATH = new URL("../config/research-preregistration-round3.json", import.meta.url);
 export const PREREGISTER_UNVERIFIED = "PREREGISTER_UNVERIFIED";
 export const REQUIRED_BASELINE_VARIANTS = 15;
 export const REQUIRED_CANDIDATE_COUNT = 13;
@@ -48,6 +50,9 @@ export const REQUIRED_HOLM_FAMILY_SIZE = 28;
 export const ROUND2_BASELINE_VARIANTS = 28;
 export const ROUND2_CANDIDATE_COUNT = 4;
 export const ROUND2_HOLM_FAMILY_SIZE = 32;
+export const ROUND3_BASELINE_VARIANTS = 32;
+export const ROUND3_CANDIDATE_COUNT = 4;
+export const ROUND3_HOLM_FAMILY_SIZE = 36;
 const DROPPED_IDEA_IDS = ["low_vol_mom_quality_top30", "regime_vol_scaled_mom_top20", "regime_rev_vs_mom_top20"] as const;
 const REPO_TOP = fileURLToPath(new URL("..", import.meta.url));
 const fileSha256 = (path: string): string => createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -82,7 +87,22 @@ export function loadRound2IdeaSpecs(raw?: string): IdeaSpec[] {
   return specs;
 }
 
-export type IdeasRound = 1 | 2;
+export function loadRound3IdeaSpecs(raw?: string): IdeaSpec[] {
+  const doc = JSON.parse(raw ?? readFileSync(PREREGISTRATION_ROUND3_CONFIG_PATH, "utf8")) as PreregistrationFile;
+  const byId = new Map(doc.candidates.map((c) => [c.id, c]));
+  const specs: IdeaSpec[] = [];
+  for (const id of ROUND3_IDEA_IDS) {
+    const row = byId.get(id);
+    if (!row) throw new Error(`PREREGISTERED_IDEA_MISSING:${id}`);
+    if (!(Number.isInteger(row.topN) && row.topN === 25)) throw new Error(`INVALID_IDEA_TOP_N:${id}`);
+    if (row.rebalanceRule !== HYST25_REBALANCE_RULE) throw new Error(`INVALID_IDEA_RULE:${id}`);
+    specs.push({ id, topN: row.topN, rebalanceRule: row.rebalanceRule });
+  }
+  if (doc.candidates.length !== ROUND3_IDEA_IDS.length) throw new Error("PREREGISTERED_IDEA_COUNT");
+  return specs;
+}
+
+export type IdeasRound = 1 | 2 | 3;
 
 export interface VerifiedPreregistration {
   preregistrationHead: string;
@@ -118,11 +138,12 @@ export function parseIdeasRound(args: string[]): IdeasRound {
     const raw = arg(args, "round");
     if (raw === "1") round = 1;
     else if (raw === "2") round = 2;
+    else if (raw === "3") round = 3;
     else throw new Error(`INVALID_IDEAS_ROUND:${raw}`);
   }
   if (hasSuite) {
     const raw = arg(args, "suite");
-    const fromSuite: IdeasRound | undefined = raw === "round1" || raw === "1" ? 1 : raw === "round2" || raw === "2" ? 2 : undefined;
+    const fromSuite: IdeasRound | undefined = raw === "round1" || raw === "1" ? 1 : raw === "round2" || raw === "2" ? 2 : raw === "round3" || raw === "3" ? 3 : undefined;
     if (fromSuite === undefined) throw new Error(`INVALID_IDEAS_SUITE:${raw}`);
     if (round !== undefined && round !== fromSuite) throw new Error(`IDEAS_ROUND_MISMATCH:${round}!=${fromSuite}`);
     round = fromSuite;
@@ -143,19 +164,26 @@ export function verifyCommittedPreregistration(
   if (!entries.some((entry) => entry.type === "PEEK_DISCLOSURE")) {
     throw new Error(`${PREREGISTER_UNVERIFIED}:peek-disclosure`);
   }
-  const want = round === 2
+  const want = round === 3
     ? {
-        baseline: ROUND2_BASELINE_VARIANTS,
-        count: ROUND2_CANDIDATE_COUNT,
-        holm: ROUND2_HOLM_FAMILY_SIZE,
-        ids: ROUND2_IDEA_IDS as readonly string[],
+        baseline: ROUND3_BASELINE_VARIANTS,
+        count: ROUND3_CANDIDATE_COUNT,
+        holm: ROUND3_HOLM_FAMILY_SIZE,
+        ids: ROUND3_IDEA_IDS as readonly string[],
       }
-    : {
-        baseline: REQUIRED_BASELINE_VARIANTS,
-        count: REQUIRED_CANDIDATE_COUNT,
-        holm: REQUIRED_HOLM_FAMILY_SIZE,
-        ids: PREREGISTERED_IDEA_IDS as readonly string[],
-      };
+    : round === 2
+      ? {
+          baseline: ROUND2_BASELINE_VARIANTS,
+          count: ROUND2_CANDIDATE_COUNT,
+          holm: ROUND2_HOLM_FAMILY_SIZE,
+          ids: ROUND2_IDEA_IDS as readonly string[],
+        }
+      : {
+          baseline: REQUIRED_BASELINE_VARIANTS,
+          count: REQUIRED_CANDIDATE_COUNT,
+          holm: REQUIRED_HOLM_FAMILY_SIZE,
+          ids: PREREGISTERED_IDEA_IDS as readonly string[],
+        };
   const preregLines = lines.filter((line) => line.entry.type === "PREREGISTER");
   const latest = [...preregLines].reverse().find((line) => {
     const entry = line.entry;
@@ -254,7 +282,7 @@ export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Pr
   if (args.some((a) => /holdout-eval/u.test(a))) throw new Error("IDEAS_DEV_ONLY:holdout-eval");
   if (args[0] !== "ideas") throw new Error("EXPECTED_IDEAS");
   const round = parseIdeasRound(args);
-  const requiredHolm = round === 2 ? ROUND2_HOLM_FAMILY_SIZE : REQUIRED_HOLM_FAMILY_SIZE;
+  const requiredHolm = round === 3 ? ROUND3_HOLM_FAMILY_SIZE : round === 2 ? ROUND2_HOLM_FAMILY_SIZE : REQUIRED_HOLM_FAMILY_SIZE;
   const out = arg(args, "out");
   mkdirSync(out, { recursive: true });
   const ledgerDir = deps.ledgerDir ?? RESEARCH_LEDGER_DIR;
@@ -277,7 +305,7 @@ export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Pr
     mode: arg(args, "mode", "rolling") === "expanding" ? "expanding" : "rolling",
   };
   const scanner = deps.scannerLabel ?? deriveScannerLabel();
-  const ideas = round === 2 ? loadRound2IdeaSpecs() : loadPreregisteredIdeaSpecs();
+  const ideas = round === 3 ? loadRound3IdeaSpecs() : round === 2 ? loadRound2IdeaSpecs() : loadPreregisteredIdeaSpecs();
   const strategies: StrategyConfig[] = ideas.map((idea) => ({
     name: idea.id,
     candidates: [{ kind: "scanner-list", list: idea.id, scanner }],
@@ -329,14 +357,18 @@ export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Pr
   const sessions = scored.sessions;
   const folds = walkForwardFolds(sessions.length, foldsConfig);
   const poolSize = preregisteredPoolSize(ledgerDir);
-  if (round === 2 && poolSize !== ROUND2_HOLM_FAMILY_SIZE) {
+  // Round 3 is the latest family: the cumulative pool must be exactly m=36.
+  if (round === 3 && poolSize !== ROUND3_HOLM_FAMILY_SIZE) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:prereg-pool:${poolSize}`);
+  }
+  if (round === 2 && poolSize < ROUND2_HOLM_FAMILY_SIZE) {
     throw new Error(`${PREREGISTER_UNVERIFIED}:prereg-pool:${poolSize}`);
   }
   if (round === 1 && poolSize < REQUIRED_HOLM_FAMILY_SIZE) {
     throw new Error(`${PREREGISTER_UNVERIFIED}:prereg-pool:${poolSize}`);
   }
-  // Round 1 stays reproducible at m=28 even after Round 2 is preregistered.
-  // Round 2 evaluates the four new ideas against the cumulative m=32 family.
+  // Round 1 stays reproducible at m=28 and Round 2 at m=32 even after later rounds are preregistered.
+  // Round 3 evaluates the four new ideas against the cumulative m=36 family.
   const preregPool = requiredHolm;
   const log = new AppendOnlyLog<VariantRecord>(variantsPath, undefined, anchored(variantsPath));
   const evaluations = strategies.map((s) => evaluateStrategy(sessions, folds, s, log, preregPool));

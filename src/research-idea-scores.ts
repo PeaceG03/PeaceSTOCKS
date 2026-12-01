@@ -26,6 +26,14 @@ import {
   isRound2IdeaId,
   VOLATILITY_FEATURE,
 } from "./research-round2";
+import {
+  applyRound3Weights,
+  isRound3IdeaId,
+  ROUND3_HELD_KEY,
+  ROUND3_SELECTION_BY_ID,
+  round3PoolScores,
+  type Round3Row,
+} from "./research-round3";
 
 export const IDEA_WINSORIZE = 0.01;
 
@@ -290,6 +298,33 @@ function hyst25PickedIds(session: DevCacheSession, held: Map<string, Set<string>
   return picked;
 }
 
+/**
+ * Round 3 pool at session D: composite (`hysteresis_hold_top25` score) and `VOLATILITY_20D`, both from session
+ * D only, then the selection pool, ranked and run through enter<=25 / exit>60 hysteresis. A held name that is
+ * not in today's pool exits (it can never be retained on a missing / invalid vol).
+ */
+function round3PickedIds(
+  selection: keyof typeof ROUND3_HELD_KEY,
+  session: DevCacheSession,
+  composite: Map<string, number>,
+  held: Map<string, Set<string>>,
+  cache: Map<string, string[]>,
+): string[] {
+  const hit = cache.get(selection);
+  if (hit) return hit;
+  const rows: Round3Row[] = session.candidates.map((candidate) => ({
+    id: candidate.securityId,
+    vol: featureValue(candidate, VOLATILITY_FEATURE),
+    composite: composite.get(candidate.securityId) ?? null,
+  }));
+  const ranked = rankScores(round3PoolScores(selection, rows));
+  const key = ROUND3_HELD_KEY[selection];
+  const picked = applyHysteresis(ranked, held.get(key) ?? new Set(), HYST25_ENTER, HYST25_EXIT);
+  held.set(key, new Set(picked));
+  cache.set(selection, picked);
+  return picked;
+}
+
 export function ideaListsForSession(
   session: DevCacheSession,
   ideas: readonly IdeaSpec[],
@@ -301,7 +336,28 @@ export function ideaListsForSession(
   if (session.candidates.length) {
     const needsHyst25 = ideas.some((idea) => idea.id === HYST25_SOURCE_ID || isRound2IdeaId(idea.id));
     const hyst25 = needsHyst25 ? hyst25PickedIds(session, held) : undefined;
+    const needsRound3 = ideas.some((idea) => isRound3IdeaId(idea.id));
+    const composite = needsRound3
+      ? new Map(scoreIdea(HYST25_SOURCE_ID, session.candidates).map((row) => [row.id, row.score] as const))
+      : new Map<string, number>();
+    const round3Cache = new Map<string, string[]>();
     for (const idea of ideas) {
+      if (isRound3IdeaId(idea.id)) {
+        const hysteresis = parseHysteresis(idea.rebalanceRule);
+        if (idea.rebalanceRule !== HYST25_REBALANCE_RULE || !hysteresis || hysteresis.enter !== HYST25_ENTER || hysteresis.exit !== HYST25_EXIT) {
+          throw new Error(`INVALID_HYSTERESIS:${idea.rebalanceRule}`);
+        }
+        const picked = round3PickedIds(ROUND3_SELECTION_BY_ID[idea.id], session, composite, held, round3Cache);
+        lists[idea.id] = {
+          ids: picked,
+          returns: picked.map((id) => outcomeById.get(id) ?? null),
+          vols: picked.map((id) => {
+            const candidate = byId.get(id);
+            return candidate ? featureValue(candidate, VOLATILITY_FEATURE) : null;
+          }),
+        };
+        continue;
+      }
       if (isRound2IdeaId(idea.id)) {
         if (idea.rebalanceRule !== HYST25_REBALANCE_RULE) throw new Error(`INVALID_HYSTERESIS:${idea.rebalanceRule}`);
         const hysteresis = parseHysteresis(idea.rebalanceRule);
@@ -360,6 +416,7 @@ export function ideaListsForSessions(
   return sessions.map((session) => {
     const row = ideaListsForSession(session, ideas, held);
     applyRound2Weights(row, round2);
+    applyRound3Weights(row);
     return row;
   });
 }
@@ -380,6 +437,7 @@ export async function ideaListsFromDevFeatureCache(
   const meta = await streamDevFeatureCache(cachePath, expectedHeldOutStart, expectedManifest, (session) => {
     const row = ideaListsForSession(session, ideas, held);
     applyRound2Weights(row, round2);
+    applyRound3Weights(row);
     sessions.push(row);
   });
   return { meta, sessions };

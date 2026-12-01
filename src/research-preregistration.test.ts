@@ -98,9 +98,10 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
 
   const variants = new AppendOnlyLog<VariantRecord>(`${RESEARCH_LEDGER_DIR}/variants.jsonl`).entries();
   const poolSize = preregisteredPoolSize(RESEARCH_LEDGER_DIR);
-  assert.equal(poolSize, 32); // 15 baseline + 13 Round 1 ideas + 4 Round 2 sizing variants
+  assert.equal(poolSize, 36); // 15 baseline + 13 Round 1 ideas + 4 Round 2 sizing variants + 4 Round 3 low-vol variants
   const fam = holmFamily(variants, poolSize);
-  assert.equal(fam.familySize, 32);
+  assert.equal(fam.familySize, 36);
+  assert.equal(holmFamily(variants).familySize, 32); // only 32 variants have actually been evaluated
 
   const post = entries.find((e) => e.type === "PREREGISTER" && e.baselineVariantsCount === 15) as Record<string, unknown> | undefined;
   assert.ok(post, "post-backfill PREREGISTER missing");
@@ -145,8 +146,23 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
     "hyst25_invvol_voltarget_12",
   ]);
   assert.ok(Object.values(round2Verdicts).every((v) => v === "NOT_PROVEN"));
-  assert.equal(log.read().at(-1)?.entry.type, "IDEAS_PROVENANCE");
-  const lastPreregLine = [...log.read()].reverse().find((line) => line.entry.type === "PREREGISTER");
+  const round2PreregLine = log.read().find((line) => line.entry.type === "PREREGISTER" && line.entry.version === "research-preregistration-round2");
+  assert.equal(log.read().at(-1)?.entry.type, "PREREGISTER");
+  assert.equal(log.read().at(-1)?.entry.version, "research-preregistration-round3");
+  const round3Prereg = log.read().at(-1)?.entry as Record<string, unknown>;
+  assert.equal(log.read().at(-1)?.seq, 7);
+  assert.equal(round3Prereg.baselineVariantsCount, 32);
+  assert.equal(round3Prereg.candidateCount, 4);
+  assert.equal(round3Prereg.holmFamilySize, 36);
+  assert.equal(round3Prereg.configSha256, sha("config/research-preregistration-round3.json"));
+  assert.equal(round3Prereg.docSha256, sha("docs/RESEARCH_PREREGISTRATION_ROUND3.md"));
+  assert.deepEqual(round3Prereg.candidateIds, [
+    "lowvol_q50_comp_hyst25_ew",
+    "lowvol_q50_comp_hyst25_invvol",
+    "risk_adj_comp_hyst25_ew",
+    "risk_adj_comp_hyst25_invvol",
+  ]);
+  const lastPreregLine = round2PreregLine;
   const lastPrereg = lastPreregLine?.entry as Record<string, unknown> | undefined;
   assert.equal(lastPrereg?.version, "research-preregistration-round2");
   assert.equal(lastPrereg?.baselineVariantsCount, 28);

@@ -1,7 +1,7 @@
 /**
  * Aggregate-only ideas artifact and GitHub step summary. Reuses the baseline
  * validators (no tickers, IDs, FIGIs, or bars; development window stays sealed)
- * and additionally requires Holm family size 28 (Round 1) or 32 (Round 2) and DevCacheMeta v3.
+ * and additionally requires Holm family size 28 (Round 1), 32 (Round 2) or 36 (Round 3) and DevCacheMeta v3.
  */
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -26,7 +26,7 @@ export function assertIdeasReport(report: unknown): void {
   if (record.heldOutEvaluated !== false) throw new Error("DEV_BASELINE_NOT_SEALED:heldOutEvaluated");
   const family = record.familySize;
   const holm = record.holmFamilySize;
-  if (family !== 28 && family !== 32) throw new Error(`${IDEAS_FAMILY_SIZE}:${String(family)}`);
+  if (family !== 28 && family !== 32 && family !== 36) throw new Error(`${IDEAS_FAMILY_SIZE}:${String(family)}`);
   if (holm !== family) throw new Error(`${IDEAS_FAMILY_SIZE}:holm:${String(holm)}`);
   if (record.devCacheVersion !== 3) throw new Error(`${IDEAS_DEV_CACHE}:${String(record.devCacheVersion)}`);
 }

@@ -15,7 +15,7 @@ it. Outside git the anchor fails open (only the head file guards).
 - `heldout.jsonl`: REGISTER / EVALUATE / RESULT / UNSEAL records of the held-out seal; evaluation
   markers go in `heldout-markers/` and are committed too.
 
-- `preregistration.jsonl`: immutable peek contamination disclosure (`2026-08-27..2026-11-19`) and SHA-256 anchored `PREREGISTER` records for Round 1 (`config/research-preregistration-v1.json` / `docs/RESEARCH_PREREGISTRATION.md`, 13 ideas, m=28) and Round 2 (`config/research-preregistration-round2.json` / `docs/RESEARCH_PREREGISTRATION_ROUND2.md`, 4 hyst25 sizing/vol-target variants, cumulative Holm m=32).
+- `preregistration.jsonl`: immutable peek contamination disclosure (`2026-08-27..2026-11-19`) and SHA-256 anchored `PREREGISTER` records for Round 1 (`config/research-preregistration-v1.json` / `docs/RESEARCH_PREREGISTRATION.md`, 13 ideas, m=28), Round 2 (`config/research-preregistration-round2.json` / `docs/RESEARCH_PREREGISTRATION_ROUND2.md`, 4 hyst25 sizing/vol-target variants, cumulative Holm m=32), and Round 3 (`config/research-preregistration-round3.json` / `docs/RESEARCH_PREREGISTRATION_ROUND3.md`, 4 fully-invested low-volatility selection variants, cumulative Holm m=36).
 
 Seeded from the harness-v1 baseline (2026-11-24, scanner "main@f1605fe7 scanner-config-v0.1"):
 5 variants, 5 registrations, held-out not evaluated.
@@ -44,3 +44,9 @@ e444ebad, derived scanner label "e444ebad8fb0 scanner-v0.1 config-d003c0562045",
 verdicts are NOT_PROVEN (`passedDevCount: 0`). An IDEAS_PROVENANCE entry records the run; the
 latest PREREGISTER remains the Round 2 m=32 record. variants tried = 32. Held-out still not
 evaluated.
+Then a Round 3 PREREGISTER (2026-12-01) adds four strictly long-only, 100%-invested low-volatility
+selection variants (`lowvol_q50_comp_hyst25_ew`, `lowvol_q50_comp_hyst25_invvol`,
+`risk_adj_comp_hyst25_ew`, `risk_adj_comp_hyst25_invvol`). baselineVariantsCount is 32 (the
+already-registered pool) and holmFamilySize is 36. These four are NOT_RUN: no Round 3 variant or
+held-out registration exists yet, variants tried stays 32 until the dev run, and the held-out window
+is still sealed and not evaluated.

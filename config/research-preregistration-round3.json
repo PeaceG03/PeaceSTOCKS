@@ -1,0 +1,147 @@
+{
+  "version": "research-preregistration-round3",
+  "createdAt": "2026-12-01",
+  "parentPreregistration": "research-preregistration-round2",
+  "universeRule": "STOCK only, config/eligibility-floor-v2.json, split-adjusted as-known",
+  "sideBySideRule": "Experimental scoring only; live DEFAULT_SCANNER_CONFIG, TOP_15_OVERALL, and config/paper-rules-v5.json remain fixed.",
+  "sourceScore": {
+    "id": "hysteresis_hold_top25",
+    "role": "compositeScore",
+    "definition": "Existing hysteresis_hold_top25 score from scoreIdea: weighted sum of winsorized (1%/99%) cross-sectional z-scores; weights sum to 1.0 (MOMENTUM_60D 0.25, RETURN_20D 0.20, RELATIVE_STRENGTH_MARKET_20D 0.20, VOLATILITY_20D inverted 0.20, AVG_DOLLAR_VOLUME_20D 0.15). Names missing any of the five inputs have no composite.",
+    "signAndRange": "signed, unbounded, about zero-mean (roughly -3..+3); NOT 0..100; higher is better",
+    "note": "Because the existing composite already inverts VOLATILITY_20D at weight 0.20, these variants test a stronger low-volatility tilt on top of that blend."
+  },
+  "selectionHysteresis": {
+    "rebalanceRule": "rank_hysteresis_enter_25_exit_60",
+    "enter": 25,
+    "exit": 60,
+    "topN": 25,
+    "note": "Rank is the 1-based rank within that day's selection pool. Strictly long-only, 100% invested, no leverage, no cash scaling, no vol-target, no regime or down-market tilt."
+  },
+  "developmentWindow": {
+    "from": "2025-03-03",
+    "to": "2026-08-26"
+  },
+  "foldsConfig": {
+    "trainSessions": 63,
+    "testSessions": 63,
+    "embargoSessions": 2,
+    "mode": "rolling"
+  },
+  "heldOutWindow": {
+    "from": "2026-08-27",
+    "to": "2026-11-20"
+  },
+  "heldOutEvaluated": false,
+  "contaminationDisclosure": "2026-08-27..2026-11-20 was previously evaluated in #124 and 2026-08-27..2026-11-19 was peeked in the #127 paper-trading replay (-0.558%/day gross on TOP_15_OVERALL, -13.7% universe). No candidate below was designed or tuned around that peek; no data >= 2026-08-27 may be read during development; Auditor will verify anti-peek compliance before any single HeldOutSeal look.",
+  "holmFamilySize": 36,
+  "baselineVariantsCount": 32,
+  "candidateCount": 4,
+  "passBar": {
+    "requireEveryFoldPositive": true,
+    "minFolds": 3,
+    "alphaHolm": 0.05,
+    "minCostBpsPerSide": 10,
+    "maxDrawdownNet": 0.15,
+    "maxDrawdownSpyMultiple": 1.25
+  },
+  "selectionRules": {
+    "pointInTime": "compositeScore, VOLATILITY_20D, and the cross-sectional median of VOLATILITY_20D use only session D values (bars with sessionDate <= D); D+1 and D+2 are never read when choosing or weighting D",
+    "stockVolFeature": "VOLATILITY_20D",
+    "stockVolUnits": "annualized",
+    "stockVolMethod": "sample standard deviation (ddof=1) of 20 close-to-close daily returns from the last 21 closes with sessionDate <= D, times sqrt(252)",
+    "validVol": "finite number > 0; null, undefined, NaN, +-Infinity, and <= 0 are invalid and the name is excluded from both selection pools (missing vol can never masquerade as low vol)",
+    "medianPopulation": "all session-D candidates with valid VOLATILITY_20D, whether or not they have a composite",
+    "medianFormula": "sort valid vols ascending (N values); odd N: element at 0-based index (N-1)/2; even N: (v[N/2-1] + v[N/2]) / 2; N = 0: no median and the low-vol pool is empty",
+    "lowvolPool": "valid vol AND finite composite AND vol <= median (ties at the median are in)",
+    "riskAdjScore": "composite / max(VOLATILITY_20D, 0.05) over names with valid vol AND finite composite AND composite > 0",
+    "riskAdjPositiveCompositeGate": "composite is signed, so a non-positive composite is excluded: dividing a negative score by a smaller vol would make it more negative and reward higher vol; with composite > 0 the score is strictly positive, increasing in composite and decreasing in vol",
+    "ranking": "score descending, ties broken by securityId.localeCompare ascending (same as rankScores)",
+    "hysteresisExit": "a held name stays only if it is in today's pool AND its 1-based pool rank <= 60; a held name that left the pool (no longer in the low-vol half, composite or vol now invalid, or non-positive composite for risk-adjusted) or has rank > 60 exits at D; a name enters at rank <= 25; held state is kept per pool and is not reset by a session with no candidates",
+    "volFloorAnnualized": 0.05,
+    "equalWeight": "w_i = 1 / N over held names",
+    "invvol": "w_i = (1 / max(vol_i, 0.05)) / sum_j (1 / max(vol_j, 0.05)) over held names; a tiny vol such as 0.001 is floored to 0.05",
+    "invested": "sum_i w_i = 1.0 when N > 0, w_i >= 0, no leverage, no cash scaling; N = 0 leaves the sleeve uninvested at 0% (no invented risk-free rate)",
+    "cashReturn": 0,
+    "turnover": "turnover_t = sum_i |w_{i,t} - w_{i,t-1}| including daily invvol rebalances and hysteresis adds/drops; cost_t = turnover_t * 10 bps / 10000; first session of a range buys from 0; last session of a fold also sells; MIN_COST_BPS_PER_SIDE = 10",
+    "missingOutcome": "weights are decided at D and are not renormalized if a held name later has a missing outcome; that name contributes 0 to gross and its decided weight still participates in turnover"
+  },
+  "candidates": [
+    {
+      "id": "lowvol_q50_comp_hyst25_ew",
+      "family": "lowvol_selection",
+      "description": "Low-vol half (VOLATILITY_20D <= cross-sectional median) ranked by compositeScore, hysteresis enter <= 25 / exit > 60, equal weight, 100% invested.",
+      "rationale": "Tests whether restricting the existing composite ranking to the lower-volatility half of the universe lowers drawdown and fold-to-fold variance while staying fully invested.",
+      "featuresUsed": [
+        "MOMENTUM_60D",
+        "RETURN_20D",
+        "RELATIVE_STRENGTH_MARKET_20D",
+        "VOLATILITY_20D",
+        "AVG_DOLLAR_VOLUME_20D"
+      ],
+      "topN": 25,
+      "rebalanceRule": "rank_hysteresis_enter_25_exit_60",
+      "selection": "lowvol_q50_comp",
+      "sizing": "equal_weight",
+      "volTarget": null,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "lowvol_q50_comp_hyst25_invvol",
+      "family": "lowvol_selection",
+      "description": "Same low-vol-half selection and hysteresis as lowvol_q50_comp_hyst25_ew with inverse-20d-vol weights (vol floor 0.05), 100% invested.",
+      "rationale": "Adds inverse-volatility sizing to the low-vol-half selection to test whether name-level risk parity helps without any cash drag.",
+      "featuresUsed": [
+        "MOMENTUM_60D",
+        "RETURN_20D",
+        "RELATIVE_STRENGTH_MARKET_20D",
+        "VOLATILITY_20D",
+        "AVG_DOLLAR_VOLUME_20D"
+      ],
+      "topN": 25,
+      "rebalanceRule": "rank_hysteresis_enter_25_exit_60",
+      "selection": "lowvol_q50_comp",
+      "sizing": "invvol",
+      "volTarget": null,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "risk_adj_comp_hyst25_ew",
+      "family": "lowvol_selection",
+      "description": "Rank every name with valid vol and composite > 0 by composite / max(VOLATILITY_20D, 0.05), hysteresis enter <= 25 / exit > 60, equal weight, 100% invested.",
+      "rationale": "Tests a continuous risk-adjusted composite (signal per unit of volatility) instead of a hard low-vol filter, fully invested.",
+      "featuresUsed": [
+        "MOMENTUM_60D",
+        "RETURN_20D",
+        "RELATIVE_STRENGTH_MARKET_20D",
+        "VOLATILITY_20D",
+        "AVG_DOLLAR_VOLUME_20D"
+      ],
+      "topN": 25,
+      "rebalanceRule": "rank_hysteresis_enter_25_exit_60",
+      "selection": "risk_adj_comp",
+      "sizing": "equal_weight",
+      "volTarget": null,
+      "status": "NOT_RUN"
+    },
+    {
+      "id": "risk_adj_comp_hyst25_invvol",
+      "family": "lowvol_selection",
+      "description": "Same risk-adjusted composite selection and hysteresis as risk_adj_comp_hyst25_ew with inverse-20d-vol weights (vol floor 0.05), 100% invested.",
+      "rationale": "Combines risk-adjusted selection with inverse-volatility sizing to test the strongest low-volatility tilt in the family without cash drag.",
+      "featuresUsed": [
+        "MOMENTUM_60D",
+        "RETURN_20D",
+        "RELATIVE_STRENGTH_MARKET_20D",
+        "VOLATILITY_20D",
+        "AVG_DOLLAR_VOLUME_20D"
+      ],
+      "topN": 25,
+      "rebalanceRule": "rank_hysteresis_enter_25_exit_60",
+      "selection": "risk_adj_comp",
+      "sizing": "invvol",
+      "volTarget": null,
+      "status": "NOT_RUN"
+    }
+  ]
+}
