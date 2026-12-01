@@ -59,6 +59,7 @@ test("research-ideas.yml workflow wiring: manual-only, main-only, site env, read
   assert.match(cacheStep, /RUNNER_TEMP\/dev-cache/u);
   assert.doesNotMatch(ideasStep, /PEACESTOCKS_R2_|MASSIVE_|CLOUDFLARE_/u);
   assert.match(ideasStep, /research-ideas-cli\.ts ideas/u);
+  assert.match(ideasStep, /--round 2/u);
   assert.match(ideasStep, /--cache "\$RUNNER_TEMP\/dev-cache\/features\.jsonl"/u);
   assert.doesNotMatch(ideasStep, /holdout-eval|unseal/u);
 

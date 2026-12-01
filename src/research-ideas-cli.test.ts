@@ -16,11 +16,14 @@ import {
 import {
   ideasMain,
   loadPreregisteredIdeaSpecs,
+  loadRound2IdeaSpecs,
   loadValidatedIdeaDevCache,
   PREREGISTER_UNVERIFIED,
+  ROUND2_HOLM_FAMILY_SIZE,
   scoreValidatedIdeaDevCache,
   verifyCommittedPreregistration,
 } from "./research-ideas-cli";
+import { ROUND2_IDEA_IDS } from "./research-round2";
 import {
   AGGREGATE_ONLY_LEAK,
   DEV_BASELINE_NOT_SEALED,
@@ -76,6 +79,26 @@ function writeTestPreregistration(
   }
 }
 
+function writeTestPreregistrationRound2(ledgerDir: string, tweak?: (entry: Record<string, unknown>) => void): void {
+  writeTestPreregistration(ledgerDir);
+  const log = new AppendOnlyLog<Record<string, unknown>>(join(ledgerDir, "preregistration.jsonl"));
+  const entry: Record<string, unknown> = {
+    type: "PREREGISTER",
+    version: "research-preregistration-round2",
+    configPath: "config/research-preregistration-round2.json",
+    configSha256: sha("config/research-preregistration-round2.json"),
+    docPath: "docs/RESEARCH_PREREGISTRATION_ROUND2.md",
+    docSha256: sha("docs/RESEARCH_PREREGISTRATION_ROUND2.md"),
+    baselineVariantsCount: 28,
+    candidateIds: [...ROUND2_IDEA_IDS],
+    candidateCount: 4,
+    holmFamilySize: 32,
+    heldOutWindow: { from: "2026-08-27", to: "2026-11-20" },
+  };
+  tweak?.(entry);
+  log.append(entry);
+}
+
 test("ideas CLI is pinned, refuses unseal and holdout-eval, and does not write the repository ledger on a refusal", async () => {
   const files = ["variants.jsonl", "variants.jsonl.head", "heldout.jsonl", "heldout.jsonl.head", "preregistration.jsonl", "preregistration.jsonl.head"];
   const before = files.map((f) => readFileSync(join(RESEARCH_LEDGER_DIR, f), "utf8"));
@@ -98,13 +121,27 @@ test("verifyCommittedPreregistration accepts the committed m=28 record and a val
   assert.equal(official.holmFamilySize, 28);
   assert.equal(official.baselineVariantsCount, 15);
   assert.equal(official.candidateCount, 13);
+  assert.equal(official.round, 1);
   assert.match(official.preregistrationHead, /^[0-9a-f]{64}$/u);
+  const official2 = verifyCommittedPreregistration(RESEARCH_LEDGER_DIR, { round: 2 });
+  assert.equal(official2.holmFamilySize, 32);
+  assert.equal(official2.baselineVariantsCount, 28);
+  assert.equal(official2.candidateCount, 4);
+  assert.equal(official2.round, 2);
+  assert.match(official2.preregistrationHead, /^[0-9a-f]{64}$/u);
+  assert.notEqual(official2.preregistrationHead, official.preregistrationHead);
   const dir = mkdtempSync(join(tmpdir(), "prereg-ok-"));
   try {
     writeTestPreregistration(join(dir, "ledger"));
     const verified = verifyCommittedPreregistration(join(dir, "ledger"));
     assert.equal(verified.holmFamilySize, 28);
     assert.match(verified.preregistrationHead, /^[0-9a-f]{64}$/u);
+    writeTestPreregistrationRound2(join(dir, "ledger2"));
+    const v2 = verifyCommittedPreregistration(join(dir, "ledger2"), { round: 2 });
+    assert.equal(v2.holmFamilySize, ROUND2_HOLM_FAMILY_SIZE);
+    assert.equal(v2.candidateCount, 4);
+    const still1 = verifyCommittedPreregistration(join(dir, "ledger2"), { round: 1 });
+    assert.equal(still1.holmFamilySize, 28);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -171,6 +208,59 @@ test("ideas CLI evaluates all 13 preregistered ideas on the development window, 
     assert.equal(heldout.length, 13);
     assert.ok(heldout.every((line) => line.includes('"type":"REGISTER"') && !/EVALUAT|UNSEAL/u.test(line)));
     assert.deepEqual(readdirSync(out).filter((f) => /jsonl|head|marker/u.test(f)), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ideas CLI --round 2 evaluates the 4 sizing variants at Holm m=32, holdout sealed", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ideas-cli-r2-"));
+  const ledgerDir = join(root, "ledger");
+  const out = join(root, "out");
+  try {
+    writeSyntheticStore(root, { from: "2025-01-01", to: "2025-08-29" });
+    writeTestPreregistrationRound2(ledgerDir);
+    await ideasMain([...base(root, out), "--round", "2"], { ledgerDir, scannerLabel: "test-scanner" });
+    const report = JSON.parse(readFileSync(join(out, "ideas.json"), "utf8")) as {
+      heldOutEvaluated: boolean;
+      developmentTo: string;
+      familySize: number;
+      holmFamilySize: number;
+      preregistrationHead: string;
+      devCacheVersion: number;
+      results: Array<{ record: { name: string }; familySize: number }>;
+    };
+    assert.equal(report.heldOutEvaluated, false);
+    assert.ok(report.developmentTo < "2025-08-01");
+    assert.equal(report.results.length, 4);
+    assert.equal(report.familySize, 32);
+    assert.equal(report.holmFamilySize, 32);
+    assert.equal(report.devCacheVersion, 3);
+    assert.deepEqual(report.results.map((r) => r.record.name), [...ROUND2_IDEA_IDS]);
+    assert.ok(report.results.every((r) => r.familySize === 32));
+    assert.doesNotMatch(JSON.stringify(report), /\b(securityId|currentSymbol|ticker|figi|cusip|isin)\b/iu);
+    assert.doesNotThrow(() => assertIdeasReport(report));
+    const variants = readFileSync(join(ledgerDir, "variants.jsonl"), "utf8").trimEnd().split("\n");
+    const heldout = readFileSync(join(ledgerDir, "heldout.jsonl"), "utf8").trimEnd().split("\n");
+    assert.equal(variants.length, 4);
+    assert.equal(heldout.length, 4);
+    assert.ok(heldout.every((line) => line.includes('"type":"REGISTER"') && !/EVALUAT|UNSEAL/u.test(line)));
+    assert.deepEqual(loadRound2IdeaSpecs().map((s) => s.id), [...ROUND2_IDEA_IDS]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ideas CLI --round 2 refuses a ledger that only has the m=28 PREREGISTER", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ideas-cli-r2-miss-"));
+  const ledgerDir = join(root, "ledger");
+  const out = join(root, "out");
+  try {
+    writeSyntheticStore(root, { from: "2025-01-01", to: "2025-08-29" });
+    writeTestPreregistration(ledgerDir);
+    assert.throws(() => verifyCommittedPreregistration(ledgerDir, { round: 2 }), new RegExp(`${PREREGISTER_UNVERIFIED}:baseline-variants:15`));
+    await assert.rejects(ideasMain([...base(root, out), "--suite", "round2"], { ledgerDir, scannerLabel: "test-scanner" }), new RegExp(`${PREREGISTER_UNVERIFIED}:baseline-variants:15`));
+    assert.equal(existsSync(join(out, "ideas.json")), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -328,6 +418,8 @@ test("ideas artifact validator kills leaks, requires familySize 28 and dev-cache
   assert.throws(() => assertAggregateOnly({ ...cleanReport, ticker: "AAA" }), new RegExp(AGGREGATE_ONLY_LEAK));
   assert.throws(() => assertIdeasReport({ ...cleanReport, familySize: 23 }), new RegExp(IDEAS_FAMILY_SIZE));
   assert.throws(() => assertIdeasReport({ ...cleanReport, holmFamilySize: 23 }), new RegExp(IDEAS_FAMILY_SIZE));
+  assert.doesNotThrow(() => assertIdeasReport({ ...cleanReport, familySize: 32, holmFamilySize: 32 }));
+  assert.throws(() => assertIdeasReport({ ...cleanReport, familySize: 32, holmFamilySize: 28 }), new RegExp(IDEAS_FAMILY_SIZE));
   assert.throws(() => assertIdeasReport({ ...cleanReport, devCacheVersion: 2 }), new RegExp(IDEAS_DEV_CACHE));
   assert.throws(
     () => assertIdeasReport({

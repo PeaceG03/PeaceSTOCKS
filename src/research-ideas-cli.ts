@@ -1,4 +1,4 @@
-/** Offline only. Evaluates the 13 pre-registered ideas on the development window. No provider, object store, network, or credentials. */
+/** Offline only. Evaluates pre-registered Round 1 (13 ideas, m=28) or Round 2 (4 sizing variants, m=32) on the development window. No provider, object store, network, or credentials. */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +17,7 @@ import {
 import { dateArg, loadResearchData, researchDataWarning, RESEARCH_LEDGER_DIR, type ResearchMainDeps } from "./research-harness-cli";
 import { HeldOutSeal, walkForwardFolds, type FoldConfig } from "./research-folds";
 import { ideaListsFromDevFeatureCache, PREREGISTERED_IDEA_IDS, type IdeaSpec } from "./research-idea-scores";
+import { HYST25_REBALANCE_RULE, ROUND2_IDEA_IDS } from "./research-round2";
 import { deriveScannerLabel, SCANNER_LABEL_IS_DERIVED } from "./research-scanner-label";
 import { evaluateStrategy, holmFamily, preregisteredPoolSize, type StrategyConfig, type VariantRecord } from "./research-variants";
 import { assertCostFloor, verdictFor } from "./research-verdict";
@@ -39,10 +40,14 @@ export interface PreregistrationFile {
 }
 
 export const PREREGISTRATION_CONFIG_PATH = new URL("../config/research-preregistration-v1.json", import.meta.url);
+export const PREREGISTRATION_ROUND2_CONFIG_PATH = new URL("../config/research-preregistration-round2.json", import.meta.url);
 export const PREREGISTER_UNVERIFIED = "PREREGISTER_UNVERIFIED";
 export const REQUIRED_BASELINE_VARIANTS = 15;
 export const REQUIRED_CANDIDATE_COUNT = 13;
 export const REQUIRED_HOLM_FAMILY_SIZE = 28;
+export const ROUND2_BASELINE_VARIANTS = 28;
+export const ROUND2_CANDIDATE_COUNT = 4;
+export const ROUND2_HOLM_FAMILY_SIZE = 32;
 const DROPPED_IDEA_IDS = ["low_vol_mom_quality_top30", "regime_vol_scaled_mom_top20", "regime_rev_vs_mom_top20"] as const;
 const REPO_TOP = fileURLToPath(new URL("..", import.meta.url));
 const fileSha256 = (path: string): string => createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -62,11 +67,29 @@ export function loadPreregisteredIdeaSpecs(raw?: string): IdeaSpec[] {
   return specs;
 }
 
+export function loadRound2IdeaSpecs(raw?: string): IdeaSpec[] {
+  const doc = JSON.parse(raw ?? readFileSync(PREREGISTRATION_ROUND2_CONFIG_PATH, "utf8")) as PreregistrationFile;
+  const byId = new Map(doc.candidates.map((c) => [c.id, c]));
+  const specs: IdeaSpec[] = [];
+  for (const id of ROUND2_IDEA_IDS) {
+    const row = byId.get(id);
+    if (!row) throw new Error(`PREREGISTERED_IDEA_MISSING:${id}`);
+    if (!(Number.isInteger(row.topN) && row.topN === 25)) throw new Error(`INVALID_IDEA_TOP_N:${id}`);
+    if (row.rebalanceRule !== HYST25_REBALANCE_RULE) throw new Error(`INVALID_IDEA_RULE:${id}`);
+    specs.push({ id, topN: row.topN, rebalanceRule: row.rebalanceRule });
+  }
+  if (doc.candidates.length !== ROUND2_IDEA_IDS.length) throw new Error("PREREGISTERED_IDEA_COUNT");
+  return specs;
+}
+
+export type IdeasRound = 1 | 2;
+
 export interface VerifiedPreregistration {
   preregistrationHead: string;
-  holmFamilySize: 28;
-  baselineVariantsCount: 15;
-  candidateCount: 13;
+  holmFamilySize: number;
+  baselineVariantsCount: number;
+  candidateCount: number;
+  round: IdeasRound;
 }
 
 interface PreregisterEntry {
@@ -87,10 +110,31 @@ interface PreregisterEntry {
  * uncommitted rewrite of the log fails closed. In a temp test ledger the anchor is
  * undefined (the file is not in git) and the on-disk head file still guards the chain.
  */
+export function parseIdeasRound(args: string[]): IdeasRound {
+  const hasRound = args.includes("--round");
+  const hasSuite = args.includes("--suite");
+  let round: IdeasRound | undefined;
+  if (hasRound) {
+    const raw = arg(args, "round");
+    if (raw === "1") round = 1;
+    else if (raw === "2") round = 2;
+    else throw new Error(`INVALID_IDEAS_ROUND:${raw}`);
+  }
+  if (hasSuite) {
+    const raw = arg(args, "suite");
+    const fromSuite: IdeasRound | undefined = raw === "round1" || raw === "1" ? 1 : raw === "round2" || raw === "2" ? 2 : undefined;
+    if (fromSuite === undefined) throw new Error(`INVALID_IDEAS_SUITE:${raw}`);
+    if (round !== undefined && round !== fromSuite) throw new Error(`IDEAS_ROUND_MISMATCH:${round}!=${fromSuite}`);
+    round = fromSuite;
+  }
+  return round ?? 1;
+}
+
 export function verifyCommittedPreregistration(
   ledgerDir: string,
-  options: { repoRoot?: string } = {},
+  options: { repoRoot?: string; round?: IdeasRound } = {},
 ): VerifiedPreregistration {
+  const round = options.round ?? 1;
   const path = join(ledgerDir, "preregistration.jsonl");
   if (!existsSync(path)) throw new Error(`${PREREGISTER_UNVERIFIED}:missing-log`);
   const log = new AppendOnlyLog<PreregisterEntry>(path, undefined, { anchor: () => gitCommittedHead(path) });
@@ -99,25 +143,52 @@ export function verifyCommittedPreregistration(
   if (!entries.some((entry) => entry.type === "PEEK_DISCLOSURE")) {
     throw new Error(`${PREREGISTER_UNVERIFIED}:peek-disclosure`);
   }
+  const want = round === 2
+    ? {
+        baseline: ROUND2_BASELINE_VARIANTS,
+        count: ROUND2_CANDIDATE_COUNT,
+        holm: ROUND2_HOLM_FAMILY_SIZE,
+        ids: ROUND2_IDEA_IDS as readonly string[],
+      }
+    : {
+        baseline: REQUIRED_BASELINE_VARIANTS,
+        count: REQUIRED_CANDIDATE_COUNT,
+        holm: REQUIRED_HOLM_FAMILY_SIZE,
+        ids: PREREGISTERED_IDEA_IDS as readonly string[],
+      };
   const preregLines = lines.filter((line) => line.entry.type === "PREREGISTER");
-  const latest = preregLines.at(-1);
-  if (!latest) throw new Error(`${PREREGISTER_UNVERIFIED}:preregister`);
-  const entry = latest.entry;
-  if (entry.baselineVariantsCount !== REQUIRED_BASELINE_VARIANTS) {
-    throw new Error(`${PREREGISTER_UNVERIFIED}:baseline-variants:${String(entry.baselineVariantsCount)}`);
-  }
-  if (entry.candidateCount !== REQUIRED_CANDIDATE_COUNT) {
-    throw new Error(`${PREREGISTER_UNVERIFIED}:candidate-count:${String(entry.candidateCount)}`);
-  }
-  const implied = (entry.baselineVariantsCount ?? 0) + (entry.candidateCount ?? 0);
-  const holm = entry.holmFamilySize ?? implied;
-  if (holm !== REQUIRED_HOLM_FAMILY_SIZE) {
-    throw new Error(`${PREREGISTER_UNVERIFIED}:holm-family-size:${String(holm)}`);
-  }
-  const ids = entry.candidateIds ?? [];
-  if (ids.length !== PREREGISTERED_IDEA_IDS.length || ids.some((id, i) => id !== PREREGISTERED_IDEA_IDS[i])) {
+  const latest = [...preregLines].reverse().find((line) => {
+    const entry = line.entry;
+    const implied = (entry.baselineVariantsCount ?? 0) + (entry.candidateCount ?? 0);
+    const holm = entry.holmFamilySize ?? implied;
+    const ids = entry.candidateIds ?? [];
+    return (
+      entry.baselineVariantsCount === want.baseline &&
+      entry.candidateCount === want.count &&
+      holm === want.holm &&
+      ids.length === want.ids.length &&
+      ids.every((id, i) => id === want.ids[i])
+    );
+  });
+  if (!latest) {
+    const last = preregLines.at(-1);
+    if (!last) throw new Error(`${PREREGISTER_UNVERIFIED}:preregister`);
+    const entry = last.entry;
+    if (entry.baselineVariantsCount !== want.baseline) {
+      throw new Error(`${PREREGISTER_UNVERIFIED}:baseline-variants:${String(entry.baselineVariantsCount)}`);
+    }
+    if (entry.candidateCount !== want.count) {
+      throw new Error(`${PREREGISTER_UNVERIFIED}:candidate-count:${String(entry.candidateCount)}`);
+    }
+    const implied = (entry.baselineVariantsCount ?? 0) + (entry.candidateCount ?? 0);
+    const holm = entry.holmFamilySize ?? implied;
+    if (holm !== want.holm) {
+      throw new Error(`${PREREGISTER_UNVERIFIED}:holm-family-size:${String(holm)}`);
+    }
     throw new Error(`${PREREGISTER_UNVERIFIED}:candidate-ids`);
   }
+  const entry = latest.entry;
+  const ids = entry.candidateIds ?? [];
   for (const dropped of DROPPED_IDEA_IDS) {
     if (ids.includes(dropped)) throw new Error(`${PREREGISTER_UNVERIFIED}:dropped-idea:${dropped}`);
   }
@@ -135,9 +206,10 @@ export function verifyCommittedPreregistration(
   }
   return {
     preregistrationHead: latest.hash,
-    holmFamilySize: REQUIRED_HOLM_FAMILY_SIZE,
-    baselineVariantsCount: REQUIRED_BASELINE_VARIANTS,
-    candidateCount: REQUIRED_CANDIDATE_COUNT,
+    holmFamilySize: want.holm,
+    baselineVariantsCount: want.baseline,
+    candidateCount: want.count,
+    round,
   };
 }
 
@@ -181,12 +253,14 @@ export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Pr
   if (args.includes("unseal") || args[0] === "unseal") throw new Error("IDEAS_DEV_ONLY:unseal");
   if (args.some((a) => /holdout-eval/u.test(a))) throw new Error("IDEAS_DEV_ONLY:holdout-eval");
   if (args[0] !== "ideas") throw new Error("EXPECTED_IDEAS");
+  const round = parseIdeasRound(args);
+  const requiredHolm = round === 2 ? ROUND2_HOLM_FAMILY_SIZE : REQUIRED_HOLM_FAMILY_SIZE;
   const out = arg(args, "out");
   mkdirSync(out, { recursive: true });
   const ledgerDir = deps.ledgerDir ?? RESEARCH_LEDGER_DIR;
   mkdirSync(ledgerDir, { recursive: true });
-  // Verify the committed m=28 PREREGISTER before opening prices or registering/evaluating.
-  const prereg = verifyCommittedPreregistration(ledgerDir);
+  // Verify the committed PREREGISTER for this round before opening prices or registering/evaluating.
+  const prereg = verifyCommittedPreregistration(ledgerDir, { round });
   const anchored = (path: string) => ({ anchor: () => gitCommittedHead(path) });
   const sealPath = join(ledgerDir, "heldout.jsonl");
   const variantsPath = join(ledgerDir, "variants.jsonl");
@@ -203,7 +277,7 @@ export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Pr
     mode: arg(args, "mode", "rolling") === "expanding" ? "expanding" : "rolling",
   };
   const scanner = deps.scannerLabel ?? deriveScannerLabel();
-  const ideas = loadPreregisteredIdeaSpecs();
+  const ideas = round === 2 ? loadRound2IdeaSpecs() : loadPreregisteredIdeaSpecs();
   const strategies: StrategyConfig[] = ideas.map((idea) => ({
     name: idea.id,
     candidates: [{ kind: "scanner-list", list: idea.id, scanner }],
@@ -254,16 +328,22 @@ export async function ideasMain(args: string[], deps: ResearchMainDeps = {}): Pr
   if (scored.sessions.length < 3) throw new Error("INSUFFICIENT_DEVELOPMENT_DATA");
   const sessions = scored.sessions;
   const folds = walkForwardFolds(sessions.length, foldsConfig);
-  const preregPool = preregisteredPoolSize(ledgerDir);
-  if (preregPool !== REQUIRED_HOLM_FAMILY_SIZE) {
-    throw new Error(`${PREREGISTER_UNVERIFIED}:prereg-pool:${preregPool}`);
+  const poolSize = preregisteredPoolSize(ledgerDir);
+  if (round === 2 && poolSize !== ROUND2_HOLM_FAMILY_SIZE) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:prereg-pool:${poolSize}`);
   }
+  if (round === 1 && poolSize < REQUIRED_HOLM_FAMILY_SIZE) {
+    throw new Error(`${PREREGISTER_UNVERIFIED}:prereg-pool:${poolSize}`);
+  }
+  // Round 1 stays reproducible at m=28 even after Round 2 is preregistered.
+  // Round 2 evaluates the four new ideas against the cumulative m=32 family.
+  const preregPool = requiredHolm;
   const log = new AppendOnlyLog<VariantRecord>(variantsPath, undefined, anchored(variantsPath));
   const evaluations = strategies.map((s) => evaluateStrategy(sessions, folds, s, log, preregPool));
   const all = log.entries();
   const family = holmFamily(all, preregPool);
   const { variantsTried, familySize } = family;
-  if (familySize !== REQUIRED_HOLM_FAMILY_SIZE) {
+  if (familySize !== requiredHolm) {
     throw new Error(`${PREREGISTER_UNVERIFIED}:family-size:${familySize}`);
   }
   const results = evaluations.map((evaluation) => {

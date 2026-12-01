@@ -98,9 +98,9 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
 
   const variants = new AppendOnlyLog<VariantRecord>(`${RESEARCH_LEDGER_DIR}/variants.jsonl`).entries();
   const poolSize = preregisteredPoolSize(RESEARCH_LEDGER_DIR);
-  assert.equal(poolSize, 28); // 15 post-backfill baseline variants + 13 pre-registered ideas
+  assert.equal(poolSize, 32); // 15 baseline + 13 Round 1 ideas + 4 Round 2 sizing variants
   const fam = holmFamily(variants, poolSize);
-  assert.equal(fam.familySize, 28);
+  assert.equal(fam.familySize, 32);
 
   const post = entries.find((e) => e.type === "PREREGISTER" && e.baselineVariantsCount === 15) as Record<string, unknown> | undefined;
   assert.ok(post, "post-backfill PREREGISTER missing");
@@ -127,11 +127,27 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
   const verdicts = ideas.verdicts as Record<string, string>;
   assert.equal(Object.keys(verdicts).length, 13);
   assert.ok(Object.values(verdicts).every((v) => v === "NOT_PROVEN"));
-  const lastPrereg = [...entries].reverse().find((e) => e.type === "PREREGISTER") as Record<string, unknown> | undefined;
-  assert.equal(lastPrereg?.baselineVariantsCount, 15);
-  assert.equal(lastPrereg?.holmFamilySize, 28);
+  const lastPreregLine = [...log.read()].reverse().find((line) => line.entry.type === "PREREGISTER");
+  const lastPrereg = lastPreregLine?.entry as Record<string, unknown> | undefined;
+  assert.equal(lastPrereg?.version, "research-preregistration-round2");
+  assert.equal(lastPrereg?.baselineVariantsCount, 28);
+  assert.equal(lastPrereg?.candidateCount, 4);
+  assert.equal(lastPrereg?.holmFamilySize, 32);
+  assert.equal(lastPrereg?.configSha256, sha("config/research-preregistration-round2.json"));
+  assert.equal(lastPrereg?.docSha256, sha("docs/RESEARCH_PREREGISTRATION_ROUND2.md"));
+  assert.deepEqual(lastPrereg?.candidateIds, [
+    "hyst25_invvol",
+    "hyst25_voltarget_10",
+    "hyst25_invvol_voltarget_10",
+    "hyst25_invvol_voltarget_12",
+  ]);
   const { verifyCommittedPreregistration } = await import("./research-ideas-cli");
   const verified = verifyCommittedPreregistration(RESEARCH_LEDGER_DIR);
   assert.equal(verified.holmFamilySize, 28);
   assert.equal(verified.preregistrationHead, "cf05c376fe4e837c5a64ba2a02a6a8a4ff701cb6c919bff73c842671a56f2acc");
+  const verified2 = verifyCommittedPreregistration(RESEARCH_LEDGER_DIR, { round: 2 });
+  assert.equal(verified2.holmFamilySize, 32);
+  assert.equal(verified2.baselineVariantsCount, 28);
+  assert.equal(verified2.candidateCount, 4);
+  assert.equal(verified2.preregistrationHead, lastPreregLine!.hash);
 });
