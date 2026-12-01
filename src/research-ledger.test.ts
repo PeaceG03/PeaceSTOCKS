@@ -175,8 +175,8 @@ test("the committed ledger carries the post-backfill baseline and official idea 
   assert.equal(family.variantsTried, 32);
   assert.equal(family.familySize, 32);
   const pool = preregisteredPoolSize(RESEARCH_LEDGER_DIR);
-  assert.equal(pool, 32);
-  assert.equal(holmFamily(entries, pool).familySize, 32);
+  assert.equal(pool, 36); // 32 registered + 4 Round 3 variants (PREREGISTER only; not evaluated yet)
+  assert.equal(holmFamily(entries, pool).familySize, 36);
   assert.equal(holmFamily(entries).familySize, 32);
   const baselineNames = ["TOP_15_OVERALL", "TOP_50_OVERALL", "STRONGEST_MOMENTUM", "FASTEST_IMPROVING", "DEFENSIVE_LOW_RISK"];
   const baseline = entries.filter((e) => baselineNames.includes(e.name));
