@@ -1,8 +1,9 @@
 /**
  * Intraday autoresearch CLI (Zone 1 dev search on stored 10-minute bars; docs/AUTORESEARCH_INTRADAY_DESIGN.md).
  *
- *   sync        --out <data-dir>                         read-only R2 GET/LIST (PEACESTOCKS_R2_READ_* keys);
- *                                                        dev daily bars <= 2025-12-31 + sealed dev ranges only
+ *   sync        --out <data-dir> [--concurrency 16]      read-only R2 GET/LIST (PEACESTOCKS_R2_READ_* keys);
+ *                                                        two-phase PIT sync: dev daily bars <= 2025-12-31, then only the
+ *                                                        sealed-range pages of PIT top-500 names (bounded-parallel, cap 24)
  *   cache-key   --data <data-dir> [--github-output]      manifest sha256 for actions/cache (offline)
  *   build-cache --data <data-dir> --out <cache-dir> [--manifest-sha256 <sha>]           (offline)
  *   run         --cache <cache-dir> --ledger-dir <dir> --out <report.json> [--seed 1] [--max-trials 20]
@@ -19,7 +20,7 @@ import { assertOutsideRepo } from "./autoresearch/forward-data";
 import { assertAutoresearchArtifactAggregateOnly } from "./autoresearch/ledger";
 import { assertExecutionDelayBars, assertIntradayCost, assertIntradayDevDate, DEFAULT_COST_BPS_PER_SIDE, DEFAULT_EXECUTION_DELAY_BARS, DEFAULT_UNTRADED_CLOSE_PENALTY_BPS, HOLDOUT_END, HOLDOUT_START, INTRADAY_CACHE_VERSION } from "./autoresearch-intraday/constants";
 import { loadIntradayColumnar, saveIntradayColumnar } from "./autoresearch-intraday/columnar";
-import { buildIntradayColumnar, DEFAULT_INTRADAY_WINDOW, intradayDataManifestSha256, loadIntradayDaily, replyDustBarsSource, syncIntradayData, type IntradaySyncReader } from "./autoresearch-intraday/data";
+import { buildIntradayColumnar, DEFAULT_INTRADAY_WINDOW, INTRADAY_SYNC_CONCURRENCY_DEFAULT, intradayDataManifestSha256, loadIntradayDaily, replyDustBarsSource, syncIntradayData, type IntradaySyncReader } from "./autoresearch-intraday/data";
 import { assertIntradayLedgerDir } from "./autoresearch-intraday/ledger";
 import { runIntradayLoop, type IntradayLoopSummary } from "./autoresearch-intraday/loop";
 import { assertDevSealed } from "./research-baseline-artifact";
@@ -74,7 +75,7 @@ export async function autoresearchIntradayMain(args: string[], deps: IntradayCli
     const reader =
       deps.reader ??
       new ReadOnlyR2Client({ accountId: env.PEACESTOCKS_R2_ACCOUNT_ID, bucket: env.PEACESTOCKS_R2_BUCKET, accessKeyId: env.PEACESTOCKS_R2_READ_ACCESS_KEY_ID, secretAccessKey: env.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY });
-    const counts = await syncIntradayData({ reader, dest: arg(args, "out"), repoRoot: REPO_TOP, log });
+    const counts = await syncIntradayData({ reader, dest: arg(args, "out"), concurrency: intArg(args, "concurrency", String(INTRADAY_SYNC_CONCURRENCY_DEFAULT)), repoRoot: REPO_TOP, log });
     log(`intraday sync: ${Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(" ")}; aggregate only`);
     return counts;
   }

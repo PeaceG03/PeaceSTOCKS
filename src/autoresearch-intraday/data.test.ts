@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -7,7 +8,7 @@ import type { CanonicalTenMinuteBar, SecurityMasterRecord, TenMinuteRangeReply }
 import { intradaySessionSpec } from "../intraday";
 import { MemoryObjectClient } from "../object-store";
 import { buildTenMinRangeManifest, readTenMinRangeManifest, tenMinRangeFileKey, writeTenMinRangeFetch, writeTenMinRangeManifest } from "../tenmin-range-reply-dust";
-import { cell } from "./columnar";
+import { cell, saveIntradayColumnar } from "./columnar";
 import {
   buildIntradayColumnar,
   CORPORATE_ACTIONS_KEY,
@@ -20,6 +21,10 @@ import {
   SECURITY_MASTER_KEY,
   syncIntradayData,
   allowedSyncKey,
+  pitRangeNeeds,
+  replyDustBarsSource,
+  runBounded,
+  INTRADAY_SYNC_CONCURRENCY_MAX,
   DEFAULT_INTRADAY_WINDOW,
   volumeSplitDivisor,
   volumeZ,
@@ -278,6 +283,233 @@ test("sync: allowedSyncKey refuses a 2026 daily month even when the reader lists
     assert.ok(!readdirSync(join(dest, "permanent/daily-bars")).includes("2026-09.jsonl"));
     assert.ok(!readdirSync(join(dest, "permanent/daily-bars")).includes("2025-03.jsonl"));
     assert.ok((counts.dailyMonths ?? 0) >= 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Two-phase strictly PIT sync (multi-range fixture with selected AND never-selected securities)
+// ---------------------------------------------------------------------------------------------
+const W2 = { from: "2025-02-03", to: "2025-04-30" };
+const RANGES2 = [
+  { calendarFrom: "2025-01-01", calendarTo: "2025-02-28" },
+  { calendarFrom: "2025-03-01", calendarTo: "2025-04-30" },
+];
+const SESSIONS2 = days("2024-11-20", "2025-04-30");
+const ids2 = Array.from({ length: 16 }, (_, k) => `SYN${String(k + 1).padStart(4, "0")}`);
+const MASTER2 = [...ids2.map((id, k) => master(id, `SYM${k}`)), master("SYNSPY", "SPY", { assetType: "ETF" } as Partial<SecurityMasterRecord>)];
+/** SYN0012 enters the top-10 on 2025-03-04 (its vol z history reaches back into range 1); SYN0011 only in mid April (range 2 only); SYN0013..16 never. */
+const dvOf = (k: number, d: string): number => (k === 11 && d >= "2025-03-03" ? 5e9 : k === 10 && d >= "2025-04-10" ? 5e9 : 1e9 / (k + 1));
+const NEVER = ids2.slice(12);
+const b64 = (v: string): string => Buffer.from(v, "utf8").toString("base64url");
+
+async function sealedRanges2(store: MemoryObjectClient): Promise<void> {
+  for (const r of RANGES2) {
+    const sessions = SESSIONS2.filter((d) => d >= r.calendarFrom && d <= r.calendarTo && d <= W2.to);
+    const fetchFrom = sessions[0]!;
+    const fetchTo = sessions.at(-1)!;
+    const securities = [];
+    for (const [k, id] of [...ids2, "SYNSPY"].entries()) {
+      const sym = id === "SYNSPY" ? "SPY" : `SYM${k}`;
+      const results: string[] = [];
+      for (const d of sessions) {
+        const open = Date.parse(`${d}T${d >= "2025-03-09" ? "13" : "14"}:30:00Z`);
+        const n = intradaySessionSpec(d).expectedIntervals;
+        for (let i = 0; i < n; i += 1) {
+          const v = 100 + ((k * 31 + SESSIONS2.indexOf(d) * 7 + i * 3) % 50);
+          results.push(`{"v":${v},"vw":${10 + i / 100},"o":${10 + i / 100},"c":${10 + i / 100},"h":${10.1 + i / 100},"l":${9.9 + i / 100},"t":${open + i * 600000},"n":3}`);
+        }
+      }
+      const half = Math.ceil(results.length / 2);
+      const pages: TenMinuteRangeReply[] = [results.slice(0, half), results.slice(half)].map((chunk, i) => ({
+        page: i + 1,
+        request: `/v2/aggs/ticker/${sym}/range/10/minute/${fetchFrom}/${fetchTo}?adjusted=false&sort=asc&limit=50000`,
+        fetchedAt: "2025-05-01T06:00:00.000Z",
+        body: enc.encode(`{"ticker":"${sym}","adjusted":false,"results":[${chunk.join(",")}],"status":"OK","request_id":"SYN","count":${chunk.length}}`),
+        rangeFrom: fetchFrom,
+        rangeTo: fetchTo,
+        securityId: id,
+        symbol: sym,
+      }));
+      const { fetch } = await writeTenMinRangeFetch(store, pages, { provider: "massive-stocks", calendarFrom: r.calendarFrom, calendarTo: r.calendarTo, fetchFrom, fetchTo });
+      securities.push({ securityId: id, dataset: "stocks-aggregates-10m" as const, fetches: [fetch], sessionDates: fetch.sessionDates });
+    }
+    await writeTenMinRangeManifest(store, buildTenMinRangeManifest({ provider: "massive-stocks", from: r.calendarFrom, to: r.calendarTo, securities }));
+  }
+}
+
+async function remote2(): Promise<MemoryObjectClient> {
+  const store = new MemoryObjectClient();
+  await store.put(SECURITY_MASTER_KEY, enc.encode(JSON.stringify(MASTER2)));
+  await store.put(CORPORATE_ACTIONS_KEY, enc.encode(""));
+  const byMonth = new Map<string, string[]>();
+  for (const d of SESSIONS2) {
+    const list = byMonth.get(d.slice(0, 7)) ?? [];
+    list.push(...ids2.map((id, k) => JSON.stringify(row(id, d, dvOf(k, d)))), JSON.stringify({ ...row("SYNSPY", d, 1e3), close: 101 }));
+    byMonth.set(d.slice(0, 7), list);
+  }
+  for (const [mo, lines] of byMonth) await store.put(`permanent/daily-bars/${mo}.jsonl`, enc.encode(`${lines.join("\n")}\n`));
+  await store.put("permanent/daily-bars/2026-09.jsonl", enc.encode('{"securityId":"SYN0001","sessionDate":"2026-09-01","close":1,"volume":1}\n'));
+  await sealedRanges2(store);
+  return store;
+}
+
+/** Reference: the pre-optimisation behaviour - every allowed daily month, master, splits and EVERY range object. */
+async function fullSync2(store: MemoryObjectClient, dest: string): Promise<number> {
+  const keys = [SECURITY_MASTER_KEY, CORPORATE_ACTIONS_KEY, ...(await store.list("permanent/daily-bars/")).filter((k) => allowedSyncKey(k, W2) && k.slice(-13, -6) >= "2024-12"), ...(await store.list("permanent/tenmin-reply-dust/")).filter((k) => allowedSyncKey(k, W2))];
+  for (const k of keys) {
+    mkdirSync(join(dest, k, ".."), { recursive: true });
+    writeFileSync(join(dest, k), (await store.get(k))!);
+  }
+  return keys.filter((k) => k.endsWith(".rdust")).length;
+}
+
+const tree = (root: string, rel = ""): string[] =>
+  readdirSync(join(root, rel)).flatMap((n) => (statSync(join(root, rel, n)).isDirectory() ? tree(root, join(rel, n)) : [join(rel, n)])).sort();
+const treeHash = (root: string): string => {
+  const h = createHash("sha256");
+  for (const f of tree(root)) h.update(`${f}\0`).update(readFileSync(join(root, f)));
+  return h.digest("hex");
+};
+const cacheBytesSha = async (dataDir: string, outDir: string, fullUnion: boolean): Promise<string> => {
+  const daily = await loadIntradayDaily(dataDir, W2);
+  const data = await buildIntradayColumnar({ daily, bars: replyDustBarsSource(dataDir, W2), window: W2, n: 10, manifestSha256: intradayDataManifestSha256(dataDir, W2, 10), ...(fullUnion ? { fullUnion: true } : {}) });
+  saveIntradayColumnar(outDir, data);
+  return treeHash(outDir);
+};
+const rdustIds = (keys: readonly string[]): Set<string> => new Set(keys.filter((k) => k.endsWith(".rdust")).map((k) => k.split("/").at(-1)!.split(".")[0]!));
+
+test("two-phase PIT sync: only PIT top-n pages download, and the cache is byte-identical to a full-universe sync", async () => {
+  const root = tmp();
+  try {
+    const store = await remote2();
+    const gets: string[] = [];
+    const reader = { get: async (k: string) => (gets.push(k), store.get(k)), list: (p: string) => store.list(p) };
+    const two = join(root, "two");
+    const full = join(root, "full");
+    const counts = await syncIntradayData({ reader, dest: two, window: W2, n: 10 });
+    const fullPages = await fullSync2(store, full);
+    // Strictly fewer R2 reads: no never-selected name is downloaded, and range-1 pages of the range-2-only name are skipped.
+    const fetched = rdustIds(gets);
+    for (const id of NEVER) assert.ok(!fetched.has(b64(id)), `never-selected ${id} downloaded`);
+    assert.ok(fetched.has(b64("SYNSPY")), "SPY benchmark pages are synced when present");
+    assert.equal(counts.tenminObjectsMatched, gets.filter((k) => k.endsWith(".rdust")).length);
+    assert.ok(counts.tenminObjectsMatched! < fullPages);
+    assert.equal(counts.tenminObjectsMatched! + counts.tenminObjectsSkipped!, fullPages);
+    assert.equal(counts.pitUnionSecurities, counts.universeNames);
+    assert.equal(counts.ranges, 2);
+    assert.ok(!gets.some((k) => /2026-|2025-05/u.test(k)), gets.join(","));
+    // Range 2 only: SYN0011 enters in mid April (all 20 priors in range 2) - its range-1 pages are never read.
+    const range1 = (id: string): boolean => tree(two).some((f) => f.includes("2025-01-01_2025-02-28") && f.includes(`${b64(id)}.`));
+    const range2 = (id: string): boolean => tree(two).some((f) => f.includes("2025-03-01_2025-04-30") && f.includes(`${b64(id)}.`));
+    assert.ok(range2("SYN0011") && !range1("SYN0011"), "range-2-only name must skip its range-1 pages");
+    // SYN0012 enters on 2025-03-04: range 2 bars, and its vol z history (Feb sessions) needs the range-1 pages.
+    assert.ok(range1("SYN0012") && range2("SYN0012"));
+    assert.ok(!range1("SYN0013") && !range2("SYN0016"));
+    // Same cache key, same bytes: two-phase dir vs full-universe dir (reference decodes every union name in every range).
+    assert.equal(intradayDataManifestSha256(two, W2, 10), intradayDataManifestSha256(full, W2, 10));
+    const a = await cacheBytesSha(two, join(root, "cache-two"), false);
+    const b = await cacheBytesSha(full, join(root, "cache-full"), true);
+    const c = await cacheBytesSha(full, join(root, "cache-full-needs"), false);
+    assert.equal(a, b, "two-phase cache differs from the full-universe reference cache");
+    assert.equal(c, b);
+    for (const f of ["meta.json", "volZ.bin", "close.bin", "valid.bin"]) assert.deepEqual(readFileSync(join(root, "cache-two", f)), readFileSync(join(root, "cache-full", f)));
+    const cacheMeta = JSON.parse(readFileSync(join(root, "cache-two", "meta.json"), "utf8")) as { coverage: Record<string, number> };
+    assert.ok(cacheMeta.coverage.validBars! > 1000);
+    // The vol z of SYN0012 on 2025-03-04 really uses range-1 history (a dropped range-1 page would change it).
+    const d = JSON.parse(readFileSync(join(root, "cache-two", "meta.json"), "utf8")) as { dates: string[] };
+    assert.ok(d.dates.includes("2025-03-04"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("two-phase PIT sync: the exact needs include vol-z history ranges and exclude never-selected names", async () => {
+  const daily = await (async () => {
+    const root = tmp();
+    try {
+      const store = await remote2();
+      const dest = join(root, "d");
+      await syncIntradayData({ reader: { get: (k) => store.get(k), list: (p) => store.list(p) }, dest, window: W2, n: 10 });
+      return await loadIntradayDaily(dest, W2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  })();
+  const universes = intradayUniverses(daily, W2, 10);
+  const needs = pitRangeNeeds(universes, daily.sessions, RANGES2);
+  assert.ok(needs[0]!.has("SYN0012") && needs[1]!.has("SYN0012"));
+  assert.ok(needs[1]!.has("SYN0011") && !needs[0]!.has("SYN0011"));
+  for (const id of NEVER) assert.ok(!needs[0]!.has(id) && !needs[1]!.has(id));
+  assert.throws(() => pitRangeNeeds([{ sessionDate: "2025-02-03", ids: ["X"] }], ["2025-02-03", "2025-02-03"], RANGES2), /INTRADAY_LOOKAHEAD/u);
+});
+
+test("two-phase PIT sync: concurrency is bounded and output is identical regardless of completion order", async () => {
+  const root = tmp();
+  try {
+    const store = await remote2();
+    const run = async (concurrency: number, seed: number): Promise<{ hash: string; counts: Record<string, number>; max: number }> => {
+      let inFlight = 0;
+      let max = 0;
+      let state = seed;
+      const delay = (): Promise<void> => new Promise((r) => setTimeout(r, ((state = (state * 1103515245 + 12345) % 2147483648) % 7)));
+      const reader = {
+        get: async (k: string) => {
+          inFlight += 1;
+          max = Math.max(max, inFlight);
+          await delay();
+          inFlight -= 1;
+          return store.get(k);
+        },
+        list: (p: string) => store.list(p),
+      };
+      const dest = join(root, `c${concurrency}-${seed}`);
+      const counts = await syncIntradayData({ reader, dest, window: W2, n: 10, concurrency });
+      return { hash: treeHash(dest), counts, max };
+    };
+    const serial = await run(1, 1);
+    const wide = await run(8, 99);
+    const capped = await run(1000, 7);
+    assert.equal(serial.max, 1);
+    assert.ok(wide.max > 1 && wide.max <= 8, `max in flight ${wide.max}`);
+    assert.ok(capped.max <= INTRADAY_SYNC_CONCURRENCY_MAX && capped.counts.concurrency === INTRADAY_SYNC_CONCURRENCY_MAX);
+    assert.equal(wide.hash, serial.hash);
+    assert.equal(capped.hash, serial.hash);
+    assert.equal(intradayDataManifestSha256(join(root, "c1-1"), W2, 10), intradayDataManifestSha256(join(root, "c8-99"), W2, 10));
+    const { concurrency: _c1, ...a } = serial.counts;
+    const { concurrency: _c2, ...b } = wide.counts;
+    assert.deepEqual(a, b);
+    for (const bad of [0, -1, 1.5, Number.NaN]) await assert.rejects(syncIntradayData({ reader: { get: async () => undefined, list: async () => [] }, dest: join(root, "bad"), window: W2, concurrency: bad }), /sync-concurrency/u);
+    // runBounded: first failure stops new work and rejects.
+    let started = 0;
+    await assert.rejects(runBounded([1, 2, 3, 4, 5, 6, 7, 8], 2, async (i) => { started += 1; if (i === 2) throw new Error("boom"); await new Promise((r) => setTimeout(r, 2)); }), /boom/u);
+    assert.ok(started < 8);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("two-phase PIT sync: 2026 / traversal keys stay refused fail-closed (daily, tenmin, manifest paths)", async () => {
+  const d = DEFAULT_INTRADAY_WINDOW;
+  assert.equal(allowedSyncKey("permanent/daily-bars/2025-12.jsonl", d), true);
+  assert.equal(allowedSyncKey("permanent/daily-bars/2026-01.jsonl", d), false);
+  assert.equal(allowedSyncKey("permanent/tenmin-reply-dust/2025-11-01_2025-12-31/manifest.json", d), true);
+  assert.equal(allowedSyncKey("permanent/tenmin-reply-dust/2026-01-01_2026-02-28/manifest.json", d), false);
+  assert.equal(allowedSyncKey("permanent/tenmin-reply-dust/2026-07-01_2026-08-31/x.rdust", d), false);
+  assert.equal(allowedSyncKey("permanent/tenmin-reply-dust/2025-11-01_2025-12-31/../2026-01-01_2026-02-28/x.rdust", d), false);
+  assert.equal(allowedSyncKey("permanent/tenmin-reply-dust/2025-11-01_2025-12-31/..\\x.rdust", d), false);
+  assert.equal(allowedSyncKey("permanent/other.json", d), false);
+  // A reader that lists a 2026 month and 2026 tenmin objects: nothing of it is fetched or written.
+  const root = tmp();
+  try {
+    const store = await remote2();
+    await store.put("permanent/tenmin-reply-dust/2026-01-01_2026-02-28/manifest.json", enc.encode("{}"));
+    const gets: string[] = [];
+    const dest = join(root, "x");
+    await syncIntradayData({ reader: { get: async (k) => (gets.push(k), store.get(k)), list: (p) => store.list(p) }, dest, window: W2, n: 10 });
+    assert.ok(!gets.some((k) => k.includes("2026")));
+    assert.ok(!tree(dest).some((f) => f.includes("2026")));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
