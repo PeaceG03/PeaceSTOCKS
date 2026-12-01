@@ -14,13 +14,14 @@
     "typecheck:scanner": "tsc -p tsconfig.scanner.json --noEmit",
     "typecheck:lib": "tsc -p tsconfig.lib.json --noEmit",
     "typecheck:worker": "tsc -p tsconfig.worker.json --noEmit",
-    "test": "tsx --test src/*.test.ts",
+    "test": "tsx --test src/*.test.ts src/autoresearch/*.test.ts",
     "scheduler": "tsx src/host.ts",
     "backfill": "tsx src/backfill-job-cli.ts",
     "research": "tsx src/research-harness-cli.ts",
     "backfill:dry-run": "tsx src/backfill-dry-run-cli.ts",
     "scan:reliability": "tsx src/scan-reliability-cli.ts",
-    "repair:backfill-asof": "tsx src/repair-backfill-asof.ts"
+    "repair:backfill-asof": "tsx src/repair-backfill-asof.ts",
+    "autoresearch": "tsx src/autoresearch-cli.ts"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
