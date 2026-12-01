@@ -71,9 +71,9 @@ test("pre-registration file lists <= 20 well-formed, unrun candidate scoring ide
     }
   }
 
-  // Ledger carries the three official baselines (5+5+5). Idea evaluations are not committed yet.
+  // Ledger carries the three official baselines (5+5+5) plus the 13 committed dev idea results.
   const ledger = new AppendOnlyLog<VariantRecord>(`${RESEARCH_LEDGER_DIR}/variants.jsonl`).entries();
-  assert.equal(ledger.length, 15);
+  assert.equal(ledger.length, 28);
 });
 
 test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 27-Nov 19 peek disclosure", async () => {
@@ -98,7 +98,7 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
 
   const variants = new AppendOnlyLog<VariantRecord>(`${RESEARCH_LEDGER_DIR}/variants.jsonl`).entries();
   const poolSize = preregisteredPoolSize(RESEARCH_LEDGER_DIR);
-  assert.equal(poolSize, 28); // 15 post-backfill baseline variants + 13 unrun pre-registered ideas
+  assert.equal(poolSize, 28); // 15 post-backfill baseline variants + 13 pre-registered ideas
   const fam = holmFamily(variants, poolSize);
   assert.equal(fam.familySize, 28);
 
@@ -113,4 +113,25 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
   assert.equal(provenance.runId, "46611085101");
   assert.equal(provenance.heldOutEvaluated, false);
   assert.equal((provenance.mainSha as string).startsWith("4bd94e92"), true);
+
+  const ideas = entries.find((e) => e.type === "IDEAS_PROVENANCE") as Record<string, unknown> | undefined;
+  assert.ok(ideas, "IDEAS_PROVENANCE missing");
+  assert.equal(ideas.runId, "46620216311");
+  assert.equal(ideas.mainSha, "a1d3da46a1927828c817af9dfec08acefcd082ca");
+  assert.equal(ideas.devCacheVersion, 3);
+  assert.equal(ideas.preregistrationHead, "cf05c376fe4e837c5a64ba2a02a6a8a4ff701cb6c919bff73c842671a56f2acc");
+  assert.equal(ideas.holmFamilySize, 28);
+  assert.equal(ideas.variantsTried, 28);
+  assert.equal(ideas.heldOutEvaluated, false);
+  assert.equal(ideas.passedDevCount, 0);
+  const verdicts = ideas.verdicts as Record<string, string>;
+  assert.equal(Object.keys(verdicts).length, 13);
+  assert.ok(Object.values(verdicts).every((v) => v === "NOT_PROVEN"));
+  const lastPrereg = [...entries].reverse().find((e) => e.type === "PREREGISTER") as Record<string, unknown> | undefined;
+  assert.equal(lastPrereg?.baselineVariantsCount, 15);
+  assert.equal(lastPrereg?.holmFamilySize, 28);
+  const { verifyCommittedPreregistration } = await import("./research-ideas-cli");
+  const verified = verifyCommittedPreregistration(RESEARCH_LEDGER_DIR);
+  assert.equal(verified.holmFamilySize, 28);
+  assert.equal(verified.preregistrationHead, "cf05c376fe4e837c5a64ba2a02a6a8a4ff701cb6c919bff73c842671a56f2acc");
 });

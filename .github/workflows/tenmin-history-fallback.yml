@@ -8,7 +8,7 @@ name: Ten-minute history fallback
 # - workflow_call: scanner.yml's hourly restarter job (cron "47 * * * *"), the primary trigger.
 # - workflow_dispatch with wait_for_guard_window_end=true: the heal dispatch a tenmin_history run's
 #   chain step sends when it waits on a guard window; guard_wait sleeps until the window ends.
-# - workflow_dispatch (manual) and this file's own schedule (best effort; it has never fired).
+# - workflow_dispatch (manual). The file's own schedule was removed under manual-only until reliable.
 on:
   workflow_dispatch:
     inputs:
@@ -23,14 +23,8 @@ on:
         required: false
         default: false
         type: boolean
-  schedule:
-    # Guard windows still skip fetches.
-    # Every 2 hours at :47 on even hours (00:47, 02:47, ..., 22:47 UTC): off the :00/:30 marks
-    # and, on time, outside the 05:15–06:15 / 09:15–10:15 UTC guard windows (scans at 05:30 /
-    # 09:30). A late cron that lands inside a window is still skipped by decideTenMinRedispatch
-    # with WAIT_GUARD_WINDOW. Changed from "17 */2 * * *" (2026-10-10): that schedule never
-    # produced a single run.
-    - cron: "47 */2 * * *"
+  # Manual-only until reliable: no schedule: trigger. workflow_call from the restarter and
+  # workflow_dispatch (including heal dispatch) stay.
 
 permissions:
   contents: read

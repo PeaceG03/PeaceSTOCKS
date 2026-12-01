@@ -20,7 +20,7 @@ import {
   MASSIVE_TICKER_PAGE_LIMIT,
   type MassiveMarketProvider,
 } from "./massive-provider";
-import { inScanGuardWindow } from "./scan-yield";
+import { inScanGuardWindow, scanGuardSlotYieldsEnabled } from "./scan-yield";
 import {
   REPLY_DUST_FORMAT,
   type ReplyDustBackend,
@@ -616,7 +616,7 @@ export async function runDatedTickerIndexBuild(
   const callerYield = options.shouldYield;
   const shouldYield = async (): Promise<string | undefined> => {
     const t = clock();
-    if (inScanGuardWindow(t)) return `SCAN_GUARD_WINDOW:${t.toISOString()}`;
+    if (scanGuardSlotYieldsEnabled(env) && inScanGuardWindow(t)) return `SCAN_GUARD_WINDOW:${t.toISOString()}`;
     if (callerYield) {
       const pause = await callerYield();
       if (pause) return pause;

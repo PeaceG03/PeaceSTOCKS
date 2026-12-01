@@ -28,3 +28,9 @@ registrations (same held-out window, not evaluated), so 15 variants tried. A pos
 PREREGISTER record then sets baselineVariantsCount to 15 (13 pre-registered ideas unchanged; Holm
 family m = 28). Colliding symbol-date pairs are excluded on both sides before features, returns, or
 the universe. Held-out still not evaluated.
+Then the 13 pre-registered idea evaluations (2026-12-01, GitHub Actions run 46620216311 on main
+a1d3da46, derived scanner label "a1d3da46a192 scanner-v0.1 config-d003c0562045", DevCacheMeta v3):
+13 variant records and 13 registrations (same sealed held-out window, not evaluated). All 13
+verdicts are NOT_PROVEN (`passedDevCount: 0`). An IDEAS_PROVENANCE entry records the run; the
+latest PREREGISTER remains the m=28 post-backfill record. variants tried = 28. Held-out still not
+evaluated.

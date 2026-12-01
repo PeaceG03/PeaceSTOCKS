@@ -39,6 +39,17 @@ test("scanner.yml: on.schedule is gone; workflow_dispatch stays (manual-only unt
   assert.doesNotMatch(on, /^  workflow_call:/m);
 });
 
+test("mutant B: restarter and scan_backstop job if: conditions keep the SCANNER_AUTO_CHAIN == 'true' gate", () => {
+  const restarterIf = "if: ${{ github.event_name == 'schedule' && github.event.schedule == '47 * * * *' && vars.SCANNER_AUTO_CHAIN == 'true' }}";
+  const ifLine = (job: string) => job.split("\n").map((l) => l.trim()).find((l) => l.startsWith("if:"));
+  const restarter = jobBody(scanner, "restarter");
+  const backstop = jobBody(scanner, "scan_backstop");
+  assert.equal(ifLine(restarter), restarterIf);
+  assert.equal(ifLine(backstop), restarterIf);
+  // A mutant that drops the AUTO_CHAIN gate from either job fails this exact if:.
+  assert.doesNotMatch(ifLine(restarter) ?? "", /github\.event_name == 'schedule' && github\.event.schedule == '47 \* \* \* \*' \}\}/u);
+});
+
 test("auto-chain paths: chain follow-up, history-end backstop, and chain/fallback env require SCANNER_AUTO_CHAIN", () => {
   const followup = jobBody(scanner, "chain_followup");
   assert.match(followup, /vars\.SCANNER_AUTO_CHAIN == 'true'/u);
@@ -142,6 +153,26 @@ test("health.yml passes SCANNER_MANUAL_ONLY; unset/true skip scan freshness, fal
   const scheduled = evaluateHealth({ parts, latest, now: NOW, manualOnly: scannerManualOnly("false") });
   assert.equal(scheduled.parts.find((p) => p.name === "scan")!.status, "no response");
   assert.equal(scheduled.attention, true);
+
+  // Mutant A: freshness skip applies only to scan / tenmin / history-chain, not every part.
+  // A stale gap-refill check-in must still alert under manual-only.
+  const staleGap = evaluateHealth({
+    parts,
+    latest: new Map([
+      ["scan", stale("scan")],
+      ["daily 10-minute step", stale("daily 10-minute step")],
+      ["history chain", stale("history chain")],
+      ["gap refill", { part: "gap refill", state: "OK", at: "2026-10-18T11:00:00Z" }],
+    ]),
+    now: NOW,
+    manualOnly: true,
+  });
+  assert.equal(staleGap.parts.find((p) => p.name === "scan")!.status, "OK");
+  assert.equal(staleGap.parts.find((p) => p.name === "daily 10-minute step")!.status, "OK");
+  assert.equal(staleGap.parts.find((p) => p.name === "history chain")!.status, "OK");
+  assert.equal(staleGap.parts.find((p) => p.name === "gap refill")!.status, "no response");
+  assert.equal(staleGap.attention, true);
+  assert.ok(staleGap.lines.includes("scan freshness skipped: manual-only"));
 });
 
 test("docs: Manual-only until reliable (Peace, Nov 24 2026) names the disabled workflows and how to flip back", () => {

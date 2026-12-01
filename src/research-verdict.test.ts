@@ -126,7 +126,7 @@ test("each failed check alone makes it NOT_PROVEN, with its reason", () => {
     assert.equal(v.note, LIVE_PAPER_RUN_NOTE);
   }
   assert.equal(verdictFor(evaluation({ positive: 5, folds: 5, adjustedP: 0.0499 }), good).verdict, "IMPROVEMENT");
-  assert.deepEqual(DEFAULT_VERDICT_THRESHOLDS, { alpha: 0.05, minPositiveFoldShare: 1, minFolds: 3, minCostBpsPerSide: 5, maxDrawdownNet: 0.15, maxDrawdownSpyMultiple: 1.25 });
+  assert.deepEqual(DEFAULT_VERDICT_THRESHOLDS, { alpha: 0.05, minPositiveFoldShare: 1, minFolds: 3, minCostBpsPerSide: 10, maxDrawdownNet: 0.15, maxDrawdownSpyMultiple: 1.25 });
 });
 
 test("too few folds: one or two folds plus a positive held-out never give IMPROVEMENT; three can", () => {
@@ -140,13 +140,24 @@ test("too few folds: one or two folds plus a positive held-out never give IMPROV
   assert.equal(three.checks.enoughFolds, true);
 });
 
-test("cost floor: below 5 bps per side is NOT_PROVEN (COST_BELOW_FLOOR); 5 bps is accepted", () => {
-  for (const bps of [0, 4.99, Number.NaN]) {
+test("cost floor: below 10 bps per side is NOT_PROVEN (COST_BELOW_FLOOR); 10 bps is accepted", () => {
+  for (const bps of [0, 4.99, 5, 9.99, Number.NaN]) {
     const v = verdictFor(evaluation({ bps }), good);
     assert.equal(v.verdict, "NOT_PROVEN", String(bps));
     assert.ok(v.reasons.includes("COST_BELOW_FLOOR"), v.reasons.join(","));
+    assert.equal(v.checks.costAtOrAboveFloor, false);
   }
-  assert.equal(verdictFor(evaluation({ bps: 5 }), good).verdict, "IMPROVEMENT");
+  const ok = verdictFor(evaluation({ bps: 10 }), good);
+  assert.equal(ok.verdict, "IMPROVEMENT");
+  assert.equal(ok.checks.costAtOrAboveFloor, true);
+});
+
+test("a 5 bps run fails costAtOrAboveFloor under default options (pass bar is 10 bps per side)", () => {
+  const v = verdictFor(evaluation({ bps: 5 }), good);
+  assert.equal(v.checks.costAtOrAboveFloor, false);
+  assert.equal(v.verdict, "NOT_PROVEN");
+  assert.ok(v.reasons.includes("COST_BELOW_FLOOR"));
+  assert.equal(v.checks.costBpsPerSide, 5);
 });
 
 test("caller thresholds can only tighten the defaults: a library caller cannot lower the bar", () => {

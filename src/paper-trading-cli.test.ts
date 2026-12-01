@@ -72,14 +72,10 @@ test("workflow: off by default, main only, no push/PR trigger, read-only token, 
   // Only the R2 secrets the scanner already uses; no broker or other secret.
   const secrets = [...workflow.matchAll(/secrets\.([A-Z0-9_]+)/gu)].map((m) => m[1]).sort();
   assert.deepEqual(secrets, ["PEACESTOCKS_R2_ACCESS_KEY_ID", "PEACESTOCKS_R2_ACCOUNT_ID", "PEACESTOCKS_R2_BUCKET", "PEACESTOCKS_R2_SECRET_ACCESS_KEY"]);
-  // Every scheduled minute is before 13:30 UTC (09:30 EDT; 08:30 EST), on weekdays.
-  const crons = [...workflow.matchAll(/cron: "([^"]+)"/gu)].map((m) => m[1]!);
-  assert.equal(crons.length, 1);
-  for (const cron of crons) {
-    const [minute, hours, , , days] = cron.split(" ");
-    assert.equal(days, "1-5");
-    for (const hour of hours!.split(",")) assert.ok(Number(hour) * 60 + Number(minute) < 13 * 60 + 30, cron);
-  }
+  // Manual-only until reliable: no schedule: trigger. workflow_dispatch stays.
+  assert.match(workflow, /^  workflow_dispatch:/m);
+  assert.doesNotMatch(workflow, /^  schedule:/m);
+  assert.deepEqual([...workflow.matchAll(/^[ \t]*- cron: "/gm)].map((m) => m[0]), []);
   // Nothing can leak values or switches into later steps: no writes to the step-environment files.
   assert.doesNotMatch(workflow, /GITHUB_(ENV|PATH|OUTPUT|STATE)\b/u);
   assert.doesNotMatch(workflow, /::(set-env|add-path|set-output)\b/u);

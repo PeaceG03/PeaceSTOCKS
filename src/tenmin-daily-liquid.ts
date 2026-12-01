@@ -29,7 +29,7 @@ import { R2ObjectClient } from "./object-store";
 import { openMarketStore } from "./object-storage";
 import { type ReplyDustBackend, decodeReplyDust, nodeReplyDustBackend } from "./reply-dust";
 import { type ZstdVersionProbe, assertPinnedZstdForWriting } from "./reply-dust-pin";
-import { type ScanRunPick, checkScannerRuns, createScanYieldCheck, inScanGuardWindow, isScanCheckFailure } from "./scan-yield";
+import { type ScanRunPick, checkScannerRuns, createScanYieldCheck, inScanGuardWindow, isScanCheckFailure, scanGuardSlotYieldsEnabled } from "./scan-yield";
 import type { SessionCalendar } from "./scanner";
 import { TENMIN_DAILY_CLOSE_ORIGIN } from "./tenmin-range-entries";
 import { errorMessage, reportPart } from "./health-checkins";
@@ -1139,7 +1139,7 @@ export async function tenMinDailyYieldReason(options: {
 } = {}): Promise<string | undefined> {
   const now = (options.now ?? (() => new Date()))();
   if (options.deadlineMs !== undefined && now.getTime() >= options.deadlineMs) return `TIME_BUDGET:${now.toISOString()}`;
-  if (inScanGuardWindow(now)) return `SCAN_GUARD_WINDOW:${now.toISOString()}`;
+  if (scanGuardSlotYieldsEnabled(options.env) && inScanGuardWindow(now)) return `SCAN_GUARD_WINDOW:${now.toISOString()}`;
   const result = await checkScannerRuns({ ...options, now: () => now, pick: pickWaitingScheduledScan });
   if (!result) return undefined;
   return result.ok ? result.waiting : `SCAN_CHECK_FAILED:${result.failure}`;
@@ -1173,7 +1173,7 @@ export async function runTenMinDailyFromEnv(env: NodeJS.ProcessEnv = process.env
   const hold = tenMinDailyRedispatchHold({ ...env, TENMIN_AUTO_REDISPATCH: await resolveRedispatchGate(env) });
   if (hold) return { mode: "tenmin-daily", status: "SKIPPED", reason: hold, massiveRequests: 0 };
   const now = new Date();
-  if (inScanGuardWindow(now)) return { mode: "tenmin-daily", status: "WAIT_GUARD_WINDOW", at: now.toISOString() };
+  if (scanGuardSlotYieldsEnabled(env) && inScanGuardWindow(now)) return { mode: "tenmin-daily", status: "WAIT_GUARD_WINDOW", at: now.toISOString() };
   const deadlineMs = now.getTime() + budgetMs;
   const root = env.PEACEAI_MARKETS_ROOT ?? env.MARKETS_STORAGE_ROOT ?? "C:\\ProgramData\\PeaceAI\\Markets";
   let store: ReplyDustStore;

@@ -107,7 +107,7 @@ test("F7: the evaluation carries the strategy's own cost per side, so a 0 bps li
     const evaluation = evaluateStrategy(sessions, folds, s, log);
     assert.equal(evaluation.costBpsPerSide, bps);
     const verdict = verdictFor(evaluation, undefined);
-    assert.equal(verdict.reasons.some((r) => /COST_BELOW_FLOOR/u.test(r)), bps < 5, `bps=${bps}`);
+    assert.equal(verdict.reasons.some((r) => /COST_BELOW_FLOOR/u.test(r)), bps < 10, `bps=${bps}`);
     rmSync(dir, { recursive: true, force: true });
   }
 });

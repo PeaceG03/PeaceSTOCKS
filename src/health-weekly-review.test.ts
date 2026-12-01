@@ -106,14 +106,16 @@ test("weekly run: reviewPart for every part from R2 check-ins, writes the report
   assert.equal(next.review.parts.find((p) => p.part === "gap-refill")!.change, "same");
 });
 
-test("weekly workflow: Sunday after the gap refill (workflow_run + backstop cron), R2 only", async () => {
+test("weekly workflow: after a gap refill on main (workflow_run) plus Sunday backstop cron, R2 only", async () => {
   const yml = await readFile(new URL("../.github/workflows/health.yml", import.meta.url), "utf8");
   assert.match(yml, /workflow_run:\n    workflows: \["Daily-bars gap refill"\]\n    types: \[completed\]/u);
   assert.match(yml, /cron: "30 21 \* \* 0"/u);
-  assert.match(yml, /github\.event\.workflow_run\.event == 'schedule'/u);
+  assert.match(yml, /github\.event_name == 'workflow_run' && github\.event\.workflow_run\.head_branch == 'main'/u);
+  assert.doesNotMatch(yml, /workflow_run\.event == 'schedule'/u);
   assert.match(yml, /run: pnpm -s exec tsx src\/health-weekly-review\.ts/u);
   assert.ok(!/MASSIVE_API_KEY/u.test(yml));
   const refill = await readFile(new URL("../.github/workflows/gap-refill.yml", import.meta.url), "utf8");
   assert.match(refill, /^name: Daily-bars gap refill$/mu);
-  assert.match(refill, /cron: "40 14 \* \* 0"/u);
+  assert.doesNotMatch(refill, /^  schedule:/m);
+  assert.doesNotMatch(refill, /cron: "40 14 \* \* 0"/u);
 });

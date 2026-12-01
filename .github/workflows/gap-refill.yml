@@ -4,11 +4,10 @@ name: Daily-bars gap refill
 # Net's frozen config on PeaceSTOCKS-Net main. Hold/release with no variable write: while this run is in progress
 # the history gate reads "held" (src/tenmin-gate.ts), each Massive request waits for other scanner.yml runs to
 # finish, and the last step re-dispatches tenmin_history. Pre-images of rewritten month files go to an artifact.
-# Dispatch: manual, or weekly safety net (no-op in seconds when nothing is missing). Logs: counts + PASS/FAIL.
+# Dispatch only (manual-only until reliable). No-op in seconds when nothing is missing. Logs: counts + PASS/FAIL.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "40 14 * * 0"
+  # Manual-only until reliable: no schedule: trigger. Keep dispatch so the refill can still be run by hand.
 permissions:
   contents: read
 concurrency:
@@ -96,7 +95,7 @@ jobs:
       # Release (only if this run held the key): restart the history chain; its gate stops reading "held" once
       # this run completes, which is long before that run's chain step (~2 h).
       - name: Release (dispatch tenmin_history)
-        if: ${{ !cancelled() && steps.refill.outputs.held == 'true' }}
+        if: ${{ !cancelled() && steps.refill.outputs.held == 'true' && vars.SCANNER_AUTO_CHAIN == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run scanner.yml --repo "$GITHUB_REPOSITORY" --ref main -f mode=tenmin_history && echo "RELEASE PASS"

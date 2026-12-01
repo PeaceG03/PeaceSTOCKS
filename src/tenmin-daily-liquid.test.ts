@@ -401,9 +401,15 @@ test("outage: 5 network/5xx failures in a row stop the run; a 404-style failure 
 });
 
 test("yield reason: guard windows, deadline, waiting scheduled scan only (history, restarter and the daily run itself do not preempt)", async () => {
-  assert.match((await tenMinDailyYieldReason({ now: () => new Date("2026-10-13T05:20:00Z"), env: {} })) ?? "", /^SCAN_GUARD_WINDOW/u);
-  assert.match((await tenMinDailyYieldReason({ now: () => new Date("2026-10-13T09:15:00Z"), env: {} })) ?? "", /^SCAN_GUARD_WINDOW/u);
-  assert.equal(await tenMinDailyYieldReason({ now: () => new Date("2026-10-13T06:15:00Z"), env: {} }), undefined);
+  const live = { SCANNER_MANUAL_ONLY: "false" } as NodeJS.ProcessEnv;
+  assert.match((await tenMinDailyYieldReason({ now: () => new Date("2026-10-13T05:20:00Z"), env: live })) ?? "", /^SCAN_GUARD_WINDOW/u);
+  assert.match((await tenMinDailyYieldReason({ now: () => new Date("2026-10-13T09:15:00Z"), env: live })) ?? "", /^SCAN_GUARD_WINDOW/u);
+  assert.equal(await tenMinDailyYieldReason({ now: () => new Date("2026-10-13T06:15:00Z"), env: live }), undefined);
+  // Default manual-only (unset / true) does not yield on the clock; schedules are off.
+  for (const env of [{}, { SCANNER_MANUAL_ONLY: "true" }, { SCANNER_MANUAL_ONLY: "TRUE" }] as NodeJS.ProcessEnv[]) {
+    assert.equal(await tenMinDailyYieldReason({ now: () => new Date("2026-10-13T05:20:00Z"), env }), undefined);
+    assert.equal(await tenMinDailyYieldReason({ now: () => new Date("2026-10-13T09:15:00Z"), env }), undefined);
+  }
   assert.match(
     (await tenMinDailyYieldReason({ now: () => new Date("2026-10-13T07:00:00Z"), env: {}, deadlineMs: Date.parse("2026-10-13T07:00:00Z") })) ?? "",
     /^TIME_BUDGET/u,
