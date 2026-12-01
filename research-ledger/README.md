@@ -22,3 +22,9 @@ Seeded from the harness-v1 baseline (2026-11-24, scanner "main@f1605fe7 scanner-
 Then the post-floor (v2) baseline (2026-11-24, derived scanner label
 "7586e96ac8e4 scanner-v0.1 config-d003c0562045"): 5 more variants and 5 more registrations (same
 held-out window), so 10 variants tried and a Holm family of 10; held-out still not evaluated.
+Then the post-backfill baseline (2026-12-01, GitHub Actions run 46611085101 on main 4bd94e92,
+derived scanner label "4bd94e9204d5 scanner-v0.1 config-d003c0562045"): 5 more variants and 5 more
+registrations (same held-out window, not evaluated), so 15 variants tried. A post-backfill
+PREREGISTER record then sets baselineVariantsCount to 15 (13 pre-registered ideas unchanged; Holm
+family m = 28). Colliding symbol-date pairs are excluded on both sides before features, returns, or
+the universe. Held-out still not evaluated.

@@ -157,3 +157,25 @@ test("the committed ledger carries the post-floor (v2) baseline under its own de
   assert.ok(seal.every((e) => !/EVALUAT|UNSEAL/u.test(e)), "no evaluation or unseal");
   assert.deepEqual(readdirSync(RESEARCH_LEDGER_DIR).filter((f) => f === "heldout-markers"), []);
 });
+
+test("the committed ledger carries the post-backfill baseline under 4bd94e9204d5: 15 variants, held-out still sealed", async () => {
+  const { holmFamily, preregisteredPoolSize } = await import("./research-variants");
+  const anchored = (path: string) => ({ anchor: () => gitCommittedHead(path) });
+  const variantsPath = join(RESEARCH_LEDGER_DIR, "variants.jsonl");
+  const sealPath = join(RESEARCH_LEDGER_DIR, "heldout.jsonl");
+  const entries = new AppendOnlyLog<VariantRecord>(variantsPath, undefined, anchored(variantsPath)).entries();
+  assert.equal(entries.length, 15);
+  const family = holmFamily(entries);
+  assert.equal(family.variantsTried, 15);
+  assert.equal(family.familySize, 15);
+  const pool = preregisteredPoolSize(RESEARCH_LEDGER_DIR);
+  assert.equal(pool, 28);
+  assert.equal(holmFamily(entries, pool).familySize, 28);
+  const seal = new AppendOnlyLog<Record<string, unknown>>(sealPath, undefined, anchored(sealPath)).read().map((l) => JSON.stringify(l.entry));
+  assert.equal(seal.length, 15);
+  const post = seal.filter((e) => e.includes('"scanner":"4bd94e9204d5 scanner-v0.1 config-d003c0562045"'));
+  assert.equal(post.length, 5);
+  assert.ok(seal.every((e) => /"window":\{"from":"2026-08-27","to":"2026-11-20"\}/u.test(e)), "window");
+  assert.ok(seal.every((e) => !/EVALUAT|UNSEAL/u.test(e)), "no evaluation or unseal");
+});
+

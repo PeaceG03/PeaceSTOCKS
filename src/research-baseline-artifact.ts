@@ -89,13 +89,16 @@ function fmt(value: number | null | undefined, digits = 4): string {
 }
 
 export function formatBaselineSummaryMarkdown(report: {
+  title?: string;
   scanner?: string;
   from?: string;
   developmentTo?: string;
   heldOut?: { from?: string; to?: string };
   heldOutEvaluated?: boolean;
   variantsTried?: number;
+  familySize?: number;
   excludedBySplitAdjust?: number;
+  tickerDateCollisions?: { collidingTickerDates?: number; excludedSecurityDates?: number; excludedBars?: number };
   foldsConfig?: { trainSessions?: number; testSessions?: number; embargoSessions?: number; mode?: string };
   results?: Array<{
     file?: string;
@@ -117,16 +120,23 @@ export function formatBaselineSummaryMarkdown(report: {
   const heldOutFrom = report.heldOut?.from ?? DEFAULT_HELDOUT_START;
   const heldOutTo = report.heldOut?.to ?? "";
   const folds = report.foldsConfig;
+  const collisions = report.tickerDateCollisions;
   const lines: string[] = [
-    "# PeaceSTOCKS Development Baseline (read-only)",
+    `# ${report.title ?? "PeaceSTOCKS Development Baseline (read-only)"}`,
     "",
     `- **Scanner label:** \`${report.scanner ?? "unknown"}\``,
     `- **Development window:** \`${report.from ?? "unknown"}..${report.developmentTo ?? "unknown"}\``,
     `- **Held-out window (sealed, not evaluated):** \`${heldOutFrom}..${heldOutTo}\``,
     `- **Held-out evaluated:** **${report.heldOutEvaluated === false ? "false" : "unexpected"}**`,
     `- **Variants tried:** ${report.variantsTried ?? "n/a"}`,
+    ...(report.familySize === undefined ? [] : [`- **Holm family size:** ${report.familySize}`]),
     `- **Folds:** train ${folds?.trainSessions ?? "n/a"} / test ${folds?.testSessions ?? "n/a"} / embargo ${folds?.embargoSessions ?? "n/a"} (${folds?.mode ?? "n/a"})`,
     `- **Excluded by split adjust (name-sessions):** ${report.excludedBySplitAdjust ?? "n/a"}`,
+    ...(collisions
+      ? [
+          `- **Colliding symbol-dates excluded:** ${collisions.collidingTickerDates ?? "n/a"} dates, ${collisions.excludedSecurityDates ?? "n/a"} security-dates, ${collisions.excludedBars ?? "n/a"} bars`,
+        ]
+      : []),
     "",
     "## List results (aggregates only)",
     "",
@@ -149,11 +159,13 @@ export function writeBaselineSummary(options: {
   inFile: string;
   env?: NodeJS.ProcessEnv;
   outFile?: string;
+  title?: string;
 }): { heldOutEvaluated: false } {
   const report: unknown = JSON.parse(readFileSync(options.inFile, "utf8"));
   assertAggregateOnly(report);
   assertDevSealed(report);
-  const markdown = formatBaselineSummaryMarkdown(report as Parameters<typeof formatBaselineSummaryMarkdown>[0]);
+  const body = report as Parameters<typeof formatBaselineSummaryMarkdown>[0];
+  const markdown = formatBaselineSummaryMarkdown(options.title ? { ...body, title: options.title } : body);
   assertAggregateOnly(markdown);
   const env = options.env ?? process.env;
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${markdown}\n`, "utf8");

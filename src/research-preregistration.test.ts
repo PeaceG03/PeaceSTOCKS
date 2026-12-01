@@ -71,9 +71,9 @@ test("pre-registration file lists <= 20 well-formed, unrun candidate scoring ide
     }
   }
 
-  // Ledger must still contain only the 10 baseline records (no Phase 2 runs yet).
+  // Ledger carries the three official baselines (5+5+5). Idea evaluations are not committed yet.
   const ledger = new AppendOnlyLog<VariantRecord>(`${RESEARCH_LEDGER_DIR}/variants.jsonl`).entries();
-  assert.equal(ledger.length, 10);
+  assert.equal(ledger.length, 15);
 });
 
 test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 27-Nov 19 peek disclosure", async () => {
@@ -98,7 +98,19 @@ test("research-ledger/preregistration.jsonl anchors prereg config, doc, and Aug 
 
   const variants = new AppendOnlyLog<VariantRecord>(`${RESEARCH_LEDGER_DIR}/variants.jsonl`).entries();
   const poolSize = preregisteredPoolSize(RESEARCH_LEDGER_DIR);
-  assert.equal(poolSize, 23); // 10 baseline variants + 13 unrun pre-registered ideas
+  assert.equal(poolSize, 28); // 15 post-backfill baseline variants + 13 unrun pre-registered ideas
   const fam = holmFamily(variants, poolSize);
-  assert.equal(fam.familySize, 23);
+  assert.equal(fam.familySize, 28);
+
+  const post = entries.find((e) => e.type === "PREREGISTER" && e.baselineVariantsCount === 15) as Record<string, unknown> | undefined;
+  assert.ok(post, "post-backfill PREREGISTER missing");
+  assert.equal(post.candidateCount, 13);
+  assert.equal(post.holmFamilySize, 28);
+  assert.equal(post.configSha256, sha("config/research-preregistration-v1.json"));
+  assert.equal(post.docSha256, sha("docs/RESEARCH_PREREGISTRATION.md"));
+  const provenance = entries.find((e) => e.type === "BASELINE_PROVENANCE") as Record<string, unknown> | undefined;
+  assert.ok(provenance, "BASELINE_PROVENANCE missing");
+  assert.equal(provenance.runId, "46611085101");
+  assert.equal(provenance.heldOutEvaluated, false);
+  assert.equal((provenance.mainSha as string).startsWith("4bd94e92"), true);
 });
