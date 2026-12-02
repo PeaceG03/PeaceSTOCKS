@@ -180,10 +180,19 @@ export function holdoutRangeNeeds(daily: IntradayDaily, n = UNIVERSE_SIZE): { ra
 
 /** Loads synced daily bars (HOLDOUT_DAILY_FROM..HOLDOUT_END only), the master and the split records (effective <= HOLDOUT_END). */
 export async function loadHoldoutDaily(root: string): Promise<IntradayDaily> {
+  return loadDailyWindow(root, HOLDOUT_DAILY_FROM, HOLDOUT_END);
+}
+
+/**
+ * Daily bars [from, to] (by session date; rows outside are dropped before use), the master and the split records effective <= to.
+ * The holdout loader is exactly `loadDailyWindow(root, HOLDOUT_DAILY_FROM, HOLDOUT_END)`; the paper picker uses its own window.
+ */
+export async function loadDailyWindow(root: string, from: string, to: string): Promise<IntradayDaily> {
+  if (!(isRealDate(from) && isRealDate(to) && from <= to)) return refuse("daily-window");
   const kept = new Map<string, LiquidityRow>();
   const dir = join(root, DAILY_BARS_PREFIX);
   const months = existsSync(dir)
-    ? readdirSync(dir).filter((f) => /^\d{4}-\d{2}\.jsonl$/u.test(f)).map((f) => f.slice(0, 7)).filter((m) => m >= HOLDOUT_DAILY_FROM.slice(0, 7) && m <= HOLDOUT_END.slice(0, 7)).sort()
+    ? readdirSync(dir).filter((f) => /^\d{4}-\d{2}\.jsonl$/u.test(f)).map((f) => f.slice(0, 7)).filter((m) => m >= from.slice(0, 7) && m <= to.slice(0, 7)).sort()
     : [];
   if (!months.length) return refuse("no-daily-bars");
   for (const m of months) {
@@ -192,7 +201,7 @@ export async function loadHoldoutDaily(root: string): Promise<IntradayDaily> {
       if (!line.trim()) continue;
       const b = JSON.parse(line) as Partial<LiquidityRow>;
       if (typeof b.securityId !== "string" || typeof b.sessionDate !== "string" || typeof b.close !== "number" || typeof b.volume !== "number") continue;
-      if (b.sessionDate < HOLDOUT_DAILY_FROM || b.sessionDate > HOLDOUT_END) continue; // never a row after the holdout end
+      if (b.sessionDate < from || b.sessionDate > to) continue; // never a row after the window end
       const key = `${b.securityId}|${b.sessionDate}`;
       const rev = typeof b.revision === "number" ? b.revision : 0;
       if (!kept.has(key) || rev >= kept.get(key)!.revision) kept.set(key, { securityId: b.securityId, sessionDate: b.sessionDate, open: typeof b.open === "number" ? b.open : Number.NaN, close: b.close, volume: b.volume, revision: rev });
@@ -202,7 +211,7 @@ export async function loadHoldoutDaily(root: string): Promise<IntradayDaily> {
   const dates = [...new Set([...kept.values()].map((r) => r.sessionDate))].sort();
   const collision = excludedTickerDateKeys(master, (id, d) => kept.has(`${id}|${d}`), dates);
   const summary = applyTickerDateCollisionExclusions(kept, master);
-  const actions = readFileSync(join(root, CORPORATE_ACTIONS_KEY), "utf8").split("\n").filter(Boolean).map((s) => JSON.parse(s) as CorporateAction).filter((a) => a.effectiveDate <= HOLDOUT_END);
+  const actions = readFileSync(join(root, CORPORATE_ACTIONS_KEY), "utf8").split("\n").filter(Boolean).map((s) => JSON.parse(s) as CorporateAction).filter((a) => a.effectiveDate <= to);
   const bySession = new Map<string, LiquidityRow[]>();
   for (const r of kept.values()) {
     let list = bySession.get(r.sessionDate);
@@ -229,10 +238,15 @@ export interface WindowUniverse {
 
 /** Warmup + holdout sessions [HOLDOUT_WARMUP_START, HOLDOUT_END] with their PIT top-n universe (20 trailing daily sessions strictly before D). */
 export function holdoutUniverses(daily: IntradayDaily, n = UNIVERSE_SIZE): WindowUniverse[] {
+  return windowUniverses(daily, HOLDOUT_WARMUP_START, HOLDOUT_END, assertHoldoutEraDate, n);
+}
+
+/** Sessions [from, to] with their PIT top-n universe (20 trailing daily sessions strictly before D); every session passes `guard`. */
+export function windowUniverses(daily: IntradayDaily, from: string, to: string, guard: (date: string, role: string) => string | void, n = UNIVERSE_SIZE): WindowUniverse[] {
   const out: WindowUniverse[] = [];
   for (const [i, D] of daily.sessions.entries()) {
-    if (D < HOLDOUT_WARMUP_START || D > HOLDOUT_END) continue;
-    assertHoldoutEraDate(D, "universe-session");
+    if (D < from || D > to) continue;
+    guard(D, "universe-session");
     const barCount = intradaySessionSpec(D).expectedIntervals;
     if (barCount !== 39 && barCount !== 21) continue;
     const trailing = daily.sessions.slice(Math.max(0, i - LIQUIDITY_LOOKBACK_SESSIONS), i);

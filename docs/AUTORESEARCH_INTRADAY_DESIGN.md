@@ -420,3 +420,39 @@ The full-market Reply Dust chain had not sealed the holdout ranges, so the one-s
   pause), concurrency `intraday-holdout-top500-pull`, `timeout-minutes: 330`, pinned zstd, inputs only through `env:`, aggregate-only
   logs (no tickers, security ids, prices or URLs). No schedule, no chain, no dispatch, no ledger. It was NOT dispatched by the PR that
   added it.
+
+### 8.11 Daily paper trade picker + paper ledger, PAPER / SHADOW ONLY (`paper-md.ts`, `paper-md-data.ts`, `paper-picker-cli.ts`)
+
+A local, read-only daily planner for ONE validated strategy (default: frozen seq 876, hash `69e1950f…ba15`; any other MdSpec JSON
+only together with its expected hash, fail closed on an invalid spec or a mismatch). It is NOT a promotion and NOT a live system.
+
+- **Zero forked simulator.** The plan and the ledger are read off the unchanged `computeMdFeatures` + `simulateMdWindow` with the
+  pinned 15 bps / 3-bar delay / 50 bps config through an optional, passive observer (`MdWindowObserver`: copies of the state at
+  every decision bar and session end; absent observer = the same code path, and a test pins identical traces with and without it).
+  `mdTargets` additionally returns its composite scores (informational; the fill logic does not read them).
+- **Strictly causal.** For target session D the columnar is cut to sessions ≤ D before features are computed (`truncateColumnar`);
+  a test perturbs every bar after D's decision bar and every later session and requires an identical pick sheet, ledger and summary.
+- **Paper zone.** Every simulated (cached) session is strictly after the sealed holdout end 2026-11-20 (`assertPaperDate`). Lookback
+  inputs only (20 trailing daily sessions for the PIT universe, 20 prior sessions of 10-minute volume for vol z) may precede it; no
+  return of a dev or holdout session is ever simulated or scored. Inception needs ≥ 396 warmup bars of paper sessions before it
+  (≈ 11 full sessions), so the first possible inception is roughly mid-December 2026; until then the CLI refuses
+  (`insufficient-warmup`). The full-market 2026-11/12 Reply Dust range must also be sealed locally (`range-manifest-missing` otherwise).
+- **Plan for D** (decision bar 18): per name `BUY` / `SELL` / `HOLD` / `STOP_EXIT` (a stop scheduled on a completed close and not yet
+  filled), ticker (security master `currentSymbol` via `universes[s].ids[k]`) and `securityId`, current → target weight, notional and
+  whole shares at the decision-bar close (the engine trades fractional value), score and rank, stop price / pct (trailing: peak ×
+  (1 − pct); new buys: indicative, re-anchored at the fill), 3-bar delay (fill bar 21), expected cost bps, plus rule summaries.
+- **Ledger.** Completed sessions [inception, D) only (final; a test pins that more data never revises a row): equity, cash,
+  invested weight, open-name count, gross / net / EW / excess return, cumulative and max drawdown, turnover, cost, entries / exits,
+  stop-outs, untraded-close exits and rate. JSONL, hash-chained (`seq`, `prevHash`, `rowHash`); appends fail closed on a tampered,
+  deleted, duplicated, backdated or revised row, or a changed strategy / inception / capital.
+- **Honesty and privacy.** Every pick sheet, summary and ledger row carries `mode: PAPER_SHADOW_ONLY`, `paperOnly: true`,
+  `proven: false`, `liveReady: false`, `sealedHoldoutCleared: false`, `delistedCoverage: MISSING`, `survivorshipDisclosure: true`;
+  any live / broker / execute / proven / live-ready / holdout-cleared flag or option is refused first. The pick sheet (JSON + Markdown,
+  mode 0600) is private and written only to `--out-dir` outside the repo; the summary and the ledger are aggregate-only (shared +
+  holdout structure checks, plus a no-ticker / no-id scan) and stdout prints aggregate lines only.
+- **No workflow.** Nothing in `.github/workflows` runs it (pinned by a test); there is no network, R2 or broker code path in these modules.
+
+```
+pnpm autoresearch:intraday-paper-picker run --date <D> --inception <D0> --data-dir <synced root outside repo> --out-dir <private dir outside repo> [--capital 100000] [--spec-file s.json --expected-strategy-hash <sha256>] [--ledger <file>]
+pnpm autoresearch:intraday-paper-picker check-ledger --ledger <file>
+```
