@@ -412,7 +412,8 @@ test("Auditor sequence: Basic run clamps SYNDLB, writes page-00001, manifest PUT
   assert.notEqual(starter.rep.coverage.status, "VERIFIED_WINDOW");
   assert.equal(starter.rep.daily.pending > 0, true);
   safeLogs(starter.logs);
-  assert.doesNotMatch(starter.logs.join("\n"), /2024-10-11|2025-01-22|range\/1\/day/u, "no URL or span in logs");
+  // (the "window:" line names the run's window / warmup constants, never a listing's span)
+  assert.doesNotMatch(starter.logs.filter((l) => !l.startsWith("window: ")).join("\n"), /2024-10-11|2025-01-22|range\/1\/day/u, "no URL or span in logs");
   // the evaluator over the store as it stands: PARTIAL, never VERIFIED_WINDOW
   const ranges = delistedTenMinRanges();
   const st = await loadDelistedCoverageState(store, { from: "2024-11-25", to: "2025-12-31" }, ranges, { planFloor: "2021-12-04" });

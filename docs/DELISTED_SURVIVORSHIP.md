@@ -123,6 +123,33 @@ sequential manifest GETs (mostly 404s). Fixes:
   verified). Once a phase is halted the loop breaks at once and counts the rest from the index (no R2 call, no request). The
   verification pass before `VERIFIED_WINDOW` (every referenced page present with its recorded sha256) is unchanged.
 
+### Scoped slice of the dev window (`window_from` / `window_to`)
+
+Proof-of-concept first, bulk later: a run can be scoped to a slice of the dev window, e.g. the 4-month slice
+`2025-09-01..2025-12-31`, before any bulk pull.
+
+- Inputs: workflow `window_from` / `window_to` (strings, default `2024-11-25` / `2025-12-31` = the whole dev window, passed via
+  `env:` as `WINDOW_FROM` / `WINDOW_TO`), CLI `--window-from` / `--window-to` (win over the env), `runDelistedPull({ window })`.
+  Validated before any request, R2 write or zstd check: strict real `YYYY-MM-DD` dates (no whitespace, no `2025-02-29` /
+  `2025-04-31`), `2024-11-25 <= window_from <= window_to <= 2025-12-31`. Anything outside the dev window (so also every holdout date
+  `>= 2026-08-27`) is refused.
+- Required listings: delisted on/after `window_from` and listed on/before `window_to` (the same `listingsInWindow` rule as the full
+  window). Daily warmup from `window_from - 45 days` (`2025-07-18` for the 4-month slice: well after the Basic floor, so nothing is
+  clamped or outside the plan window). Corporate actions for those listings only.
+- 10-minute ranges: only the dev window's two-month ranges that overlap the slice (`2025-09-01_2025-10-31` and
+  `2025-11-01_2025-12-31` for the 4-month slice, instead of 7). A range is sealed only when its whole span lies inside the slice
+  (`partialOverlap` otherwise), because a range manifest is immutable and must contain every listing that traded in it. Choose
+  slices on range boundaries (`YYYY-01-01`, `-03-01`, `-05-01`, `-07-01`, `-09-01`, `-11-01`, `2024-11-25` / `2025-12-31`).
+- Reuse of earlier manifests (Runs 1 and 2): an already-sealed daily manifest is reused when its stored span
+  (`requestedFrom ?? fetchFrom` .. `fetchTo`) covers the slice's span. A manifest that a Basic run clamped (`idealFrom 2024-10-11`,
+  `requestedFrom 2024-12-04`) fully covers the 4-month slice (`2024-12-04 <= 2025-07-18`), and the evaluator does not flag it for the
+  slice; for the full window it is still `daily-plan-window-clamped`. A stored manifest that does NOT cover the slice is never
+  extended (immutable): `storedSpanShort`, the 10-minute phase stays blocked and coverage stays `PARTIAL`. Orphan stored pages keep
+  the `STORED_PAGE_REQUEST_MISMATCH` protection unchanged.
+- Coverage is evaluated for exactly the slice and logged with it (`coverage 2025-09-01..2025-12-31: delistedCoverage=...`, plus
+  `window: <from>..<to> ... (scoped slice of the dev window, never the full window)` and the `coverage_window` output). A scoped
+  `VERIFIED_WINDOW` means that slice only; it never claims the full dev window.
+
 ## PIT merger (`pit-merger.ts`)
 
 As of session D a security is listed when a listing has `listedFrom <= D` and `delistedAt >= D` (active names: no delisting date).
