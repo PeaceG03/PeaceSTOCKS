@@ -1,0 +1,133 @@
+name: Crypto paper picker (PAPER / RESEARCH ONLY, public Coinbase candles, zero live orders)
+# Manual-only crypto paper picker (docs/CRYPTO_PAPER_PICKER.md). Fetches, read-only and without any API key, the PUBLIC Coinbase
+# Exchange 1h candles up to the latest COMPLETED hour (never the in-progress hour), replays the unchanged production crypto engine
+# for one frozen exploratory candidate from the paper inception, and computes a BUY / SELL / HOLD / STOP_EXIT pick sheet. The
+# private pick sheet (pair names, reference prices) stays in $RUNNER_TEMP and is never printed, committed or uploaded; only the
+# aggregate summary (and, with dry_run=false, the verified aggregate ledger copy) is uploaded after the aggregate-only checks.
+# dry_run=true (default) never writes a ledger. dry_run=false appends to a TEMPORARY copy of crypto-paper-ledger/ and uploads it;
+# it never pushes and never orders. No secrets, no R2, no Massive, no broker, no orders. Not proven; delisted coverage MISSING.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: "Frozen exploratory candidate"
+        required: false
+        default: "crypto_seq364"
+        type: choice
+        options:
+          - crypto_seq364
+          - crypto_seq100
+      notional_usd:
+        description: "Paper notional in USD (100..10000000)"
+        required: false
+        default: "10000"
+      cost_bps:
+        description: "Cost per side in bps (refused below 35; below 50 only with cost_sensitivity_only)"
+        required: false
+        default: "50"
+      cost_sensitivity_only:
+        description: "Secondary cost-sensitivity view (required for cost_bps 35..49; stamped costSensitivityOnly)"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "true: no ledger write at all. false: append to a temporary ledger copy and upload it (never pushed)"
+        required: false
+        default: true
+        type: boolean
+permissions:
+  contents: read
+concurrency:
+  group: crypto-paper-picker
+  cancel-in-progress: false
+jobs:
+  crypto-paper-picker:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Validate inputs (cost floor 35 bps, 50 bps default, plain integers)
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          NOTIONAL_USD: ${{ inputs.notional_usd }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          COST_SENSITIVITY_ONLY: ${{ inputs.cost_sensitivity_only }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          case "$CANDIDATE" in crypto_seq364|crypto_seq100) ;; *) echo "::error::unknown candidate"; exit 1 ;; esac
+          for v in "$NOTIONAL_USD" "$COST_BPS"; do
+            if ! [[ "$v" =~ ^[0-9]{1,8}$ ]]; then echo "::error::inputs must be plain integers"; exit 1; fi
+          done
+          case "$COST_SENSITIVITY_ONLY" in true|false) ;; *) echo "::error::cost_sensitivity_only must be true or false"; exit 1 ;; esac
+          case "$DRY_RUN" in true|false) ;; *) echo "::error::dry_run must be true or false"; exit 1 ;; esac
+          if [ "$COST_BPS" -lt 35 ]; then echo "::error::cost_bps below the 35 bps/side floor"; exit 1; fi
+          if [ "$COST_BPS" -gt 500 ]; then echo "::error::cost_bps above 500"; exit 1; fi
+          if [ "$COST_BPS" -lt 50 ] && [ "$COST_SENSITIVITY_ONLY" != "true" ]; then echo "::error::cost_bps below 50 needs cost_sensitivity_only=true"; exit 1; fi
+          if [ "$NOTIONAL_USD" -lt 100 ] || [ "$NOTIONAL_USD" -gt 10000000 ]; then echo "::error::notional_usd out of range"; exit 1; fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Committed crypto paper ledger template is valid
+        run: pnpm -s exec tsx src/crypto-paper-picker/cli.ts verify --ledger-dir crypto-paper-ledger
+      - name: Run the crypto paper picker (private pick sheet stays in runner temp)
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          NOTIONAL_USD: ${{ inputs.notional_usd }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          COST_SENSITIVITY_ONLY: ${{ inputs.cost_sensitivity_only }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          cp -R crypto-paper-ledger "$RUNNER_TEMP/crypto-paper-ledger"
+          extra=()
+          if [ "$COST_SENSITIVITY_ONLY" = "true" ]; then extra+=(--cost-sensitivity-only); fi
+          pnpm -s exec tsx src/crypto-paper-picker/cli.ts run \
+            --out-dir "$RUNNER_TEMP/crypto-paper-private" \
+            --ledger-dir "$RUNNER_TEMP/crypto-paper-ledger" \
+            --candidate "$CANDIDATE" \
+            --notional-usd "$NOTIONAL_USD" \
+            --cost-bps "$COST_BPS" \
+            --dry-run "$DRY_RUN" \
+            "${extra[@]}"
+      - name: Collect the aggregate summary (never the private pick sheet)
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          mkdir -p crypto-paper-report
+          cp "$RUNNER_TEMP"/crypto-paper-private/summary-*.json crypto-paper-report/
+          if [ "$DRY_RUN" = "false" ]; then
+            pnpm -s exec tsx src/crypto-paper-picker/cli.ts verify --ledger-dir "$RUNNER_TEMP/crypto-paper-ledger"
+            cp "$RUNNER_TEMP/crypto-paper-ledger/manifest.json" "$RUNNER_TEMP/crypto-paper-ledger/entries.jsonl" crypto-paper-report/
+          fi
+          if ls crypto-paper-report | grep -q 'pick-sheet'; then echo "::error::a private pick sheet reached the upload folder"; exit 1; fi
+      - name: Aggregate-only artifact check
+        run: |
+          set -euo pipefail
+          for f in crypto-paper-report/summary-*.json; do
+            pnpm -s exec tsx src/crypto-paper-picker/cli.ts check-summary --file "$f"
+            pnpm -s exec tsx src/autoresearch-artifact-check.ts "$f"
+            pnpm -s exec tsx src/autoresearch-crypto/artifact-check.ts "$f"
+          done
+          if [ -f crypto-paper-report/entries.jsonl ]; then
+            pnpm -s exec tsx src/autoresearch-artifact-check.ts crypto-paper-report/entries.jsonl
+            pnpm -s exec tsx src/autoresearch-crypto/artifact-check.ts crypto-paper-report/entries.jsonl
+          fi
+      - name: Upload aggregate crypto paper report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: crypto-paper-report
+          path: crypto-paper-report/
+          if-no-files-found: error
+          retention-days: 30

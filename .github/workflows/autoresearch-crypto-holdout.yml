@@ -1,0 +1,116 @@
+name: Crypto sealed holdout (ONE-SHOT per candidate, public Coinbase candles, exploratory)
+# ONE-SHOT, manual-only sealed-holdout evaluation (docs/CRYPTO_PAPER_PICKER.md) of ONE frozen exploratory crypto candidate on the
+# sealed window 2026-08-27T00:00:00Z..2026-11-20T23:00:00Z (plus a 1442h feature warm-up before it). workflow_dispatch ONLY (no
+# schedule, no push / PR trigger), main only, and only with the exact confirmation token UNSEAL-CRYPTO-<first 8 hex of the strategy
+# hash, upper case>. Candles come read-only from PUBLIC Coinbase (no key, no R2, no dev cache, no cache restore or save). The
+# production engine runs once with cost >= 35 bps per side (default 50), delay >= 1 bar, untraded-end penalty >= 50 bps, and writes
+# one aggregate-only report stamped proven=false, exploratory, delistedCoverage MISSING, survivorship disclosed. No secrets, no
+# ledger writes, no push, no orders; only that report is uploaded after the aggregate-only checks.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: "Frozen exploratory candidate"
+        required: false
+        default: "crypto_seq364"
+        type: choice
+        options:
+          - crypto_seq364
+          - crypto_seq100
+      confirm_unseal:
+        description: "Exact confirmation token UNSEAL-CRYPTO-<first 8 hex of the strategy hash, upper case>"
+        required: true
+        default: ""
+      cost_bps:
+        description: "Cost per side in bps (refused below 35; below 50 only with cost_sensitivity_only)"
+        required: false
+        default: "50"
+      cost_sensitivity_only:
+        description: "Secondary cost-sensitivity view (required for cost_bps 35..49; stamped costSensitivityOnly)"
+        required: false
+        default: false
+        type: boolean
+      execution_delay_bars:
+        description: "Fill delay in bars after the signal bar close (refused below 1)"
+        required: false
+        default: "1"
+permissions:
+  contents: read
+concurrency:
+  group: autoresearch-crypto-holdout
+  cancel-in-progress: false
+jobs:
+  autoresearch-crypto-holdout:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Validate the exact unseal token and the engine floors
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          CONFIRM_UNSEAL: ${{ inputs.confirm_unseal }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          COST_SENSITIVITY_ONLY: ${{ inputs.cost_sensitivity_only }}
+          DELAY_BARS: ${{ inputs.execution_delay_bars }}
+        run: |
+          set -euo pipefail
+          case "$CANDIDATE" in
+            crypto_seq364) want="UNSEAL-CRYPTO-08AD3CE7" ;;
+            crypto_seq100) want="UNSEAL-CRYPTO-BC184B4D" ;;
+            *) echo "::error::unknown candidate"; exit 1 ;;
+          esac
+          if [ "$CONFIRM_UNSEAL" != "$want" ]; then echo "::error::confirm_unseal must be the exact unseal token for the chosen candidate"; exit 1; fi
+          for v in "$COST_BPS" "$DELAY_BARS"; do
+            if ! [[ "$v" =~ ^[0-9]{1,6}$ ]]; then echo "::error::inputs must be plain integers"; exit 1; fi
+          done
+          case "$COST_SENSITIVITY_ONLY" in true|false) ;; *) echo "::error::cost_sensitivity_only must be true or false"; exit 1 ;; esac
+          if [ "$COST_BPS" -lt 35 ]; then echo "::error::cost_bps below the 35 bps/side floor"; exit 1; fi
+          if [ "$COST_BPS" -gt 500 ]; then echo "::error::cost_bps above 500"; exit 1; fi
+          if [ "$COST_BPS" -lt 50 ] && [ "$COST_SENSITIVITY_ONLY" != "true" ]; then echo "::error::cost_bps below 50 needs cost_sensitivity_only=true"; exit 1; fi
+          if [ "$DELAY_BARS" -lt 1 ]; then echo "::error::execution_delay_bars below the 1-bar floor"; exit 1; fi
+          if [ "$DELAY_BARS" -gt 12 ]; then echo "::error::execution_delay_bars above 12"; exit 1; fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Run the ONE-SHOT sealed crypto holdout evaluation (aggregate-only report)
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          CONFIRM_UNSEAL: ${{ inputs.confirm_unseal }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          COST_SENSITIVITY_ONLY: ${{ inputs.cost_sensitivity_only }}
+          DELAY_BARS: ${{ inputs.execution_delay_bars }}
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "$COST_SENSITIVITY_ONLY" = "true" ]; then extra+=(--cost-sensitivity-only); fi
+          mkdir -p autoresearch-crypto-holdout-report
+          pnpm -s exec tsx src/crypto-paper-picker/holdout-cli.ts run \
+            --out autoresearch-crypto-holdout-report/holdout-report.json \
+            --candidate "$CANDIDATE" \
+            --confirm-unseal "$CONFIRM_UNSEAL" \
+            --cost-bps "$COST_BPS" \
+            --execution-delay-bars "$DELAY_BARS" \
+            "${extra[@]}"
+      - name: Aggregate-only + honesty-stamp artifact check
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/crypto-paper-picker/holdout-cli.ts check --file autoresearch-crypto-holdout-report/holdout-report.json
+          pnpm -s exec tsx src/autoresearch-artifact-check.ts autoresearch-crypto-holdout-report/holdout-report.json
+          pnpm -s exec tsx src/autoresearch-crypto/artifact-check.ts autoresearch-crypto-holdout-report/holdout-report.json
+      - name: Upload aggregate crypto holdout report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoresearch-crypto-holdout-report
+          path: autoresearch-crypto-holdout-report/
+          if-no-files-found: error
+          retention-days: 90

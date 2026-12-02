@@ -243,6 +243,52 @@ const RAW_TEMPLATES: readonly CryptoSeedTemplate[] = [
       stop: { mode: "trailing", pct: 0.2 },
     },
   },
+  {
+    name: "btc_core_slow_pullback",
+    hypothesis: "30% BTC core plus a slow (10-day cadence, wide hysteresis) ATR-pullback / RSI-reversion sleeve; partial risk-off keeps 20% BTC instead of all cash",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "atr_pullback_72h", weight: 0.75 },
+        { feature: "rsi_rev_24h", weight: 0.5 },
+      ],
+      topK: 4,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: false,
+      rebalanceEveryBars: 240,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 4,
+      minHoldBars: 168,
+      regimeFilter: regime("btc_trend_168h", null, 0.02),
+      stop: { mode: "fixed", pct: 0.2 },
+      btcCoreWeight: 0.3,
+      riskOffBtcWeight: 0.2,
+    },
+  },
+  {
+    name: "btc_core_slow_trend",
+    hypothesis: "20% BTC core plus a 2-week, hysteresis-6 vol-adjusted momentum sleeve; partial risk-off holds 30% BTC when the 60d BTC trend breaks",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "vol_adj_mom_720h", weight: 1 },
+        { feature: "rsi_rev_24h", weight: 0.25 },
+      ],
+      topK: 4,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: false,
+      rebalanceEveryBars: 336,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 6,
+      minHoldBars: 336,
+      regimeFilter: regime("btc_trend_1440h", null, 0.02),
+      stop: { mode: "trailing", pct: 0.25 },
+      btcCoreWeight: 0.2,
+      riskOffBtcWeight: 0.3,
+    },
+  },
 ];
 
 /** Validated, canonical, pairwise-distinct templates (fails closed at module load). */

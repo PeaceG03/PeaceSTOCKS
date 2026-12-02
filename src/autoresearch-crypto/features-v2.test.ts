@@ -443,9 +443,9 @@ test("mutator: adjust_regime keeps the threshold on the right scale for btc_dd_7
   for (const t of CRYPTO_SEED_TEMPLATES) for (let s = 0; s < 40; s += 1) validateCryptoSpec(applyCryptoMutation(t.spec, "adjust_regime", trialRng(1, s)));
 });
 
-test("seed catalog v2: 12 distinct templates; the four new ones use the new features and the btc_dd_720h regime", () => {
+test("seed catalog v2: 12+ distinct templates (14 with the two slow BTC-core seeds); the four new ones use the new features and the btc_dd_720h regime", () => {
   const names = CRYPTO_SEED_TEMPLATES.map((t) => t.name);
-  assert.ok(CRYPTO_SEED_TEMPLATES.length >= 11 && CRYPTO_SEED_TEMPLATES.length <= 12);
+  assert.ok(CRYPTO_SEED_TEMPLATES.length >= 11 && CRYPTO_SEED_TEMPLATES.length <= 14);
   for (const n of ["residual_mom_vs_btc", "atr_pullback_uptrend", "breakout_dvol_trend", "vol_compress_breakout"]) assert.ok(names.includes(n), n);
   const by = (n: string) => CRYPTO_SEED_TEMPLATES.find((t) => t.name === n)!.spec;
   const feats = (n: string) => by(n).terms.map((t) => `${t.feature}:${t.weight}`).sort();

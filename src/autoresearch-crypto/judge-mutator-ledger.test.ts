@@ -98,7 +98,7 @@ test("spec: exact keys (no cost / delay / granularity in a spec), bounds, canoni
   assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, topK: 7 }), /topK/u);
   assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, minRebalanceDelta: 0.41 }), /minRebalanceDelta/u);
   assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, rebalanceEveryBars: 12 }), /rebalanceEveryBars/u);
-  for (const v of [-1, 4, 1.5, Number.NaN]) assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, rankHysteresis: v }), /rankHysteresis/u, String(v));
+  for (const v of [-1, 5, 7, 1.5, Number.NaN]) assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, rankHysteresis: v }), /rankHysteresis/u, String(v));
   for (const v of [-1, 24, 337, 1000]) assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, minHoldBars: v }), /minHoldBars/u, String(v));
   for (const v of [0.1, 0.9, Number.NaN, "0.5"])
     assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, regimeFilter: { ...DEFAULT_CRYPTO_SEED_SPEC.regimeFilter, breadthThreshold: v } }), /breadthThreshold/u, String(v));
@@ -123,7 +123,9 @@ test("mutator: deterministic per (seed, trialSeq), one bounded op, never touches
   for (const op of CRYPTO_MUTATION_OPS) {
     for (let s = 0; s < 20; s += 1) {
       const child = applyCryptoMutation(DEFAULT_CRYPTO_SEED_SPEC, op, trialRng(s, 0));
-      const keys = Object.keys(child).sort();
+      // the only keys an op may add are the optional BTC sleeve keys, and only through their own op
+      const extra = op === "adjust_btc_core" ? ["btcCoreWeight"] : op === "adjust_risk_off_btc" ? ["riskOffBtcWeight"] : [];
+      const keys = Object.keys(child).filter((k) => !extra.includes(k)).sort();
       assert.deepEqual(keys, Object.keys(DEFAULT_CRYPTO_SEED_SPEC).sort(), op);
       assert.ok(!/cost|delay|granularity|penalty|heldOut/iu.test(JSON.stringify(child)), op);
       canonicalizeCryptoSpec(child);
@@ -277,8 +279,12 @@ test("A1: cash-hiding structure is invalid (topK x maxSingleWeight >= 1), the mu
     assert.ok(c.spec.topK * c.spec.maxSingleWeight >= 1 - 1e-12, `${c.mutationOp}: ${c.spec.topK} x ${c.spec.maxSingleWeight}`);
     assert.deepEqual(canonicalizeCryptoSpec(c.spec), c.spec);
     assert.ok(c.spec.minRebalanceDelta >= 0 && c.spec.minRebalanceDelta <= 0.4 + 1e-12, `delta ${c.spec.minRebalanceDelta}`);
-    assert.ok([24, 72, 168, 336, 504, 720].includes(c.spec.rebalanceEveryBars), `rebalance ${c.spec.rebalanceEveryBars}`);
-    assert.ok([0, 1, 2, 3].includes(c.spec.rankHysteresis) && [0, 72, 168, 336].includes(c.spec.minHoldBars));
+    assert.ok([24, 72, 168, 240, 336, 504, 720].includes(c.spec.rebalanceEveryBars), `rebalance ${c.spec.rebalanceEveryBars}`);
+    assert.ok([0, 1, 2, 3, 4, 6].includes(c.spec.rankHysteresis) && [0, 72, 168, 336].includes(c.spec.minHoldBars));
+    for (const k of ["btcCoreWeight", "riskOffBtcWeight"] as const) {
+      const v = c.spec[k];
+      assert.ok(v === undefined || (v > 0 && v <= 0.5), `${k} ${v}`);
+    }
     const bt = c.spec.regimeFilter.breadthThreshold;
     assert.ok(bt === null || (bt >= 0.2 && bt <= 0.8), `breadth ${bt}`);
     assert.ok(!/cost|delay|granularity|penalty|heldOut/iu.test(JSON.stringify(c.spec)));

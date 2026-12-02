@@ -92,22 +92,21 @@ export function regimeRiskOff(f: CryptoFeatureSet, spec: CryptoStrategySpec, t: 
   return false;
 }
 
+/** Cross-sectional ranking at completed bar t (pure; reads only index t of features): eligible pairs, z-scored composite, ranked order. */
+export interface RankResult {
+  eligible: number[];
+  score: Map<number, number>;
+  /** Eligible pairs best first (after `positiveScoreOnly`); empty when fewer than 2 pairs are eligible. */
+  ranked: number[];
+}
+
 /**
- * Target weights from causal features at completed bar t (pure; reads only index t of features).
- * Without a context this is the fresh top-K target. With one (routine rebalance):
- *  - regime risk-off -> all cash (overrides minHoldBars and rankHysteresis);
- *  - stopped pairs -> 0 (overrides minHoldBars and rankHysteresis; never re-entered while in flight);
- *  - held pairs younger than minHoldBars are kept (protected);
- *  - held, eligible pairs ranked <= topK + rankHysteresis are kept (hysteresis);
- *  - remaining slots up to topK go to the best-ranked eligible non-held pairs.
- * A protected pair with no usable weight input (invalid bar / missing feature) keeps its drifted
- * weight unchanged; all other selected pairs share the rest. Every target is >= 0 and sums to <= 1.
+ * Point-in-time eligibility at t: a valid (non-forward-filled) bar at t, at least minHistoryBars grid bars since the pair's
+ * first valid bar (listing honesty: a pair listed mid-window is never tradable before listing + warm-up), and every term
+ * feature finite at t (so the longest term lookback must also have elapsed since listing).
  */
-export function targetWeightsAt(d: CryptoColumnar, f: CryptoFeatureSet, spec: CryptoStrategySpec, t: number, ctx?: RebalanceContext): TargetResult {
+export function rankPairsAt(d: CryptoColumnar, f: CryptoFeatureSet, spec: CryptoStrategySpec, t: number): RankResult {
   const n = d.pairs.length;
-  const target = new Array<number>(n).fill(0);
-  if (regimeRiskOff(f, spec, t)) return { target, riskOff: true };
-  const stopped = ctx?.stopped ?? new Set<number>();
   const hist = minHistoryBars(d.granularity);
   const eligible: number[] = [];
   for (let i = 0; i < n; i += 1) {
@@ -126,7 +125,49 @@ export function targetWeightsAt(d: CryptoColumnar, f: CryptoFeatureSet, spec: Cr
       eligible.forEach((i, k) => score.set(i, score.get(i)! + term.weight * (sd > 0 ? (xs[k]! - m) / sd : 0)));
     }
   const ranked = eligible.length >= 2 ? [...eligible].sort((a, b) => score.get(b)! - score.get(a)! || a - b).filter((i) => !spec.positiveScoreOnly || score.get(i)! > 0) : [];
-  const held = (i: number): boolean => !!ctx && ctx.drift[i]! > 0 && !stopped.has(i);
+  return { eligible, score, ranked };
+}
+
+/** The benchmark (BTC) pair can carry a core / risk-off sleeve at t: valid bar, past its listing warm-up, not in a stop exit. */
+export function btcSleeveEligibleAt(d: CryptoColumnar, t: number, stopped: ReadonlySet<number>): boolean {
+  const b = d.benchmarkIndex;
+  const c = d.columns[b];
+  if (!c || stopped.has(b)) return false;
+  return c.validMask[t] === 1 && c.firstValidBarIndex >= 0 && t - c.firstValidBarIndex >= minHistoryBars(d.granularity);
+}
+
+/**
+ * Target weights from causal features at completed bar t (pure; reads only index t of features).
+ * Without a context this is the fresh top-K target. With one (routine rebalance):
+ *  - regime risk-off -> all cash, or `riskOffBtcWeight` in the benchmark pair when set (overrides minHoldBars and rankHysteresis);
+ *  - stopped pairs -> 0 (overrides minHoldBars and rankHysteresis; never re-entered while in flight);
+ *  - held pairs younger than minHoldBars are kept (protected);
+ *  - held, eligible pairs ranked <= topK + rankHysteresis are kept (hysteresis);
+ *  - remaining slots up to topK go to the best-ranked eligible non-held pairs.
+ * Optional BTC core (`btcCoreWeight` > 0, risk-on): that fraction is reserved for the benchmark pair (when sleeve-eligible),
+ * the ranked sleeve shares the remaining 1 - core, and "held by the sleeve" means drifted weight above the core.
+ * A protected pair with no usable weight input (invalid bar / missing feature) keeps its drifted
+ * weight unchanged; all other selected pairs share the rest. Every target is >= 0 and sums to <= 1.
+ * With both BTC keys omitted / 0 this is bit-identical to the original rule.
+ */
+export function targetWeightsAt(d: CryptoColumnar, f: CryptoFeatureSet, spec: CryptoStrategySpec, t: number, ctx?: RebalanceContext): TargetResult {
+  const n = d.pairs.length;
+  const target = new Array<number>(n).fill(0);
+  const stopped = ctx?.stopped ?? new Set<number>();
+  const b = d.benchmarkIndex;
+  if (regimeRiskOff(f, spec, t)) {
+    const r = spec.riskOffBtcWeight ?? 0;
+    if (r > 0 && btcSleeveEligibleAt(d, t, stopped)) target[b] = r;
+    return { target, riskOff: true };
+  }
+  const coreWanted = spec.btcCoreWeight ?? 0;
+  const core = coreWanted > 0 && btcSleeveEligibleAt(d, t, stopped) ? coreWanted : 0;
+  const { score, ranked } = rankPairsAt(d, f, spec, t);
+  // With a core, the benchmark counts as sleeve-held only when its drifted weight exceeds the core by at least half an
+  // equal sleeve slot (price drift of the core alone never makes it a sleeve holding). Without a core: original rule.
+  const sleeveDrift = (i: number): number => (ctx ? (i === b && core > 0 ? Math.max(0, ctx.drift[i]! - core) : ctx.drift[i]!) : 0);
+  const btcSleeveFloor = core > 0 ? (0.5 * (1 - core)) / spec.topK : 0;
+  const held = (i: number): boolean => !!ctx && sleeveDrift(i) > 0 && !(i === b && core > 0 && sleeveDrift(i) < btcSleeveFloor) && !stopped.has(i);
   const protectedPairs: number[] = [];
   const kept: number[] = [];
   if (ctx) {
@@ -142,21 +183,59 @@ export function targetWeightsAt(d: CryptoColumnar, f: CryptoFeatureSet, spec: Cr
     if (picks.length >= spec.topK) break;
     if (!picks.includes(i) && !stopped.has(i)) picks.push(i);
   }
-  if (!picks.length) return { target, riskOff: false };
-  // protected pairs without a usable weight input keep their drifted weight; the rest share the remainder
+  // Protected pairs without a usable weight input keep their drifted (sleeve) weight; the rest share the remainder.
+  // When a BTC core is reserved, assign protected non-BTC weights first and cap the core so targets cannot exceed 1
+  // (core 0.5 + four protected alts at 0.25 would otherwise be 1.5, under-filling the core and implying negative cash).
+  // If drifted protected weights still overflow, scale the assigned targets so they sum to 1. With no core or no
+  // protected weights this is bit-identical to the original rule.
   const fixed = picks.filter((i) => !score.has(i));
   const free = picks.filter((i) => score.has(i));
-  let rest = 1;
+  let effectiveCore = 0;
+  if (core > 0) {
+    let sumProtectedNonBtc = 0;
+    for (const i of fixed) if (i !== b) sumProtectedNonBtc += sleeveDrift(i);
+    effectiveCore = Math.min(core, Math.max(0, 1 - sumProtectedNonBtc));
+    if (effectiveCore > 0) target[b] = effectiveCore;
+  }
+  if (!picks.length) return { target, riskOff: false };
+  let rest = 1 - effectiveCore;
   for (const i of fixed) {
-    target[i] = ctx!.drift[i]!;
-    rest -= target[i]!;
+    const w = sleeveDrift(i);
+    target[i] = target[i]! + w;
+    rest -= w;
+  }
+  if (core > 0) {
+    const assigned = target.reduce((a, x) => a + x, 0);
+    if (assigned > 1 + 1e-12) {
+      const s = 1 / assigned;
+      for (let i = 0; i < n; i += 1) target[i] = target[i]! * s;
+      rest = 0;
+    } else rest = Math.max(0, 1 - assigned);
   }
   if (free.length && rest > 0) {
     const raw = free.map((i) => (spec.weighting === "inverse_vol" ? 1 / f.values.vol_168h[i]![t]! : 1));
-    const tot = raw.reduce((a, b) => a + b, 0);
-    free.forEach((i, k) => (target[i] = Math.min(spec.maxSingleWeight, (rest * raw[k]!) / tot)));
+    const tot = raw.reduce((a, x) => a + x, 0);
+    free.forEach((i, k) => (target[i] = target[i]! + Math.min(spec.maxSingleWeight, (rest * raw[k]!) / tot)));
   }
   return { target, riskOff: false };
+}
+
+/** Passive per-bar snapshot for observers (paper picker); never changes the simulation. */
+export interface SimBarState {
+  t: number;
+  /** Equity relative to 1 at fromBar, after the close of t (before any window-end penalty). */
+  value: number;
+  weights: number[];
+  cashWeight: number;
+  /** Bar index of each held pair's entry fill (NaN when flat). */
+  entryBar: number[];
+  /** Pairs with a stop exit queued on or before t and not yet filled. */
+  stopPending: number[];
+  /** All unfilled orders after bar t: [pair, target weight, execBar]. */
+  pending: Array<[number, number, number]>;
+  rebalanceSignal: boolean;
+  rebalanced: boolean;
+  riskOff: boolean | null;
 }
 
 interface Pending {
@@ -171,7 +250,7 @@ export function simulateCryptoWindow(
   specIn: CryptoStrategySpec,
   cfgIn: Partial<CryptoEvalConfig>,
   w: SimWindow,
-  opts: { keepWeights?: boolean } = {},
+  opts: { keepWeights?: boolean; observe?: (state: SimBarState) => void } = {},
 ): SimTrace {
   const cfg = resolveCryptoEvalConfig({ ...cfgIn, granularity: cfgIn.granularity ?? d.granularity });
   if (cfg.granularity !== d.granularity) throw new Error(`${CRYPTO_SIM}:granularity-mismatch`);
@@ -289,7 +368,11 @@ export function simulateCryptoWindow(
       }
     }
     // 5. rebalance signal on completed bar t
+    let signalled = false;
+    let rebalancedNow = false;
+    let riskOffNow: boolean | null = null;
     if ((t - fromBar) % spec.rebalanceEveryBars === 0 && t + delay <= toBar) {
+      signalled = true;
       const drift = h.map((x) => x / V);
       const { target, riskOff } = targetWeightsAt(d, f, spec, t, { drift, ageBars: entryBar.map((e) => (Number.isFinite(e) ? t - e : Number.NaN)), stopped: stopPending });
       // Pairs with an in-flight stop exit are not re-targeted (no re-entry, no cancellation); the exit
@@ -299,9 +382,11 @@ export function simulateCryptoWindow(
       // M1: a defensive exit to cash (regime risk-off, or an all-zero target) is never blocked by the turnover band,
       // however small the invested weight; the band only damps rebalances between invested portfolios.
       const exitToCash = riskOff || target.every((x) => x === 0);
+      riskOffNow = riskOff;
       if ((delta < spec.minRebalanceDelta && !exitToCash) || delta <= 1e-9) skipped += 1;
       else {
         rebalances += 1;
+        rebalancedNow = true;
         const next = new Map<number, Pending>();
         target.forEach((x, i) => {
           if (stopPending.has(i)) next.set(i, pend.get(i)!);
@@ -310,6 +395,19 @@ export function simulateCryptoWindow(
         pend = next;
       }
     }
+    if (opts.observe)
+      opts.observe({
+        t,
+        value: V,
+        weights: h.map((x) => x / V),
+        cashWeight: cash / V,
+        entryBar: [...entryBar],
+        stopPending: [...stopPending].sort((a, b) => a - b),
+        pending: [...pend.entries()].map(([i, p]) => [i, p.target, p.execBar] as [number, number, number]).sort((a, b) => a[0] - b[0]),
+        rebalanceSignal: signalled,
+        rebalanced: rebalancedNow,
+        riskOff: riskOffNow,
+      });
     if (opts.keepWeights) {
       weightLog.push(h.map((x) => x / V));
       cashLog.push(cash / V);
