@@ -37,6 +37,7 @@ test("only Health check (not scanner, backfill, fallback, or paper) keeps a sche
     "autoresearch-forward.yml",
     "bars-only-catchup.yml",
     "autoresearch-intraday.yml",
+    "autoresearch-intraday-stress.yml",
   ]) {
     const on = yamlTopBlock(readFileSync(new URL(name, dir), "utf8"), "on");
     assert.doesNotMatch(on, /^  schedule:/m, name);

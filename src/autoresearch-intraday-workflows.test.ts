@@ -2,8 +2,10 @@
 // contents: read, site environment, read-only R2 keys, delay / cost floors guarded before any work,
 // a temporary ledger copy, aggregate-only artifact check before a success-only upload, never pushes.
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { assertReadOnlyResearchWorkflow } from "./autoresearch-workflow-policy";
 import { INTRADAY_CACHE_VERSION } from "./autoresearch-intraday/constants";
@@ -21,44 +23,64 @@ const step = (yml: string, name: string): string => {
   return yml.slice(at, next < 0 ? undefined : next);
 };
 
-/**
- * Transitive RUNTIME import closure of `roots` (repo-relative .ts paths). Counts value imports, `export ... from`, side-effect imports and
- * `await import("./x")`; skips `import type`, `export type`, import lists made only of `{ type X }` specifiers, and type-position
- * `import("./x").T` expressions (erased by the compiler, so they can never run).
- */
-function runtimeImportClosure(roots: readonly string[]): string[] {
+const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
+/** Raw-text runtime-import extractor (comments stripped). Exported shape is used by the walker self-tests below. */
+function runtimeSpecifiers(source: string): string[] {
   const strip = (s: string) => s.replace(/\/\*[\s\S]*?\*\//gu, "").replace(/(^|\s)\/\/[^\n]*/gu, "$1");
+  const src = strip(source);
   const STATIC = /(?:^|\n)\s*(?:import|export)\s+(type\s+)?([^;]*?)\s*from\s*["'](\.[^"']*)["']/gu;
   const SIDE = /(?:^|\n)\s*import\s*["'](\.[^"']*)["']/gu;
-  const DYNAMIC = /await\s+import\(\s*["'](\.[^"']*)["']\s*\)/gu;
+  // Any `import("./x")` expression (awaited or not, e.g. `import("./x").then(...)`), except type-position ones:
+  // `typeof import("./x")` and `import("./x").TypeName` (a property access other than then / catch / finally is a type reference).
+  const DYNAMIC = /(?<![.\w$])(await\s+)?(typeof\s+)?import\(\s*["'](\.[^"']*)["']\s*\)(\s*\.\s*([A-Za-z_$][\w$]*))?/gu;
+  const REQUIRE = /(?<![.\w$])require\(\s*["'](\.[^"']*)["']\s*\)/gu;
+  const found: string[] = [];
+  for (const m of src.matchAll(STATIC)) {
+    if (m[1]) continue;
+    const names = m[2]!.trim();
+    if (names.startsWith("{") && names.endsWith("}")) {
+      const parts = names.slice(1, -1).split(",").map((x) => x.trim()).filter(Boolean);
+      if (parts.length > 0 && parts.every((x) => x.startsWith("type "))) continue;
+    }
+    found.push(m[3]!);
+  }
+  for (const m of src.matchAll(SIDE)) found.push(m[1]!);
+  for (const m of src.matchAll(DYNAMIC)) {
+    if (m[2]) continue;
+    if (!m[1] && m[5] && !["then", "catch", "finally"].includes(m[5])) continue;
+    found.push(m[3]!);
+  }
+  for (const m of src.matchAll(REQUIRE)) found.push(m[1]!);
+  return found;
+}
+
+/**
+ * Transitive RUNTIME import closure of `roots` (repo-relative .ts paths under `rootDir`). Counts value imports, `export ... from`,
+ * side-effect imports, `import("./x")` expressions (awaited or not) and `require("./x")`; resolves `./x`, `./x.js` and `./x.ts` to a
+ * `.ts` file (or `./x/index.ts`); skips `import type`, `export type`, import lists made only of `{ type X }` specifiers, `typeof import("./x")`
+ * and type-position `import("./x").T` references (erased by the compiler, so they can never run). A relative runtime specifier that does
+ * not resolve to a file FAILS the walk (it must never be silently dropped from the closure).
+ */
+function runtimeImportClosure(roots: readonly string[], rootDir: string = REPO_ROOT): string[] {
   const resolveTs = (from: string, spec: string): string | undefined => {
     const base = join(dirname(from), spec).replace(/\\/gu, "/");
-    return [`${base}.ts`, `${base}/index.ts`].find((c) => existsSync(new URL(`../${c}`, import.meta.url)));
+    const stem = base.replace(/\.(?:js|ts)$/u, "");
+    return [`${stem}.ts`, `${stem}/index.ts`].find((c) => existsSync(join(rootDir, c)));
   };
   const seen = new Set<string>();
+  const unresolved: string[] = [];
   const stack = [...roots];
   while (stack.length) {
     const file = stack.pop()!;
     if (seen.has(file)) continue;
     seen.add(file);
-    const src = strip(readFileSync(new URL(`../${file}`, import.meta.url), "utf8"));
-    const found: string[] = [];
-    for (const m of src.matchAll(STATIC)) {
-      if (m[1]) continue;
-      const names = m[2]!.trim();
-      if (names.startsWith("{") && names.endsWith("}")) {
-        const parts = names.slice(1, -1).split(",").map((x) => x.trim()).filter(Boolean);
-        if (parts.length > 0 && parts.every((x) => x.startsWith("type "))) continue;
-      }
-      found.push(m[3]!);
-    }
-    for (const m of src.matchAll(SIDE)) found.push(m[1]!);
-    for (const m of src.matchAll(DYNAMIC)) found.push(m[1]!);
-    for (const spec of found) {
+    for (const spec of runtimeSpecifiers(readFileSync(join(rootDir, file), "utf8"))) {
       const r = resolveTs(file, spec);
-      if (r && !seen.has(r)) stack.push(r);
+      if (!r) unresolved.push(`${file} -> ${spec}`);
+      else if (!seen.has(r)) stack.push(r);
     }
   }
+  assert.deepEqual(unresolved, [], `unresolved relative runtime imports in the cache-builder closure: ${unresolved.join(", ")}`);
   return [...seen].sort();
 }
 
@@ -72,6 +94,7 @@ const PATH_GUARD = "only assertOutsideRepo (a path guard that throws, never tran
 const RESEARCH_VIA_GUARD = "research harness / dev-cache tooling reachable only through autoresearch/forward-data.ts module load; the builder never calls any of it";
 const SCANNER_ONLY = "reachable only through scanner.ts imports; the builder calls just resolveSpyBenchmarkId (a pure filter in scanner.ts, hashed), never MarketsScanner";
 const FETCH_ONLY = "reachable only through the tenmin-history.ts / massive-provider.ts / object-store.ts fetch, storage and ticker-reference machinery; the builder calls just pairRangeForDate (pure date arithmetic, hashed) and the bars decoder";
+const DAILY_REPLY_DUST_CONST = "daily-reply-dust.ts: reached only through the status-constant import from tenmin-grouped-daily.ts (hashed); the builder never calls a function of it and it never decodes or reshapes the stored 10-minute pages";
 const STORE_PATH = "store-path.ts: filesystem path safety (resolve/assert/mkdir), throws or returns a path; never alters the bytes read";
 const R2_PLUMBING = "R2 / S3 request failure + retry + read-client plumbing; network behaviour only, no decode of stored pages";
 const NO_CACHE_BYTES = new Map<string, string>([
@@ -98,7 +121,7 @@ const NO_CACHE_BYTES = new Map<string, string>([
   ["src/corporate-action-coverage.ts", SCANNER_ONLY],
   ["src/daily-bars-pack-decode.ts", SCANNER_ONLY],
   ["src/daily-bars-sidecar.ts", SCANNER_ONLY],
-  ["src/daily-reply-dust.ts", SCANNER_ONLY],
+  ["src/daily-reply-dust.ts", DAILY_REPLY_DUST_CONST],
   ["src/eligibility-floor.ts", SCANNER_ONLY],
   ["src/features.ts", SCANNER_ONLY],
   ["src/prediction-status.ts", SCANNER_ONLY],
@@ -199,4 +222,79 @@ test("M1 closure guard: the walker sees dynamic value imports, the allowlist has
   assert.equal(new Set(CACHE_KEY_FILES).size, CACHE_KEY_FILES.length, "no duplicate cache-key files");
   assert.deepEqual([...CACHE_KEY_FILES].sort(), [...CACHE_KEY_FILES], "cache-key files stay sorted");
   for (const f of CACHE_KEY_FILES) assert.ok(closure.includes(f) || f.endsWith("/constants.ts") || f.endsWith("/columnar.ts") || f.endsWith("/data.ts"), `${f} is part of the runtime closure`);
+});
+
+test("M1 walker self-test: non-awaited import(), .js / .ts specifiers, require(), side-effect and export-from are runtime edges; type-only edges are not; unresolved relative specifiers fail", () => {
+  const dir = mkdtempSync(join(tmpdir(), "m1-walker-"));
+  try {
+    const put = (f: string, body: string) => {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), body);
+    };
+    put("src/root.ts", [
+      'import { a } from "./a";',
+      'import b from "./b.js";',
+      'export * from "./c.ts";',
+      'import "./side";',
+      'const lazy = import("./lazy");',
+      'void import("./thenable").then((m) => m);',
+      'const waited = await import("./waited");',
+      'const req = require("./req");',
+      'import type { T } from "./type-only";',
+      'import { type U } from "./type-only-list";',
+      'export type { V } from "./type-only-export";',
+      'let t: typeof import("./typeof-only");',
+      'let r: import("./type-ref").Shape;',
+      '// import("./commented"); require("./commented-req");',
+      'import { idx } from "./dir";',
+    ].join("\n"));
+    for (const f of ["a", "b", "c", "side", "lazy", "thenable", "waited", "req", "type-only", "type-only-list", "type-only-export", "typeof-only", "type-ref", "commented", "commented-req", "dir/index"]) put(`src/${f}.ts`, "export const x = 1;\n");
+    const closure = runtimeImportClosure(["src/root.ts"], dir);
+    assert.deepEqual(closure, ["src/a.ts", "src/b.ts", "src/c.ts", "src/dir/index.ts", "src/lazy.ts", "src/req.ts", "src/root.ts", "src/side.ts", "src/thenable.ts", "src/waited.ts"]);
+    put("src/bad.ts", 'import { gone } from "./does-not-exist";\nconst z = import("./also-missing");\n');
+    assert.throws(() => runtimeImportClosure(["src/bad.ts"], dir), /unresolved relative runtime imports.*does-not-exist.*also-missing/u);
+    // the real cache builders have no unresolved relative runtime specifier (the walk above would have thrown)
+    assert.ok(runtimeImportClosure(["src/autoresearch-intraday/data.ts"]).includes("src/autoresearch-intraday/data.ts"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("autoresearch-intraday-stress.yml: dispatch-only, contents read, site env, main only, IDENTICAL warm v3 cache key, floors guarded, aggregate-only report, no ledger", () => {
+  const yml = read("autoresearch-intraday-stress.yml");
+  assertReadOnlyResearchWorkflow("autoresearch-intraday-stress.yml", yml);
+  const c = code(yml);
+  assert.doesNotMatch(c, /\bschedule:|\bcron:|pull_request|\n {2}push:/u, "manual only");
+  assert.match(c, /\nconcurrency:\n {2}group: autoresearch-intraday-stress\n/u);
+  const on = c.slice(c.indexOf("\non:"), c.indexOf("\npermissions:") + 1);
+  assert.deepEqual([...on.matchAll(/^ {2}([a-z_]+):/gmu)].map((m) => m[1]), ["workflow_dispatch"]);
+  assert.deepEqual([...on.matchAll(/^ {6}([a-z0-9_]+):/gmu)].map((m) => m[1]), ["specs_b64", "costs", "delays"]);
+  for (const [input, def] of [["costs", "15,25,35"], ["delays", "3,6"]] as const) assert.match(on, new RegExp(`\\n {6}${input}:\\n(?: {8}.*\\n)*? {8}default: "${def}"\\n`, "u"), input);
+  const validate = step(c, "Validate stress inputs");
+  assert.match(validate, /if \[ "\$c" -lt 15 \]; then .*exit 1; fi/u);
+  assert.match(validate, /if \[ "\$d" -lt 3 \]; then .*exit 1; fi/u);
+  assert.match(validate, /if \[ "\$d" -gt 12 \]; then .*exit 1; fi/u);
+  assert.ok(c.indexOf("Validate stress inputs") < c.indexOf("Sync intraday development data"), "inputs validated before any R2 read");
+  // the cache key is byte-identical to autoresearch-intraday.yml (so the warm 25-file v3 cache is restored) and still the exact CACHE_KEY_FILES
+  const keyOf = (text: string) => step(code(text), "Restore intraday columnar cache").split("\n").find((l) => l.trim().startsWith("key:"))!.trim();
+  assert.equal(keyOf(yml), keyOf(read("autoresearch-intraday.yml")));
+  assert.equal(keyOf(yml), `key: autoresearch-intraday-v${INTRADAY_CACHE_VERSION}-\${{ steps.intradaykey.outputs.manifest_sha256 }}-\${{ hashFiles(${CACHE_KEY_FILES.map((f) => `'${f}'`).join(", ")}) }}`);
+  assert.doesNotMatch(step(c, "Restore intraday columnar cache"), /restore-keys|src\/\*\*/u);
+  assert.doesNotMatch(c.replace(/^\s*key: autoresearch-intraday-v.*$/mu, ""), /research-r2-sync|MASSIVE|massive/u, "no Massive, no generic sync");
+  const sync = step(c, "Sync intraday development data from R2");
+  assert.match(sync, /node scripts\/trim-step-env\.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \\\n\s+pnpm -s exec tsx src\/autoresearch-intraday-cli\.ts sync --out "\$RUNNER_TEMP\/intraday-data"/u);
+  const run = step(c, "Run dev-only stress test");
+  assert.match(run, /src\/autoresearch-intraday\/stress-cli\.ts/u);
+  assert.match(run, /--costs "\$COSTS"/u);
+  assert.match(run, /--delays "\$DELAYS"/u);
+  assert.match(run, /--manifest-sha256 "\$MANIFEST_SHA256"/u);
+  assert.match(run, /--out autoresearch-intraday-stress-report\/stress\.json/u);
+  assert.doesNotMatch(c, /ledger|--cost-bps|run-id|PEACESTOCKS_R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b/u, "touches no ledger, no write keys");
+  assert.match(step(c, "Aggregate-only artifact check"), /src\/autoresearch-artifact-check\.ts autoresearch-intraday-stress-report\/stress\.json/u);
+  const upload = step(c, "Upload aggregate intraday stress report");
+  assert.match(upload, /path: autoresearch-intraday-stress-report\/\n/u);
+  assert.doesNotMatch(upload, /intraday-cache|intraday-data|RUNNER_TEMP/u, "never uploads bars or the cache");
+  assert.doesNotMatch(c, /2026-(?:0[89]|1[0-2])-\d\d/u, "no held-out dates");
+  // autoresearch-intraday.yml itself is still dispatch-only and unchanged in shape
+  assertReadOnlyResearchWorkflow("autoresearch-intraday.yml", read("autoresearch-intraday.yml"));
 });

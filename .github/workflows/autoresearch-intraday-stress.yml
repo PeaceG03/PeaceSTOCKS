@@ -1,0 +1,162 @@
+name: Intraday stress test (read-only, dev-only diagnostic)
+# Manual-only, dev-only outlier-day / cost-delay / fold / month stability diagnostic for multi-day (spec v2) intraday
+# candidates (docs/AUTORESEARCH_INTRADAY_DESIGN.md section 8.8). Same read-only sync and the SAME v3 OHLCV cache key as
+# autoresearch-intraday.yml (identical 25-file hashFiles, no restore-keys), so a warm cache is restored in seconds. It
+# evaluates the given candidate specs on the sealed-dev sessions only (<= 2026-08-26), writes only an aggregate-only
+# report, never touches any ledger, never reads the holdout, never pushes. Floors: cost >= 15 bps/side, delay >= 3 bars.
+on:
+  workflow_dispatch:
+    inputs:
+      specs_b64:
+        description: "Base64 of a JSON array of {label, spec} v2 candidates (empty = the 12 seed benchmark candidates)"
+        required: false
+        default: ""
+      costs:
+        description: "Comma-separated cost grid in bps per side (each >= 15)"
+        required: false
+        default: "15,25,35"
+      delays:
+        description: "Comma-separated execution delay grid in 10-minute bars (each 3..12)"
+        required: false
+        default: "3,6"
+permissions:
+  contents: read
+concurrency:
+  group: autoresearch-intraday-stress
+  cancel-in-progress: false
+jobs:
+  autoresearch-intraday-stress:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Validate stress inputs (cost floor 15 bps per side, delay floor 3 bars)
+        env:
+          COSTS: ${{ inputs.costs }}
+          DELAYS: ${{ inputs.delays }}
+          SPECS_B64: ${{ inputs.specs_b64 }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$COSTS" =~ ^[0-9]{1,3}(,[0-9]{1,3}){0,7}$ ]]; then echo "::error::costs must be comma-separated integers (max 8)"; exit 1; fi
+          if ! [[ "$DELAYS" =~ ^[0-9]{1,2}(,[0-9]{1,2}){0,7}$ ]]; then echo "::error::delays must be comma-separated integers (max 8)"; exit 1; fi
+          IFS=',' read -ra COST_LIST <<< "$COSTS"
+          for c in "${COST_LIST[@]}"; do
+            if [ "$c" -lt 15 ]; then echo "::error::cost below the 15 bps/side stress floor"; exit 1; fi
+            if [ "$c" -gt 500 ]; then echo "::error::cost above 500 bps/side"; exit 1; fi
+          done
+          IFS=',' read -ra DELAY_LIST <<< "$DELAYS"
+          for d in "${DELAY_LIST[@]}"; do
+            if [ "$d" -lt 3 ]; then echo "::error::delay below the 3-bar floor"; exit 1; fi
+            if [ "$d" -gt 12 ]; then echo "::error::delay above 12"; exit 1; fi
+          done
+          if [ "${#SPECS_B64}" -gt 60000 ]; then echo "::error::specs_b64 too large"; exit 1; fi
+          if ! [[ "$SPECS_B64" =~ ^[A-Za-z0-9+/=]*$ ]]; then echo "::error::specs_b64 is not base64"; exit 1; fi
+      - name: Restore pinned zstd 1.5.7
+        id: zstd-cache
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zstd-1.5.7
+          key: zstd-1.5.7-eb33e51f49a15e02-${{ runner.os }}-ubuntu-24.04
+      - name: Build pinned zstd 1.5.7
+        if: ${{ steps.zstd-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+          echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-1.5.7.tar.gz" | sha256sum -c -
+          tar xzf zstd-1.5.7.tar.gz
+          make -C zstd-1.5.7 -j"$(nproc)" zstd-release
+          install -D -m 0755 zstd-1.5.7/programs/zstd ~/.local/zstd-1.5.7/bin/zstd
+      - name: Use pinned zstd 1.5.7
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ~/.local/zstd-1.5.7/bin/zstd --version | grep -F ' v1.5.7,'
+          echo "$HOME/.local/zstd-1.5.7/bin" >> "$GITHUB_PATH"
+      - name: Required read-only R2 secrets present (names only)
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          missing=0
+          for name in PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY; do
+            if [ -z "${!name}" ]; then echo "::error::missing secret: $name"; missing=1; fi
+          done
+          exit "$missing"
+      - name: Sync intraday development data from R2
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/trim-step-env.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \
+            pnpm -s exec tsx src/autoresearch-intraday-cli.ts sync --out "$RUNNER_TEMP/intraday-data"
+      - name: Intraday cache key (data manifest)
+        id: intradaykey
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-intraday-cli.ts cache-key --data "$RUNNER_TEMP/intraday-data" --github-output
+      - name: Restore intraday columnar cache
+        id: intradaycache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/intraday-cache
+          key: autoresearch-intraday-v3-${{ steps.intradaykey.outputs.manifest_sha256 }}-${{ hashFiles('src/append-only-log.ts', 'src/autoresearch-intraday/columnar.ts', 'src/autoresearch-intraday/constants.ts', 'src/autoresearch-intraday/data.ts', 'src/autoresearch/constants.ts', 'src/contracts.ts', 'src/dust.ts', 'src/et-time.ts', 'src/identity.ts', 'src/intraday-reply-dust.ts', 'src/intraday.ts', 'src/massive-provider.ts', 'src/object-store.ts', 'src/pit-universe.ts', 'src/reply-dust-dictionary.ts', 'src/reply-dust-pin.ts', 'src/reply-dust.ts', 'src/scan-yield.ts', 'src/scanner.ts', 'src/split-adjust.ts', 'src/tenmin-grouped-daily.ts', 'src/tenmin-history.ts', 'src/tenmin-range-entries.ts', 'src/tenmin-range-reply-dust.ts', 'src/us-calendar.ts') }}
+      - name: Build intraday columnar cache
+        if: ${{ steps.intradaycache.outputs.cache-hit != 'true' }}
+        env:
+          MANIFEST_SHA256: ${{ steps.intradaykey.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-intraday-cli.ts build-cache --data "$RUNNER_TEMP/intraday-data" --out "$RUNNER_TEMP/intraday-cache" --manifest-sha256 "$MANIFEST_SHA256"
+      - name: Run dev-only stress test (aggregate-only report)
+        env:
+          COSTS: ${{ inputs.costs }}
+          DELAYS: ${{ inputs.delays }}
+          SPECS_B64: ${{ inputs.specs_b64 }}
+          MANIFEST_SHA256: ${{ steps.intradaykey.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p autoresearch-intraday-stress-report
+          SPECS="seeds"
+          if [ -n "$SPECS_B64" ]; then
+            printf '%s' "$SPECS_B64" | base64 -d > "$RUNNER_TEMP/stress-specs.json"
+            SPECS="$RUNNER_TEMP/stress-specs.json"
+          fi
+          pnpm -s exec tsx src/autoresearch-intraday/stress-cli.ts \
+            --cache "$RUNNER_TEMP/intraday-cache" \
+            --manifest-sha256 "$MANIFEST_SHA256" \
+            --specs "$SPECS" \
+            --costs "$COSTS" \
+            --delays "$DELAYS" \
+            --out autoresearch-intraday-stress-report/stress.json
+      - name: Aggregate-only artifact check
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-artifact-check.ts autoresearch-intraday-stress-report/stress.json
+      - name: Upload aggregate intraday stress report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoresearch-intraday-stress-report
+          path: autoresearch-intraday-stress-report/
+          if-no-files-found: error
+          retention-days: 30
