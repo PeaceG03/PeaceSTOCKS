@@ -87,6 +87,31 @@ the CLI and workflow refuse values below the floors, and the judge and ledger ch
 
 `topK x maxSingleWeight >= 1` is required by the spec validator (no permanent structural cash cap); defensive cash comes only from the signal and regime filter. `fetchCandles` itself refuses times outside the dev window and sends every request with `redirect: "error"`.
 
+## Search schedule: multi-seed restarts and multi-step exploration
+
+- `seeds.ts` holds 8 validated, canonical, mutually distinct low-turnover seed templates (template 0 is the default seed:
+  30d vol-adjusted + 60d momentum, inverse-vol, 30d BTC regime, 20% trailing stop; the others cover concentrated 30d/60d
+  trend with no stop, breadth-gated defensive trend, 7d vol-adjusted momentum, slow 4-name equal-weight trend, pullback /
+  mean reversion under the 60d BTC regime, relative strength vs BTC, and low-volatility quality). The loop evaluates every
+  never-logged template first (`seed`, then `seed_restart`; `parentStrategyHash` null).
+- `champion` is set only by an `EXPLORATORY_KEEP`, i.e. a trial that passed **every** judge gate and beat the prior champion;
+  nothing in the schedule weakens a gate. Separately, `bestExploratory` tracks the best trial so far (gate-passing or not),
+  ranked by excess Sharpe vs BTC with trials that clear the trade-count / activity / invested-weight floors first (ties go to the
+  earliest trial). It only steers where to search; it is never a champion and never reaches the judge.
+- After the seeds, a child is mutated from the champion if one exists, otherwise from `bestExploratory` (every 4th trial without a
+  champion starts from one of the next 3 elites). When every 1-step neighbour of a parent was already logged, a 2-step child
+  (`mutationOp` = `compound:<opA>+<opB>`, two distinct eligible ops applied in sequence, both steps valid) is tried, then the next
+  elite parent. The ledger checker accepts `seed`, `seed_restart`, one op name, or `compound:<opA>+<opB>`, requires
+  `parentStrategyHash` to be null exactly for seed markers and otherwise the hash of an **earlier** trial in the chain, and keeps
+  `cumulativeSearchTrials` strictly `1..N` so DSR and Holm are computed at each trial's true trial count. Planning is rebuilt from
+  the ledger, so a resumed run plans exactly what an uninterrupted one would have.
+- The summary adds `bestExploratory*`, `seedTrials`, and `compoundTrials` (aggregate-only).
+- **M1:** a regime risk-off (or all-zero) target bypasses `minRebalanceDelta`, so an exit to cash is never blocked by the
+  turnover band when little is invested (e.g. ~0.36 after stops with a 0.40 band). Stop exits (`stopPending`, B1) are unchanged.
+- **M2:** ops that could not change the strategy are ineligible and never burn a trial: `adjust_breadth_filter` and `adjust_regime`
+  need `regimeFilter.enabled`, and a stop with mode `none` only changes mode. `applyCryptoMutation` refuses an ineligible op, and
+  the proposers never return a child equal to its parent.
+
 ## Evaluation and judge
 
 5 chronological folds; each fold starts flat in cash after a purge/embargo of `maxLookbackBars + executionDelayBars`

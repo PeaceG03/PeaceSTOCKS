@@ -40,6 +40,7 @@ import {
 import { isTrialStatus, type TrialStatus } from "./judge";
 import type { CryptoMetrics } from "./simulator";
 import { hashCryptoSpec, validateCryptoSpec, type CryptoStrategySpec } from "./spec";
+import { isValidCryptoMutationOp } from "./mutator";
 
 export { GENESIS_HASH };
 export const TRIALS_FILE = "trials.jsonl";
@@ -184,6 +185,9 @@ export function cryptoTrialLineProblems(r: Partial<CryptoTrialRecord>, at: strin
     out.push(`${at}:spec-invalid`);
   }
   if (!Number.isInteger(r.cumulativeSearchTrials) || (r.cumulativeSearchTrials ?? 0) < 1) out.push(`${at}:cumulativeSearchTrials-invalid`);
+  if (!isValidCryptoMutationOp(r.mutationOp)) out.push(`${at}:mutationOp-invalid`);
+  else if ((r.mutationOp === "seed" || r.mutationOp === "seed_restart") !== (r.parentStrategyHash === null)) out.push(`${at}:parentStrategyHash-vs-mutationOp`);
+  if (r.parentStrategyHash !== null && !isHex64(r.parentStrategyHash)) out.push(`${at}:parentStrategyHash-format`);
   try {
     assertCryptoAggregateOnly(r, at);
   } catch (e) {
@@ -209,6 +213,8 @@ export function verifyCryptoTrialsText(text: string): { records: CryptoTrialReco
     if (r.hash !== recordHash(r as unknown as Record<string, unknown>)) problems.push(`${at}:hash`);
     if (r.cumulativeSearchTrials !== k + 1) problems.push(`${at}:cumulativeSearchTrials`);
     problems.push(...cryptoTrialLineProblems(r, at));
+    // lineage: a mutation's parent is a strategy logged EARLIER in this chain (so never the trial itself)
+    if (typeof r.parentStrategyHash === "string" && !seen.has(r.parentStrategyHash)) problems.push(`${at}:parent-not-an-earlier-trial`);
     if (seen.has(r.strategyHash)) problems.push(`${at}:duplicate-strategyHash`);
     seen.add(r.strategyHash);
     prev = typeof r.hash === "string" ? r.hash : prev;

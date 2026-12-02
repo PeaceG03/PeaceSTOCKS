@@ -1,0 +1,172 @@
+/**
+ * Diverse low-turnover seed templates for the crypto search. Each one is a distinct hypothesis and is
+ * validated + canonicalized at load; the loop evaluates every unseen template before it mutates, so the
+ * search does not depend on one starting point. Template 0 is the original default seed.
+ */
+import { canonicalizeCryptoSpec, DEFAULT_CRYPTO_SEED_SPEC, hashCryptoSpec, validateCryptoSpec, type CryptoStrategySpec } from "./spec";
+
+export interface CryptoSeedTemplate {
+  name: string;
+  hypothesis: string;
+  spec: CryptoStrategySpec;
+}
+
+const regime = (feature: CryptoStrategySpec["regimeFilter"]["feature"], breadthThreshold: number | null = null): CryptoStrategySpec["regimeFilter"] => ({ enabled: true, feature, threshold: 0, breadthThreshold });
+
+const RAW_TEMPLATES: readonly CryptoSeedTemplate[] = [
+  { name: "voladj_mom_30d_60d", hypothesis: "30d vol-adjusted + 60d momentum, inverse-vol, 30d BTC regime, 20% trailing stop (the v2 default)", spec: DEFAULT_CRYPTO_SEED_SPEC },
+  {
+    name: "trend_concentrated",
+    hypothesis: "pure 30d SMA trend + 60d momentum, concentrated in 2 names, no stop",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "trend_sma_720h", weight: 1 },
+        { feature: "mom_1440h", weight: 0.5 },
+      ],
+      topK: 2,
+      weighting: "equal",
+      maxSingleWeight: 0.5,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 336,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 1,
+      minHoldBars: 168,
+      regimeFilter: regime("btc_trend_720h"),
+      stop: { mode: "none", pct: 0.2 },
+    },
+  },
+  {
+    name: "defensive_breadth_trend",
+    hypothesis: "30d momentum + trend, equal weight, risk-off unless BTC 30d trend AND universe breadth are positive",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "mom_720h", weight: 1 },
+        { feature: "trend_sma_720h", weight: 0.5 },
+      ],
+      topK: 3,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 336,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 2,
+      minHoldBars: 168,
+      regimeFilter: regime("btc_trend_720h", 0.5),
+      stop: { mode: "trailing", pct: 0.25 },
+    },
+  },
+  {
+    name: "voladj_mom_7d",
+    hypothesis: "medium-cadence 7d vol-adjusted momentum, inverse-vol, no stop, wide turnover band",
+    spec: {
+      version: 1,
+      terms: [{ feature: "vol_adj_mom_336h", weight: 1 }],
+      topK: 3,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.5,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 168,
+      minRebalanceDelta: 0.15,
+      rankHysteresis: 1,
+      minHoldBars: 72,
+      regimeFilter: regime("btc_trend_336h"),
+      stop: { mode: "none", pct: 0.2 },
+    },
+  },
+  {
+    name: "slow_trend_equal",
+    hypothesis: "slow 30d trend + momentum, broad equal-weight basket (4 names), monthly cadence, 2-week minimum hold",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "trend_sma_720h", weight: 1 },
+        { feature: "mom_720h", weight: 0.5 },
+      ],
+      topK: 4,
+      weighting: "equal",
+      maxSingleWeight: 0.5,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 720,
+      minRebalanceDelta: 0.15,
+      rankHysteresis: 1,
+      minHoldBars: 336,
+      regimeFilter: regime("btc_trend_1440h"),
+      stop: { mode: "trailing", pct: 0.25 },
+    },
+  },
+  {
+    name: "pullback_mean_reversion",
+    hypothesis: "short-term pullback / RSI mean reversion, only while the 60d BTC trend is up",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "rsi_rev_24h", weight: 1 },
+        { feature: "mom_24h", weight: -0.5 },
+      ],
+      topK: 3,
+      weighting: "equal",
+      maxSingleWeight: 0.5,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 72,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 1,
+      minHoldBars: 72,
+      regimeFilter: regime("btc_trend_1440h"),
+      stop: { mode: "trailing", pct: 0.2 },
+    },
+  },
+  {
+    name: "relative_strength_vs_btc",
+    hypothesis: "60d momentum + 7d strength relative to BTC, slow cadence, wide band, breadth-gated regime, fixed stop",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "mom_1440h", weight: 1 },
+        { feature: "rel_btc_168h", weight: 0.5 },
+      ],
+      topK: 3,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.5,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 504,
+      minRebalanceDelta: 0.3,
+      rankHysteresis: 3,
+      minHoldBars: 336,
+      regimeFilter: regime("btc_trend_720h", 0.4),
+      stop: { mode: "fixed", pct: 0.25 },
+    },
+  },
+  {
+    name: "low_vol_quality",
+    hypothesis: "prefer low realized volatility among names with positive 30d momentum, 4-name inverse-vol basket",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "vol_168h", weight: -1 },
+        { feature: "mom_720h", weight: 0.5 },
+      ],
+      topK: 4,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: false,
+      rebalanceEveryBars: 504,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 2,
+      minHoldBars: 168,
+      regimeFilter: regime("btc_trend_720h"),
+      stop: { mode: "trailing", pct: 0.2 },
+    },
+  },
+];
+
+/** Validated, canonical, pairwise-distinct templates (fails closed at module load). */
+export const CRYPTO_SEED_TEMPLATES: readonly CryptoSeedTemplate[] = RAW_TEMPLATES.map((t) => ({ ...t, spec: canonicalizeCryptoSpec(validateCryptoSpec(t.spec)) }));
+
+/** Templates must be pairwise distinct strategies with unique names (a duplicate would waste a trial slot). */
+export function assertDistinctSeedTemplates(templates: readonly CryptoSeedTemplate[]): void {
+  if (new Set(templates.map((t) => hashCryptoSpec(t.spec))).size !== templates.length) throw new Error("CRYPTO_SEEDS:duplicate-template");
+  if (new Set(templates.map((t) => t.name)).size !== templates.length) throw new Error("CRYPTO_SEEDS:duplicate-name");
+}
+assertDistinctSeedTemplates(CRYPTO_SEED_TEMPLATES);

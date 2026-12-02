@@ -20,8 +20,8 @@
  *                target weights (top-K by z-scored score, eligible pairs only, optional BTC trend +
  *                breadth regime filter -> defensive cash; held pairs kept by rankHysteresis /
  *                minHoldBars, but stop exits and risk-off ALWAYS override both); skipped when
- *                sum |w_target - w_drifted| is below `minRebalanceDelta` (turnover band); otherwise
- *                an order for open(t + delay).
+ *                sum |w_target - w_drifted| is below `minRebalanceDelta` (turnover band; a risk-off /
+ *                all-cash target always bypasses the band); otherwise an order for open(t + delay).
  * Eligibility at t: valid bar at t, >= minHistoryBars grid bars since the pair's first valid bar
  * (listing-date honesty), and every term feature finite. An order still unfilled at the window end
  * pays `untradedEndPenaltyBps` on its pending notional.
@@ -291,12 +291,15 @@ export function simulateCryptoWindow(
     // 5. rebalance signal on completed bar t
     if ((t - fromBar) % spec.rebalanceEveryBars === 0 && t + delay <= toBar) {
       const drift = h.map((x) => x / V);
-      const { target } = targetWeightsAt(d, f, spec, t, { drift, ageBars: entryBar.map((e) => (Number.isFinite(e) ? t - e : Number.NaN)), stopped: stopPending });
+      const { target, riskOff } = targetWeightsAt(d, f, spec, t, { drift, ageBars: entryBar.map((e) => (Number.isFinite(e) ? t - e : Number.NaN)), stopped: stopPending });
       // Pairs with an in-flight stop exit are not re-targeted (no re-entry, no cancellation); the exit
       // still executes, so their weight is excluded from the rebalance. Other targets keep sum <= 1.
       for (const i of stopPending) target[i] = 0;
       const delta = target.reduce((a, x, i) => a + (stopPending.has(i) ? 0 : Math.abs(x - drift[i]!)), 0);
-      if (delta < spec.minRebalanceDelta || delta <= 1e-9) skipped += 1;
+      // M1: a defensive exit to cash (regime risk-off, or an all-zero target) is never blocked by the turnover band,
+      // however small the invested weight; the band only damps rebalances between invested portfolios.
+      const exitToCash = riskOff || target.every((x) => x === 0);
+      if ((delta < spec.minRebalanceDelta && !exitToCash) || delta <= 1e-9) skipped += 1;
       else {
         rebalances += 1;
         const next = new Map<number, Pending>();
