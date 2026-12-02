@@ -25,7 +25,7 @@ on:
         required: false
         default: "50"
       execution_delay_bars:
-        description: "Fill delay in 1h bars after the signal bar close (refused below 1)"
+        description: "Fill delay in bars after the signal bar close (refused below 1; 15m bars require >= 2)"
         required: false
         default: "1"
 permissions:

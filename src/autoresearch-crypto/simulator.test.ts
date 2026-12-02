@@ -209,3 +209,44 @@ test("5 chronological folds with purge/embargo >= maxLookbackBars + delay; aggre
   assert.ok(metrics.meanCostBps === 0 || Math.abs(metrics.meanCostBps - 50) < 1e-9);
   for (const [key, v] of Object.entries(metrics)) if (!Array.isArray(v)) assert.ok(Number.isFinite(v), key);
 });
+
+/** ETH trends up (top by mom_336h) and drops 20% on bar `crashBar`; BTC / SOL flat. topK 2 x 0.5 keeps ETH in every target. */
+function stopFixture(crashBar: number) {
+  const flat = () => 100;
+  const base = (i: number) => 100 + 0.5 * i;
+  const eth = (i: number) => (i < crashBar ? base(i) : base(crashBar - 1) * 0.8);
+  const d = syntheticColumnar({ pairs: PAIRS, bars: 900, path: { "BTC-USD": flat, "SOL-USD": flat, "ETH-USD": eth } });
+  const f = computeCryptoFeatures(d);
+  const spec: CryptoStrategySpec = { ...BASE, terms: [{ feature: "mom_336h", weight: 1 }], topK: 2, maxSingleWeight: 0.5, rebalanceEveryBars: 24, stop: { mode: "trailing", pct: 0.1 } };
+  return { d, f, spec, k: d.pairs.indexOf("ETH-USD"), w: { fromBar: 400, toBar: 470 } };
+}
+
+test("B1 (delay 1): a stop triggering on a rebalance bar exits at open(t + 1); the rebalance does not cancel it or re-enter", () => {
+  const { d, f, spec, k, w } = stopFixture(448); // bar 448 = 400 + 2 x 24 is a rebalance bar and the stop bar
+  assert.ok(targetWeightsAt(d, f, spec, 448).target[k]! > 0, "the rebalance on the stop bar still wants ETH");
+  const r = simulateCryptoWindow(d, f, spec, CFG, w, { keepWeights: true });
+  assert.ok(r.weightsAt!(448)[k]! > 0.3, "held at close of the stop bar");
+  assert.equal(r.weightsAt!(449)[k], 0, "exited at open(449) = open(t + 1), not kept by the rebalance");
+  assert.equal(r.weightsAt!(450)[k], 0, "not re-entered on the next bars");
+  assert.equal(r.stopExits, 1, "stopExits equals the executed stop exits");
+  assert.ok(r.rebalances >= 3);
+  for (let t = w.fromBar; t <= w.toBar; t += 1) assert.ok(Math.abs(r.weightsAt!(t).reduce((a, x) => a + x, 0) + r.cashWeightAt!(t) - 1) < 1e-12 && r.cashWeightAt!(t) >= 0);
+});
+
+test("B1 (delay 2): an in-flight stop exit survives a rebalance and executes at open(triggerBar + 2)", () => {
+  const { d, f, spec, k, w } = stopFixture(447); // stop at close(447); rebalance at 448 while the exit is in flight
+  const cfg = { costBpsPerSide: 50, executionDelayBars: 2 };
+  assert.ok(targetWeightsAt(d, f, spec, 448).target[k]! > 0);
+  const r = simulateCryptoWindow(d, f, spec, cfg, w, { keepWeights: true });
+  assert.ok(r.weightsAt!(447)[k]! > 0.3);
+  assert.ok(r.weightsAt!(448)[k]! > 0.3, "still held while the exit waits out the delay");
+  assert.equal(r.weightsAt!(449)[k], 0, "stop exit executes at open(447 + 2)");
+  assert.equal(r.weightsAt!(450)[k], 0, "the rebalance fill at open(450) does not re-enter the stopped pair");
+  assert.equal(r.stopExits, 1);
+});
+
+test("B1: a stop still pending at the window end is not counted as an executed stop exit", () => {
+  const { d, f, spec, w } = stopFixture(447);
+  const r = simulateCryptoWindow(d, f, spec, { costBpsPerSide: 50, executionDelayBars: 2 }, { fromBar: w.fromBar, toBar: 448 });
+  assert.equal(r.stopExits, 0);
+});

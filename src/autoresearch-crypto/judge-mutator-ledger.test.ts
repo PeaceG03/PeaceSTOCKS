@@ -9,7 +9,8 @@ import { cryptoGateFailures, judgeCryptoTrial, TRIAL_STATUSES } from "./judge";
 import { assertCryptoAggregateOnly, assertCryptoLedgerDir, CryptoLedger, cryptoLedgerDirProblems, initCryptoLedger, TRIALS_FILE } from "./ledger";
 import { applyCryptoMutation, CRYPTO_MUTATION_OPS, proposeCryptoChild, trialRng } from "./mutator";
 import { runCryptoLoop } from "./runner";
-import type { CryptoMetrics } from "./simulator";
+import { computeCryptoFeatures } from "./features";
+import { simulateCryptoWindow, type CryptoMetrics } from "./simulator";
 import { canonicalizeCryptoSpec, DEFAULT_CRYPTO_SEED_SPEC, hashCryptoSpec, validateCryptoSpec } from "./spec";
 import { syntheticColumnar } from "./test-fixtures";
 
@@ -243,4 +244,33 @@ test("aggregate-only + ledger location: pair symbols, prices, candles rejected; 
   initCryptoLedger(dir);
   assert.ok(existsSync(join(dir, "manifest.json")));
   assert.deepEqual(cryptoLedgerDirProblems(dir).problems, []);
+});
+
+test("A1: cash-hiding structure is invalid (topK x maxSingleWeight >= 1), the mutator never produces it, and low invested weight is gated", () => {
+  const hide = { ...DEFAULT_CRYPTO_SEED_SPEC, topK: 1, maxSingleWeight: 0.2 };
+  assert.throws(() => validateCryptoSpec(hide), /topK-x-maxSingleWeight-below-1/u);
+  assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, topK: 4, maxSingleWeight: 0.24 }), /topK-x-maxSingleWeight-below-1/u);
+  validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, topK: 5, maxSingleWeight: 0.2 });
+  validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, topK: 1, maxSingleWeight: 1 });
+  assert.throws(() => canonicalizeCryptoSpec(hide), /topK-x-maxSingleWeight/u);
+  assert.throws(() => hashCryptoSpec(hide), /topK-x-maxSingleWeight/u);
+  const sim = syntheticColumnar({ pairs: ["BTC-USD", "ETH-USD", "SOL-USD"], bars: 600 });
+  assert.throws(() => simulateCryptoWindow(sim, computeCryptoFeatures(sim), hide, {}, { fromBar: 400, toBar: 599 }), /topK-x-maxSingleWeight/u);
+  let parent = DEFAULT_CRYPTO_SEED_SPEC;
+  const seen = new Set<string>();
+  for (let s = 0; s < 400; s += 1) {
+    const c = proposeCryptoChild(parent, trialRng(3, s), seen);
+    if (!c) continue;
+    assert.ok(c.spec.topK * c.spec.maxSingleWeight >= 1 - 1e-12, `${c.mutationOp}: ${c.spec.topK} x ${c.spec.maxSingleWeight}`);
+    seen.add(hashCryptoSpec(c.spec));
+    parent = c.spec;
+  }
+  const low = judge({ meanInvestedWeight: 0.24 });
+  assert.equal(low.decision, "EXPLORATORY_REJECT_GATE");
+  assert.ok(low.gateFailures.includes("mean-invested-weight-below-25pct"));
+  assert.equal(judge({ meanInvestedWeight: 0.25 }).decision, "EXPLORATORY_KEEP");
+  assert.ok(judge({ meanInvestedWeight: Number.NaN }).gateFailures.includes("mean-invested-weight-below-25pct"));
+  const { ledgerDir } = loopLedger(1);
+  const bad = tamper(ledgerDir, 0, (r) => Object.assign(r.spec as Record<string, unknown>, { topK: 1, maxSingleWeight: 0.2 }));
+  assert.ok(bad.some((p) => /spec-invalid/u.test(p)), bad.join("|"));
 });

@@ -12,7 +12,7 @@
  * duplicates, and a range that decodes zero candles. An individual empty chunk (gap or pre-listing
  * window) is allowed and counted; it is never zero-filled.
  */
-import { API_URL_ALLOWLIST_PREFIX, assertGranularity, CRYPTO_DATA, isoOf, MAX_CANDLES_PER_REQUEST, PAIR_PATTERN } from "./config";
+import { API_URL_ALLOWLIST_PREFIX, assertDevMs, assertGranularity, CRYPTO_DATA, isoOf, MAX_CANDLES_PER_REQUEST, PAIR_PATTERN } from "./config";
 
 export const COINBASE_CLIENT = "COINBASE_CLIENT";
 
@@ -26,7 +26,7 @@ export interface Candle {
   v: number;
 }
 
-export type FetchLike = (url: string, init?: { headers?: Record<string, string> }) => Promise<{
+export type FetchLike = (url: string, init?: { headers?: Record<string, string>; redirect?: "error" }) => Promise<{
   status: number;
   headers: { get(name: string): string | null };
   text(): Promise<string>;
@@ -142,6 +142,9 @@ export function retryAfterMs(header: string | null, maxBackoffMs: number): numbe
 export async function fetchCandles(options: FetchCandlesOptions): Promise<FetchCandlesResult> {
   const { productId, granularity, startMs, endMs } = options;
   assertProductId(productId);
+  // Dev-window / sealed-holdout firewall enforced here too (not only in the sync CLI and cache builder).
+  assertDevMs(startMs, "fetch-start");
+  assertDevMs(endMs, "fetch-end");
   const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init) as unknown as ReturnType<FetchLike>);
   const sleep = options.sleep ?? defaultSleep;
   const minIntervalMs = options.minIntervalMs ?? 150;
@@ -158,7 +161,7 @@ export async function fetchCandles(options: FetchCandlesOptions): Promise<FetchC
     for (;;) {
       if (requests > 0) await sleep(minIntervalMs);
       requests += 1;
-      const res = await fetchImpl(url, { headers: { Accept: "application/json", "User-Agent": "peacestocks-crypto-research/1 (read-only)" } });
+      const res = await fetchImpl(url, { headers: { Accept: "application/json", "User-Agent": "peacestocks-crypto-research/1 (read-only)" }, redirect: "error" });
       if (res.status === 200) {
         const rows = parseCandlesBody(await res.text(), granularity, s, e);
         if (rows.length === 0) emptyChunks += 1;

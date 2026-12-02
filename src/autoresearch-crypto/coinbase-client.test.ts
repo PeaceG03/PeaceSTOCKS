@@ -147,3 +147,28 @@ test("no authenticated Coinbase surface anywhere in the crypto track sources", a
     assert.doesNotMatch(text, /CB-ACCESS|api\.coinbase\.com|brokerage|\/orders|method:\s*["'](?:POST|PUT|DELETE)/u, f);
   }
 });
+
+test("M2: fetchCandles itself refuses the sealed holdout and anything outside the dev window (no request made)", async () => {
+  const f = fakeFetch(() => ({ status: 200, body: "[]" }));
+  const base = { productId: "BTC-USD", granularity: 3600, fetchImpl: f.fetchImpl, sleep: noSleep };
+  for (const [s, e] of [
+    [DEV_TO_MS - 10 * H, HOLDOUT_START_MS],
+    [DEV_TO_MS - 10 * H, DEV_TO_MS + H],
+    [HOLDOUT_START_MS, HOLDOUT_START_MS + 10 * H],
+    [DEV_FROM_MS - H, DEV_FROM_MS + 10 * H],
+  ] as const)
+    await assert.rejects(fetchCandles({ ...base, startMs: s, endMs: e }), /CRYPTO_REFUSED_HOLDOUT/u, `${s}-${e}`);
+  assert.equal(f.calls.length, 0);
+  await fetchCandles({ ...base, startMs: DEV_TO_MS - 9 * H, endMs: DEV_TO_MS }).catch(() => undefined);
+  assert.equal(f.calls.length, 1, "the last dev bar is allowed");
+});
+
+test("M2: every request is made with redirect: error", async () => {
+  const f = servingFetch(700);
+  await fetchCandles({ productId: "BTC-USD", granularity: 3600, startMs: f.startMs, endMs: f.endMs, fetchImpl: f.fetchImpl, sleep: noSleep });
+  assert.equal(f.inits.length, 3);
+  for (const init of f.inits) {
+    assert.equal(init?.redirect, "error");
+    assert.equal(init?.headers?.Authorization, undefined);
+  }
+});

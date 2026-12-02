@@ -81,6 +81,7 @@ export function validateCryptoSpec(input: unknown): CryptoStrategySpec {
   if (!(Number.isInteger(s.topK) && s.topK >= TOP_K_MIN && s.topK <= TOP_K_MAX)) bad("topK");
   if (!(WEIGHTING_MODES as readonly string[]).includes(s.weighting)) bad("weighting");
   if (!num(s.maxSingleWeight, MAX_SINGLE_WEIGHT_MIN, MAX_SINGLE_WEIGHT_CAP)) bad("maxSingleWeight");
+  if (s.topK * s.maxSingleWeight < 1 - 1e-12) bad("topK-x-maxSingleWeight-below-1");
   if (typeof s.positiveScoreOnly !== "boolean") bad("positiveScoreOnly");
   if (!(REBALANCE_EVERY_BARS as readonly number[]).includes(s.rebalanceEveryBars)) bad("rebalanceEveryBars");
   if (!num(s.minRebalanceDelta, 0, MIN_REBALANCE_DELTA_MAX)) bad("minRebalanceDelta");

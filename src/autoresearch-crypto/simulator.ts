@@ -133,6 +133,8 @@ export function simulateCryptoWindow(
   let cash = 1;
   let prevV = 1;
   let pend = new Map<number, Pending>();
+  /** Pairs whose pending exit was queued by a stop: a rebalance can neither cancel nor overwrite it. */
+  const stopPending = new Set<number>();
   const weightLog: number[][] = [];
   const cashLog: number[] = [];
   let trades = 0;
@@ -163,6 +165,7 @@ export function simulateCryptoWindow(
         }
         const delta = p.target * V - h[i]!;
         pend.delete(i);
+        if (stopPending.delete(i) && h[i]! > 0) stopExits += 1;
         if (Math.abs(delta) <= EPS * V) continue;
         (delta < 0 ? sells : buys).push([i, delta]);
       }
@@ -220,7 +223,7 @@ export function simulateCryptoWindow(
         const ref = spec.stop.mode === "fixed" ? entry[i]! : peak[i]!;
         if (c <= ref * (1 - spec.stop.pct)) {
           pend.set(i, { target: 0, execBar: t + delay });
-          stopExits += 1;
+          stopPending.add(i);
         }
       }
     }
@@ -228,13 +231,17 @@ export function simulateCryptoWindow(
     if ((t - fromBar) % spec.rebalanceEveryBars === 0 && t + delay <= toBar) {
       const { target } = targetWeightsAt(d, f, spec, t);
       const drift = h.map((x) => x / V);
-      const delta = target.reduce((a, x, i) => a + Math.abs(x - drift[i]!), 0);
+      // Pairs with an in-flight stop exit are not re-targeted (no re-entry, no cancellation); the exit
+      // still executes, so their weight is excluded from the rebalance. Other targets keep sum <= 1.
+      for (const i of stopPending) target[i] = 0;
+      const delta = target.reduce((a, x, i) => a + (stopPending.has(i) ? 0 : Math.abs(x - drift[i]!)), 0);
       if (delta < spec.minRebalanceDelta || delta <= 1e-9) skipped += 1;
       else {
         rebalances += 1;
         const next = new Map<number, Pending>();
         target.forEach((x, i) => {
-          if (Math.abs(x - drift[i]!) > 1e-9) next.set(i, { target: x, execBar: t + delay });
+          if (stopPending.has(i)) next.set(i, pend.get(i)!);
+          else if (Math.abs(x - drift[i]!) > 1e-9) next.set(i, { target: x, execBar: t + delay });
         });
         pend = next;
       }

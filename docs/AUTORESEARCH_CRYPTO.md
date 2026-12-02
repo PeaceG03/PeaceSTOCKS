@@ -62,11 +62,13 @@ the CLI and workflow refuse values below the floors, and the judge and ledger ch
 - Orders computed on completed bar `t` fill at `open(t + executionDelayBars)`; every traded USD pays `costBpsPerSide` on
   the actual notional (sells first, buys scaled so cash never goes negative).
 - Fixed or trailing stops are checked only on completed closes (never high/low) and executed at `open(t + delay)`
-  with full cost. A pair with an invalid bar cannot trade; its order carries to its next valid bar.
+  with full cost. A pending stop exit can never be cancelled or overwritten by a rebalance (and the stopped pair is not re-entered while it is in flight); `stopExits` counts executed stop exits. A pair with an invalid bar cannot trade; its order carries to its next valid bar.
 - Benchmarks on the exact same grid and window: BTC-USD buy-and-hold and the equal-weight buy-and-hold of the pairs
   eligible at the window start (each pays one entry side of cost).
 - Features (`features.ts`) are strictly causal (`<= t`, valid bars only): momentum 12/24/72/168/336h, realized volatility
   24/168h, volume z-score (24h vs 168h), RSI-24h mean reversion, BTC-relative strength 24/168h, BTC trend regime 168/336h.
+
+`topK x maxSingleWeight >= 1` is required by the spec validator (no permanent structural cash cap); defensive cash comes only from the signal and regime filter. `fetchCandles` itself refuses times outside the dev window and sends every request with `redirect: "error"`.
 
 ## Evaluation and judge
 
@@ -75,7 +77,7 @@ the CLI and workflow refuse values below the floors, and the judge and ledger ch
 (net - BTC buy-and-hold) + 0.01 x foldsPositive; KEEP requires the champion's score + 0.02.
 
 Hard gates (any failure -> `EXPLORATORY_REJECT_GATE`): cost / delay / penalty floors; `maxDrawdown <= 0.35` and
-`<= 1.0 x` BTC buy-and-hold max drawdown (when that is > 0); `totalTrades >= 20`; `activeBarFraction >= 0.15`;
+`<= 1.0 x` BTC buy-and-hold max drawdown (when that is > 0); `totalTrades >= 20`; `activeBarFraction >= 0.15`; `meanInvestedWeight >= 0.25`;
 `foldsPositive >= 3` of 5; deflated Sharpe (Bailey & Lopez de Prado, over the cumulative trial count) `>= 0.5`;
 Holm-adjusted p `<= 0.5`; stamps (`heldOutEvaluated` false, `delistedCoverage` MISSING, `survivorshipDisclosure` true).
 `meanCostBps`, `turnover`, `annualizedTurnover`, `totalCostFraction`, and invested-weight statistics are reported.

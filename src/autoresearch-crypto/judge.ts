@@ -2,7 +2,7 @@
  * Automated Judge for the crypto track. Hard gates (any failure => EXPLORATORY_REJECT_GATE):
  *  - engine floors: costBpsPerSide >= 35, executionDelayBars >= 1 (>= 2 below 1h bars), untradedEndPenaltyBps >= 50
  *  - maxDrawdown <= 0.35, and <= 1.0 x the BTC-USD buy-and-hold max drawdown when that is > 0
- *  - totalTrades >= 20; activeBarFraction >= 0.15 (no degenerate all-cash strategy)
+ *  - totalTrades >= 20; activeBarFraction >= 0.15 and meanInvestedWeight >= 0.25 (no hiding in cash)
  *  - foldsPositive >= 3 of 5 (mean daily excess vs BTC buy-and-hold > 0 per fold)
  *  - deflatedSharpe >= 0.5 and holmAdjustedP <= 0.5 over the cumulative trial count (never reset)
  *  - heldOutEvaluated === false, delistedCoverage "MISSING", survivorshipDisclosure true
@@ -21,6 +21,7 @@ export const GATE_MAX_DRAWDOWN = 0.35;
 export const GATE_MAX_DRAWDOWN_VS_BTC = 1.0;
 export const GATE_MIN_TOTAL_TRADES = 20;
 export const GATE_MIN_ACTIVE_BAR_FRACTION = 0.15;
+export const GATE_MIN_MEAN_INVESTED_WEIGHT = 0.25;
 export const GATE_MIN_FOLDS_POSITIVE = 3;
 export const GATE_MIN_DEFLATED_SHARPE = 0.5;
 export const GATE_MAX_HOLM_P = 0.5;
@@ -59,6 +60,7 @@ export function cryptoGateFailures(input: Omit<CryptoJudgeInput, "championScore"
   else if (m.btcBenchmarkMaxDrawdown > 0 && !(m.maxDrawdown <= GATE_MAX_DRAWDOWN_VS_BTC * m.btcBenchmarkMaxDrawdown)) out.push("max-drawdown-above-btc-benchmark");
   if (!(m.totalTrades >= GATE_MIN_TOTAL_TRADES)) out.push("total-trades-below-20");
   if (!(m.activeBarFraction >= GATE_MIN_ACTIVE_BAR_FRACTION)) out.push("active-bar-fraction-below-15pct");
+  if (!(m.meanInvestedWeight >= GATE_MIN_MEAN_INVESTED_WEIGHT)) out.push("mean-invested-weight-below-25pct");
   if (!(m.foldsPositive >= GATE_MIN_FOLDS_POSITIVE)) out.push("folds-positive-below-3");
   if (!(stats.deflatedSharpe >= GATE_MIN_DEFLATED_SHARPE)) out.push("deflated-sharpe-below-0.5");
   if (!(stats.holmAdjustedP <= GATE_MAX_HOLM_P)) out.push("holm-adjusted-p-above-0.5");

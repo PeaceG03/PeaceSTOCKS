@@ -61,12 +61,15 @@ export interface FakeResponse {
   headers?: Record<string, string>;
 }
 
-export function fakeFetch(handler: (url: string, n: number) => FakeResponse): { fetchImpl: (url: string) => Promise<{ status: number; headers: { get(name: string): string | null }; text(): Promise<string> }>; calls: string[] } {
+export function fakeFetch(handler: (url: string, n: number) => FakeResponse): { fetchImpl: (url: string, init?: { headers?: Record<string, string>; redirect?: "error" }) => Promise<{ status: number; headers: { get(name: string): string | null }; text(): Promise<string> }>; calls: string[]; inits: Array<{ headers?: Record<string, string>; redirect?: "error" } | undefined> } {
   const calls: string[] = [];
+  const inits: Array<{ headers?: Record<string, string>; redirect?: "error" } | undefined> = [];
   return {
     calls,
-    fetchImpl: async (url: string) => {
+    inits,
+    fetchImpl: async (url: string, init?: { headers?: Record<string, string>; redirect?: "error" }) => {
       calls.push(url);
+      inits.push(init);
       const r = handler(url, calls.length);
       const headers = Object.fromEntries(Object.entries(r.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
       return { status: r.status, headers: { get: (name: string) => headers[name.toLowerCase()] ?? null }, text: async () => r.body ?? "" };
