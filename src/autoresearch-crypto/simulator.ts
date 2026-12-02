@@ -1,0 +1,520 @@
+/**
+ * Spot long-only + USD cash simulator for the crypto track (multi-period holds, intraday entries and
+ * exits, NO forced daily flat-by-close).
+ *
+ * State: USD holdings h_i >= 0 per pair and cash >= 0; V = sum h_i + cash; weights w_i = h_i / V,
+ * cashWeight = cash / V, so sum w_i + cashWeight = 1 exactly, no leverage, no shorting. Between
+ * rebalances holdings drift honestly with prices: w_i(t) = w_i(t-1) (1 + r_i(t)) / (1 + R_p(t)).
+ *
+ * Bar t (in window order):
+ *  1. gap mark   held pair valid at t: h_i *= open(t) / lastMark_i   (24/7 venue: close->open gap)
+ *  2. fills      pending orders with execBar <= t fill at open(t) for pairs VALID at t; a pair with
+ *                an invalid bar cannot trade and its order carries to its next valid bar. Sells
+ *                first, then buys (scaled down so cash never goes negative). Every traded USD pays
+ *                costBpsPerSide (>= 35 bps floor) on the actual notional |w_target - w_drifted| V.
+ *  3. intrabar   held pair valid at t: h_i *= close(t) / open(t)
+ *  4. stops      checked ONLY on the completed close(t) (fixed from entry fill, or trailing from the
+ *                highest completed close since entry; never high/low, no intrabar lookahead); a hit
+ *                schedules an exit at open(t + executionDelayBars) with full cost.
+ *  5. signal     every `rebalanceEveryBars` bars, on completed bar t: causal features at t ->
+ *                target weights (top-K by z-scored score, eligible pairs only, optional BTC trend
+ *                regime filter -> defensive cash); skipped when sum |w_target - w_drifted| is below
+ *                `minRebalanceDelta` (turnover band); otherwise an order for open(t + delay).
+ * Eligibility at t: valid bar at t, >= minHistoryBars grid bars since the pair's first valid bar
+ * (listing-date honesty), and every term feature finite. An order still unfilled at the window end
+ * pays `untradedEndPenaltyBps` on its pending notional.
+ *
+ * Benchmarks on the exact same bar grid and window: BTC-USD buy-and-hold and the equal-weight
+ * buy-and-hold of the pairs eligible at the window start (both pay one entry side of cost).
+ */
+import { CRYPTO_FOLDS, DAYS_PER_YEAR, minHistoryBars, resolveCryptoEvalConfig, type CryptoEvalConfig } from "./config";
+import { assertCryptoColumnar, barTimeMs, type CryptoColumnar } from "./columnar-cache";
+import type { CryptoFeatureSet } from "./features";
+import { normalCdf } from "../autoresearch/stats";
+import { validateCryptoSpec, type CryptoStrategySpec } from "./spec";
+
+export const CRYPTO_SIM = "CRYPTO_SIM";
+export const ACTIVE_INVESTED_THRESHOLD = 0.05;
+const EPS = 1e-12;
+
+export interface SimWindow {
+  fromBar: number;
+  toBar: number;
+}
+
+export interface SimTrace {
+  /** Per-bar net return of the strategy over [fromBar, toBar] (internal only, never logged). */
+  net: Float64Array;
+  btc: Float64Array;
+  ew: Float64Array;
+  invested: Float64Array;
+  /** Per-bar pair weights after the close (internal, tests only). */
+  weightsAt?: (bar: number) => number[];
+  cashWeightAt?: (bar: number) => number;
+  trades: number;
+  rebalances: number;
+  skippedRebalances: number;
+  stopExits: number;
+  tradedNotional: number;
+  costPaid: number;
+  untradedEndPending: number;
+  untradedEndPenalty: number;
+  carriedFills: number;
+}
+
+export interface TargetResult {
+  target: number[];
+  riskOff: boolean;
+}
+
+/** Target weights from causal features at completed bar t (pure; reads only index t of features). */
+export function targetWeightsAt(d: CryptoColumnar, f: CryptoFeatureSet, spec: CryptoStrategySpec, t: number): TargetResult {
+  const n = d.pairs.length;
+  const target = new Array<number>(n).fill(0);
+  if (spec.regimeFilter.enabled) {
+    const reg = f.regime[spec.regimeFilter.feature][t]!;
+    if (!(Number.isFinite(reg) && reg >= spec.regimeFilter.threshold)) return { target, riskOff: true };
+  }
+  const hist = minHistoryBars(d.granularity);
+  const eligible: number[] = [];
+  for (let i = 0; i < n; i += 1) {
+    const c = d.columns[i]!;
+    if (!c.validMask[t] || c.firstValidBarIndex < 0 || t - c.firstValidBarIndex < hist) continue;
+    if (spec.terms.some((term) => !Number.isFinite(f.values[term.feature][i]![t]!))) continue;
+    if (spec.weighting === "inverse_vol" && !(f.values.vol_168h[i]![t]! > 0)) continue;
+    eligible.push(i);
+  }
+  if (eligible.length < 2) return { target, riskOff: false };
+  const score = new Map<number, number>(eligible.map((i) => [i, 0]));
+  for (const term of spec.terms) {
+    const xs = eligible.map((i) => f.values[term.feature][i]![t]!);
+    const m = xs.reduce((a, b) => a + b, 0) / xs.length;
+    const sd = Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / Math.max(1, xs.length - 1));
+    eligible.forEach((i, k) => score.set(i, score.get(i)! + term.weight * (sd > 0 ? (xs[k]! - m) / sd : 0)));
+  }
+  const ranked = [...eligible].sort((a, b) => score.get(b)! - score.get(a)! || a - b);
+  const picks = ranked.filter((i) => !spec.positiveScoreOnly || score.get(i)! > 0).slice(0, spec.topK);
+  if (!picks.length) return { target, riskOff: false };
+  const raw = picks.map((i) => (spec.weighting === "inverse_vol" ? 1 / f.values.vol_168h[i]![t]! : 1));
+  const tot = raw.reduce((a, b) => a + b, 0);
+  picks.forEach((i, k) => (target[i] = Math.min(spec.maxSingleWeight, raw[k]! / tot)));
+  return { target, riskOff: false };
+}
+
+interface Pending {
+  target: number;
+  execBar: number;
+}
+
+/** One window of the simulator (fresh USD cash at fromBar). */
+export function simulateCryptoWindow(
+  d: CryptoColumnar,
+  f: CryptoFeatureSet,
+  specIn: CryptoStrategySpec,
+  cfgIn: Partial<CryptoEvalConfig>,
+  w: SimWindow,
+  opts: { keepWeights?: boolean } = {},
+): SimTrace {
+  const cfg = resolveCryptoEvalConfig({ ...cfgIn, granularity: cfgIn.granularity ?? d.granularity });
+  if (cfg.granularity !== d.granularity) throw new Error(`${CRYPTO_SIM}:granularity-mismatch`);
+  const spec = validateCryptoSpec(specIn);
+  const { fromBar, toBar } = w;
+  if (!(Number.isInteger(fromBar) && Number.isInteger(toBar) && fromBar >= 0 && toBar < d.barCount && toBar > fromBar)) throw new Error(`${CRYPTO_SIM}:window`);
+  const n = d.pairs.length;
+  const fee = cfg.costBpsPerSide / 1e4;
+  const delay = cfg.executionDelayBars;
+  const len = toBar - fromBar + 1;
+  const net = new Float64Array(len);
+  const invested = new Float64Array(len);
+  const h = new Array<number>(n).fill(0);
+  const mark = new Array<number>(n).fill(Number.NaN);
+  const entry = new Array<number>(n).fill(Number.NaN);
+  const peak = new Array<number>(n).fill(Number.NaN);
+  let cash = 1;
+  let prevV = 1;
+  let pend = new Map<number, Pending>();
+  /** Pairs whose pending exit was queued by a stop: a rebalance can neither cancel nor overwrite it. */
+  const stopPending = new Set<number>();
+  const weightLog: number[][] = [];
+  const cashLog: number[] = [];
+  let trades = 0;
+  let rebalances = 0;
+  let skipped = 0;
+  let stopExits = 0;
+  let traded = 0;
+  let costPaid = 0;
+  let carried = 0;
+  const valid = (i: number, t: number): boolean => d.columns[i]!.validMask[t] === 1;
+  const value = (): number => h.reduce((a, b) => a + b, 0) + cash;
+  for (let t = fromBar; t <= toBar; t += 1) {
+    // 1. gap mark
+    for (let i = 0; i < n; i += 1) if (h[i]! > 0 && valid(i, t)) {
+      h[i] = h[i]! * (d.columns[i]!.open[t]! / mark[i]!);
+      mark[i] = d.columns[i]!.open[t]!;
+    }
+    // 2. fills at open(t)
+    const due = [...pend.entries()].filter(([, p]) => p.execBar <= t);
+    if (due.length) {
+      const V = value();
+      const sells: Array<[number, number]> = [];
+      const buys: Array<[number, number]> = [];
+      for (const [i, p] of due) {
+        if (!valid(i, t)) {
+          carried += 1;
+          continue;
+        }
+        const delta = p.target * V - h[i]!;
+        pend.delete(i);
+        if (stopPending.delete(i) && h[i]! > 0) stopExits += 1;
+        if (Math.abs(delta) <= EPS * V) continue;
+        (delta < 0 ? sells : buys).push([i, delta]);
+      }
+      for (const [i, delta] of sells) {
+        const q = Math.min(h[i]!, -delta);
+        h[i] = h[i]! - q;
+        if (h[i]! <= EPS) {
+          h[i] = 0;
+          entry[i] = Number.NaN;
+          peak[i] = Number.NaN;
+        }
+        cash += q * (1 - fee);
+        costPaid += q * fee;
+        traded += q;
+        trades += 1;
+      }
+      const want = buys.reduce((a, [, x]) => a + x, 0);
+      if (want > 0) {
+        const scale = Math.min(1, cash / (want * (1 + fee)));
+        for (const [i, delta] of buys) {
+          const q = delta * scale;
+          if (q <= EPS) continue;
+          const o = d.columns[i]!.open[t]!;
+          if (!(h[i]! > 0)) {
+            entry[i] = o;
+            peak[i] = o;
+          }
+          h[i] = h[i]! + q;
+          mark[i] = o;
+          cash -= q * (1 + fee);
+          costPaid += q * fee;
+          traded += q;
+          trades += 1;
+        }
+        if (cash < 0 && cash > -1e-12) cash = 0;
+        if (cash < 0) throw new Error(`${CRYPTO_SIM}:negative-cash`);
+      }
+    }
+    // 3. intrabar to close(t)
+    for (let i = 0; i < n; i += 1) if (h[i]! > 0 && valid(i, t)) {
+      h[i] = h[i]! * (d.columns[i]!.close[t]! / mark[i]!);
+      mark[i] = d.columns[i]!.close[t]!;
+    }
+    let V = value();
+    const k = t - fromBar;
+    net[k] = V / prevV - 1;
+    prevV = V;
+    invested[k] = V > 0 ? (V - cash) / V : 0;
+    // 4. stops on completed close(t) only
+    if (spec.stop.mode !== "none") {
+      for (let i = 0; i < n; i += 1) {
+        if (!(h[i]! > 0) || !valid(i, t) || pend.get(i)?.target === 0) continue;
+        const c = d.columns[i]!.close[t]!;
+        peak[i] = Math.max(peak[i]!, c);
+        const ref = spec.stop.mode === "fixed" ? entry[i]! : peak[i]!;
+        if (c <= ref * (1 - spec.stop.pct)) {
+          pend.set(i, { target: 0, execBar: t + delay });
+          stopPending.add(i);
+        }
+      }
+    }
+    // 5. rebalance signal on completed bar t
+    if ((t - fromBar) % spec.rebalanceEveryBars === 0 && t + delay <= toBar) {
+      const { target } = targetWeightsAt(d, f, spec, t);
+      const drift = h.map((x) => x / V);
+      // Pairs with an in-flight stop exit are not re-targeted (no re-entry, no cancellation); the exit
+      // still executes, so their weight is excluded from the rebalance. Other targets keep sum <= 1.
+      for (const i of stopPending) target[i] = 0;
+      const delta = target.reduce((a, x, i) => a + (stopPending.has(i) ? 0 : Math.abs(x - drift[i]!)), 0);
+      if (delta < spec.minRebalanceDelta || delta <= 1e-9) skipped += 1;
+      else {
+        rebalances += 1;
+        const next = new Map<number, Pending>();
+        target.forEach((x, i) => {
+          if (stopPending.has(i)) next.set(i, pend.get(i)!);
+          else if (Math.abs(x - drift[i]!) > 1e-9) next.set(i, { target: x, execBar: t + delay });
+        });
+        pend = next;
+      }
+    }
+    if (opts.keepWeights) {
+      weightLog.push(h.map((x) => x / V));
+      cashLog.push(cash / V);
+    }
+    // end of window: untraded pending orders pay the penalty on their pending notional
+    if (t === toBar) {
+      let pendingNotional = 0;
+      let count = 0;
+      for (const [i, p] of pend) {
+        const dlt = Math.abs(p.target - h[i]! / V);
+        if (dlt > 1e-9) {
+          pendingNotional += dlt;
+          count += 1;
+        }
+      }
+      const pen = (pendingNotional * cfg.untradedEndPenaltyBps) / 1e4;
+      if (pen > 0) {
+        net[k] = (1 + net[k]!) * (1 - pen) - 1;
+        V *= 1 - pen;
+      }
+      const bm = benchmarks(d, cfg, w);
+      return {
+        net,
+        btc: bm.btc,
+        ew: bm.ew,
+        invested,
+        ...(opts.keepWeights ? { weightsAt: (bar: number) => weightLog[bar - fromBar]!, cashWeightAt: (bar: number) => cashLog[bar - fromBar]! } : {}),
+        trades,
+        rebalances,
+        skippedRebalances: skipped,
+        stopExits,
+        tradedNotional: traded,
+        costPaid,
+        untradedEndPending: count,
+        untradedEndPenalty: pen,
+        carriedFills: carried,
+      };
+    }
+  }
+  throw new Error(`${CRYPTO_SIM}:unreachable`);
+}
+
+/** Buy-and-hold benchmark returns on the same grid/window: BTC-USD, and EW of pairs eligible at fromBar. */
+export function benchmarks(d: CryptoColumnar, cfg: CryptoEvalConfig, w: SimWindow): { btc: Float64Array; ew: Float64Array } {
+  const fee = cfg.costBpsPerSide / 1e4;
+  const hist = minHistoryBars(d.granularity);
+  const run = (members: number[]): Float64Array => {
+    const len = w.toBar - w.fromBar + 1;
+    const out = new Float64Array(len);
+    if (!members.length) return out;
+    const alloc = 1 / members.length;
+    const h = members.map(() => 0);
+    const mark = members.map(() => Number.NaN);
+    const bought = members.map(() => false);
+    let cash = 1;
+    let prev = 1;
+    for (let t = w.fromBar; t <= w.toBar; t += 1) {
+      members.forEach((i, k) => {
+        const c = d.columns[i]!;
+        if (!c.validMask[t]) return;
+        if (!bought[k]) {
+          bought[k] = true;
+          h[k] = alloc * (1 - fee);
+          cash -= alloc;
+          mark[k] = c.open[t]!;
+        }
+        h[k] = h[k]! * (c.close[t]! / mark[k]!);
+        mark[k] = c.close[t]!;
+      });
+      const V = h.reduce((a, b) => a + b, 0) + cash;
+      out[t - w.fromBar] = V / prev - 1;
+      prev = V;
+    }
+    return out;
+  };
+  const ewMembers: number[] = [];
+  for (let i = 0; i < d.pairs.length; i += 1) {
+    const c = d.columns[i]!;
+    if (c.firstValidBarIndex >= 0 && w.fromBar - c.firstValidBarIndex >= hist) ewMembers.push(i);
+  }
+  return { btc: run([d.benchmarkIndex]), ew: run(ewMembers) };
+}
+
+/* ------------------------------ fold evaluation + metrics ------------------------------ */
+
+export interface CryptoMetrics {
+  folds: number;
+  foldsPositive: number;
+  foldExcessBtcSharpe: number[];
+  days: number;
+  barsEvaluated: number;
+  netSharpe: number;
+  excessBtcSharpe: number;
+  excessEwSharpe: number;
+  excessBtcSharpePerDay: number;
+  excessBtcSkew: number;
+  excessBtcKurtosis: number;
+  rawP: number;
+  totalReturnNet: number;
+  btcBenchmarkTotalReturn: number;
+  ewBenchmarkTotalReturn: number;
+  maxDrawdown: number;
+  btcBenchmarkMaxDrawdown: number;
+  ewBenchmarkMaxDrawdown: number;
+  totalTrades: number;
+  rebalances: number;
+  skippedRebalances: number;
+  stopExits: number;
+  carriedFills: number;
+  untradedEndPending: number;
+  turnover: number;
+  annualizedTurnover: number;
+  meanCostBps: number;
+  totalCostFraction: number;
+  activeBarFraction: number;
+  meanInvestedWeight: number;
+  embargoBars: number;
+}
+
+function dailyCompound(d: CryptoColumnar, fromBar: number, r: Float64Array): number[] {
+  const out: number[] = [];
+  let day = -1;
+  for (let k = 0; k < r.length; k += 1) {
+    const dd = Math.floor(barTimeMs(d, fromBar + k) / 86_400_000);
+    if (dd !== day) {
+      out.push(0);
+      day = dd;
+    }
+    out[out.length - 1] = (1 + out.at(-1)!) * (1 + r[k]!) - 1;
+  }
+  return out;
+}
+
+const mean = (xs: readonly number[]): number => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : Number.NaN);
+const sdev = (xs: readonly number[]): number => {
+  if (xs.length < 2) return Number.NaN;
+  const m = mean(xs);
+  return Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / (xs.length - 1));
+};
+const sharpeAnn = (xs: readonly number[]): number => {
+  const s = sdev(xs);
+  return s > 0 ? (mean(xs) / s) * Math.sqrt(DAYS_PER_YEAR) : 0;
+};
+function moments(xs: readonly number[]): { skew: number; kurt: number } {
+  const m = mean(xs);
+  const n = xs.length;
+  const m2 = xs.reduce((a, b) => a + (b - m) ** 2, 0) / n;
+  if (!(m2 > 0)) return { skew: 0, kurt: 3 };
+  const m3 = xs.reduce((a, b) => a + (b - m) ** 3, 0) / n;
+  const m4 = xs.reduce((a, b) => a + (b - m) ** 4, 0) / n;
+  return { skew: m3 / m2 ** 1.5, kurt: m4 / m2 ** 2 };
+}
+export function maxDrawdownOf(rs: readonly number[]): number {
+  let eq = 1;
+  let pk = 1;
+  let dd = 0;
+  for (const r of rs) {
+    eq *= 1 + r;
+    pk = Math.max(pk, eq);
+    dd = Math.max(dd, 1 - eq / pk);
+  }
+  return dd;
+}
+const compound = (rs: readonly number[]): number => rs.reduce((a, r) => a * (1 + r), 1) - 1;
+
+/** Chronological folds over [0, barCount): fold k trades [segStart + embargo, segEnd] (purge/embargo). */
+export function cryptoFolds(barCount: number, embargoBars: number, folds = CRYPTO_FOLDS): SimWindow[] {
+  if (!(Number.isInteger(embargoBars) && embargoBars >= 1)) throw new Error(`${CRYPTO_SIM}:embargo`);
+  const seg = Math.floor(barCount / folds);
+  const out: SimWindow[] = [];
+  for (let k = 0; k < folds; k += 1) {
+    const s = k * seg;
+    const e = k === folds - 1 ? barCount - 1 : (k + 1) * seg - 1;
+    const fromBar = s + embargoBars;
+    if (!(e - fromBar >= 48)) throw new Error(`${CRYPTO_SIM}:fold-too-short`);
+    out.push({ fromBar, toBar: e });
+  }
+  return out;
+}
+
+export interface CryptoEvaluation {
+  metrics: CryptoMetrics;
+}
+
+/** 5-fold chronological walk-forward evaluation with purge/embargo >= maxLookbackBars + delay. */
+export function evaluateCryptoSpec(d: CryptoColumnar, f: CryptoFeatureSet, spec: CryptoStrategySpec, cfgIn: Partial<CryptoEvalConfig>): CryptoEvaluation {
+  assertCryptoColumnar(d);
+  const cfg = resolveCryptoEvalConfig({ ...cfgIn, granularity: cfgIn.granularity ?? d.granularity });
+  const embargoBars = f.maxLookbackBars + cfg.executionDelayBars;
+  const windows = cryptoFolds(d.barCount, embargoBars);
+  const netD: number[] = [];
+  const btcD: number[] = [];
+  const ewD: number[] = [];
+  const foldExcess: number[] = [];
+  let foldsPositive = 0;
+  let trades = 0;
+  let reb = 0;
+  let skipped = 0;
+  let stops = 0;
+  let carried = 0;
+  let pending = 0;
+  let traded = 0;
+  let cost = 0;
+  let bars = 0;
+  let active = 0;
+  let investedSum = 0;
+  for (const w of windows) {
+    const tr = simulateCryptoWindow(d, f, spec, cfg, w);
+    const n = dailyCompound(d, w.fromBar, tr.net);
+    const b = dailyCompound(d, w.fromBar, tr.btc);
+    const e = dailyCompound(d, w.fromBar, tr.ew);
+    const ex = n.map((x, k) => x - b[k]!);
+    foldExcess.push(sharpeAnn(ex));
+    if (mean(ex) > 0) foldsPositive += 1;
+    netD.push(...n);
+    btcD.push(...b);
+    ewD.push(...e);
+    trades += tr.trades;
+    reb += tr.rebalances;
+    skipped += tr.skippedRebalances;
+    stops += tr.stopExits;
+    carried += tr.carriedFills;
+    pending += tr.untradedEndPending;
+    traded += tr.tradedNotional;
+    cost += tr.costPaid;
+    bars += tr.net.length;
+    for (const x of tr.invested) {
+      investedSum += x;
+      if (x > ACTIVE_INVESTED_THRESHOLD) active += 1;
+    }
+  }
+  const exB = netD.map((x, k) => x - btcD[k]!);
+  const exE = netD.map((x, k) => x - ewD[k]!);
+  const sdB = sdev(exB);
+  const tStat = sdB > 0 ? mean(exB) / (sdB / Math.sqrt(exB.length)) : 0;
+  const mom = moments(exB);
+  const years = netD.length / DAYS_PER_YEAR;
+  const metrics: CryptoMetrics = {
+    folds: windows.length,
+    foldsPositive,
+    foldExcessBtcSharpe: foldExcess,
+    days: netD.length,
+    barsEvaluated: bars,
+    netSharpe: sharpeAnn(netD),
+    excessBtcSharpe: sharpeAnn(exB),
+    excessEwSharpe: sharpeAnn(exE),
+    excessBtcSharpePerDay: sdB > 0 ? mean(exB) / sdB : 0,
+    excessBtcSkew: mom.skew,
+    excessBtcKurtosis: mom.kurt,
+    rawP: 1 - normalCdf(tStat),
+    totalReturnNet: compound(netD),
+    btcBenchmarkTotalReturn: compound(btcD),
+    ewBenchmarkTotalReturn: compound(ewD),
+    maxDrawdown: maxDrawdownOf(netD),
+    btcBenchmarkMaxDrawdown: maxDrawdownOf(btcD),
+    ewBenchmarkMaxDrawdown: maxDrawdownOf(ewD),
+    totalTrades: trades,
+    rebalances: reb,
+    skippedRebalances: skipped,
+    stopExits: stops,
+    carriedFills: carried,
+    untradedEndPending: pending,
+    turnover: traded,
+    annualizedTurnover: years > 0 ? traded / years : 0,
+    meanCostBps: traded > 0 ? (cost / traded) * 1e4 : 0,
+    totalCostFraction: cost,
+    activeBarFraction: bars ? active / bars : 0,
+    meanInvestedWeight: bars ? investedSum / bars : 0,
+    embargoBars,
+  };
+  return { metrics };
+}

@@ -1,0 +1,26 @@
+{
+  "track": "crypto",
+  "ledgerVersion": 1,
+  "venue": "COINBASE_EXCHANGE_PUBLIC",
+  "quoteCurrency": "USD",
+  "universeSize": 12,
+  "devWindow": {
+    "from": "2024-06-01T00:00:00Z",
+    "to": "2026-08-26T23:00:00Z"
+  },
+  "sealedHoldoutWindow": {
+    "from": "2026-08-27T00:00:00Z",
+    "to": "2026-11-20T23:00:00Z"
+  },
+  "heldOutEvaluated": false,
+  "delistedCoverage": "MISSING",
+  "survivorshipDisclosure": true,
+  "minCostBpsPerSide": 35,
+  "minExecutionDelayBars": 1,
+  "minUntradedEndPenaltyBps": 50,
+  "statuses": [
+    "EXPLORATORY_KEEP",
+    "EXPLORATORY_REVERT",
+    "EXPLORATORY_REJECT_GATE"
+  ]
+}
