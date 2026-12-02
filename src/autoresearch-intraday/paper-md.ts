@@ -25,6 +25,7 @@ import { computeMdFeatures } from "./md-features";
 import { assertFrozenHoldoutSpec, assertHoldoutStructureAggregate, FROZEN_HOLDOUT_STRATEGY_HASH, HOLDOUT_EMBARGO_BARS, HOLDOUT_EVAL_CONFIG } from "./md-holdout";
 import { mdTargets, simulateMdWindow, type MdDecisionSnapshot, type MdSessionEndSnapshot, type MdWindowTrace } from "./md-simulator";
 import { canonicalizeMdSpec, hashMdSpec, validateMdSpec, type MdStrategySpec } from "./md-spec";
+import { US_EQUITY_MARKET_CALENDAR } from "../us-calendar";
 
 export const PAPER_REFUSED = "INTRADAY_PAPER_REFUSED";
 export const PAPER_PICK_KIND = "autoresearch-intraday-paper-pick-sheet";
@@ -141,7 +142,9 @@ export function assertPaperDataset(d: PaperDataset): void {
   if (!(Array.isArray(d.dates) && d.dates.length === S && S > 0)) refuse("dataset:dates-length");
   d.dates.forEach((date, s) => {
     assertPaperDate(date, "dataset-session");
+    if (!isTradingSession(date)) refuse(`dataset:not-a-trading-session:${date}`);
     if (s > 0 && !(date > d.dates[s - 1]!)) refuse("dataset:dates-not-increasing");
+    if (s > 0 && date !== nextTradingSession(d.dates[s - 1]!)) refuse(`dataset:session-gap-before:${date}`);
   });
   if (d.slotIds.length !== S) refuse("dataset:slot-map-length");
   for (const ids of d.slotIds) if (ids.length > d.engine.slots) refuse("dataset:slot-map-width");
@@ -178,7 +181,22 @@ export function truncateColumnar(data: IntradayColumnar, S: number): IntradayCol
 // Picker
 // ---------------------------------------------------------------------------------------------------------------
 
-export type PaperAction = "BUY" | "SELL" | "HOLD" | "STOP_EXIT";
+/**
+ * BUY: new name. SELL: dropped name. STOP_EXIT: stop scheduled on a completed close, not yet filled. REBALANCE: held name whose
+ * paper share count changes (resize). HOLD: held name with an unchanged share count.
+ */
+export type PaperAction = "BUY" | "SELL" | "REBALANCE" | "HOLD" | "STOP_EXIT";
+export const PAPER_ACTIONS: readonly PaperAction[] = ["BUY", "REBALANCE", "SELL", "STOP_EXIT", "HOLD"];
+
+const dayAfter = (d: string): string => new Date(Date.parse(`${d}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+/** The next NYSE trading session strictly after `date` (us-calendar rules: weekends, holidays). */
+export function nextTradingSession(date: string): string {
+  if (!isRealDate(date)) return refuse("calendar:invalid-date");
+  let d = dayAfter(date);
+  for (let i = 0; i < 15 && US_EQUITY_MARKET_CALENDAR.getSession(d).kind === "CLOSED"; i += 1) d = dayAfter(d);
+  return d;
+}
+export const isTradingSession = (date: string): boolean => isRealDate(date) && US_EQUITY_MARKET_CALENDAR.getSession(date).kind !== "CLOSED";
 
 export interface PaperPick {
   action: PaperAction;
@@ -239,7 +257,7 @@ export interface PaperAggregateSummary extends PaperStamps {
   rebalanceDay: boolean;
   rebalanceApplied: boolean;
   riskOff: boolean;
-  actionCounts: { buy: number; sell: number; hold: number; stopExit: number };
+  actionCounts: { buy: number; sell: number; rebalance: number; hold: number; stopExit: number };
   nameCountAfter: number;
   grossTargetWeight: number;
   cashTargetWeight: number;
@@ -383,11 +401,12 @@ export function runPaperPicker(input: PaperPickerInput): PaperRun {
     const barClose = view.valid[i] ? view.close[i]! : Number.NaN;
     const price = Number.isFinite(barClose) && barClose > 0 ? barClose : snap.mark[k]!;
     if (!(Number.isFinite(price) && price > 0)) return refuse("no-reference-price");
-    const action: PaperAction = stop && wB > 0 ? "STOP_EXIT" : tW > 0 && !(wB > 0) ? "BUY" : !(tW > 0) && wB > 0 ? "SELL" : "HOLD";
     const currentNotional = capital * snap.holdings[k]!;
     const targetNotional = tW * equity;
     const currentShares = Math.floor(currentNotional / price + 1e-9);
     const targetShares = Math.floor(targetNotional / price + 1e-9);
+    const action: PaperAction =
+      stop && wB > 0 ? "STOP_EXIT" : tW > 0 && !(wB > 0) ? "BUY" : !(tW > 0) && wB > 0 ? "SELL" : targetShares !== currentShares ? "REBALANCE" : "HOLD";
     const trades = stop || (pendingW !== undefined && Math.abs(tW - wB) > 1e-12);
     let stopPrice: number | null = null;
     if (ex.stopMode !== "none" && tW > 0) {
@@ -415,7 +434,7 @@ export function runPaperPicker(input: PaperPickerInput): PaperRun {
       expectedCostBps: trades ? cfg.costBpsPerSide : 0,
     });
   }
-  const order: Record<PaperAction, number> = { STOP_EXIT: 0, SELL: 1, BUY: 2, HOLD: 3 };
+  const order: Record<PaperAction, number> = { STOP_EXIT: 0, SELL: 1, BUY: 2, REBALANCE: 3, HOLD: 4 };
   picks.sort((a, c) => order[a.action] - order[c.action] || c.targetWeight - a.targetWeight || (a.securityId < c.securityId ? -1 : 1));
   const sheet: PaperPickSheet = {
     kind: PAPER_PICK_KIND,
@@ -497,7 +516,7 @@ function ledgerRowsFromTrace(o: { trace: MdWindowTrace; ends: Map<number, MdSess
 
 export function paperAggregateSummary(sheet: PaperPickSheet, ledgerRows: readonly PaperLedgerRowCore[]): PaperAggregateSummary {
   assertPaperStamps(sheet, "pick-sheet");
-  const c = { buy: 0, sell: 0, hold: 0, stopExit: 0 };
+  const c = { buy: 0, sell: 0, rebalance: 0, hold: 0, stopExit: 0 };
   let gross = 0;
   let turnover = 0;
   let after = 0;
@@ -505,6 +524,7 @@ export function paperAggregateSummary(sheet: PaperPickSheet, ledgerRows: readonl
     if (p.action === "BUY") c.buy += 1;
     else if (p.action === "SELL") c.sell += 1;
     else if (p.action === "HOLD") c.hold += 1;
+    else if (p.action === "REBALANCE") c.rebalance += 1;
     else c.stopExit += 1;
     gross += p.targetWeight;
     if (p.targetWeight > 0) after += 1;
@@ -579,6 +599,8 @@ export function verifyPaperLedgerText(text: string): { rows: PaperLedgerRow[]; p
     if (rowHash !== rowHashOf(rest)) problems.push(`ledger:line-${i}:tampered`);
     if (typeof row.date !== "string" || !isRealDate(row.date) || !(row.date > HOLDOUT_END)) problems.push(`ledger:line-${i}:date`);
     else if (!(row.date > lastDate)) problems.push(`ledger:line-${i}:${row.date === lastDate ? "duplicate-session" : "backdated"}`);
+    else if (i === 0 && row.date !== row.inceptionDate) problems.push(`ledger:line-0:first-row-not-inception`);
+    else if (i > 0 && row.date !== nextTradingSession(lastDate)) problems.push(`ledger:line-${i}:session-gap:${lastDate}->${row.date}`);
     if (!head) head = { strategyHash: row.strategyHash, inceptionDate: row.inceptionDate, capital: row.capital };
     else if (row.strategyHash !== head.strategyHash || row.inceptionDate !== head.inceptionDate || row.capital !== head.capital) problems.push(`ledger:line-${i}:strategy-or-inception-changed`);
     prev = typeof rowHash === "string" ? rowHash : prev;
@@ -613,6 +635,9 @@ export function appendPaperLedger(existing: string, recomputed: readonly PaperLe
       continue;
     }
     if (!(core.date > lastDate)) refuse(`ledger-row-backdated:${core.date}`);
+    // Session contiguity: the first row is the inception session; every later row is the NEXT trading session (no silent gaps).
+    if (!lastDate && core.date !== core.inceptionDate) refuse(`ledger-first-row-not-inception:${core.date}`);
+    if (lastDate && core.date !== nextTradingSession(lastDate)) refuse(`ledger-session-gap:${lastDate}->${core.date}`);
     if (rows.length && (core.strategyHash !== rows[0]!.strategyHash || core.inceptionDate !== rows[0]!.inceptionDate || core.capital !== rows[0]!.capital)) refuse("ledger-strategy-or-inception-changed");
     const base = { ...core, seq, prevHash: prev };
     const row: PaperLedgerRow = { ...base, rowHash: rowHashOf(base) };
@@ -635,34 +660,60 @@ export function appendPaperLedger(existing: string, recomputed: readonly PaperLe
 const pct = (x: number): string => `${(x * 100).toFixed(2)}%`;
 const usd = (x: number): string => `$${x.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-/** PRIVATE Markdown pick sheet (tickers, prices): write only to a local folder outside the repo, never to git or CI logs. */
+const mdCell = (v: string): string => v.replace(/[|\\`*_<>[\]]/gu, (c) => `\\${c}`);
+const signed = (n: number): string => (n > 0 ? `+${n}` : String(n));
+
+/**
+ * PRIVATE Markdown pick sheet (tickers, prices): written only to the private `--out-dir` outside the repo (0600), never to git,
+ * CI logs or artifacts. Header, assumptions, one action table (BUY / REBALANCE / SELL / STOP_EXIT / HOLD) and the ledger summary.
+ */
 export function formatPaperPickSheetMarkdown(sheet: PaperPickSheet, ledger: readonly PaperLedgerRowCore[]): string {
   assertPaperStamps(sheet, "pick-sheet");
   const last = ledger[ledger.length - 1];
+  const count = (a: PaperAction): number => sheet.picks.filter((p) => p.action === a).length;
+  const rank: Record<PaperAction, number> = { BUY: 0, REBALANCE: 1, SELL: 2, STOP_EXIT: 3, HOLD: 4 };
+  const picks = [...sheet.picks].sort((a, c) => rank[a.action] - rank[c.action] || c.targetWeight - a.targetWeight || (a.ticker < c.ticker ? -1 : 1));
+  const stopOuts = ledger.reduce((n, r) => n + r.stopExits, 0);
+  const costs = ledger.reduce((n, r) => n + r.costDollars, 0);
   const lines = [
-    `# PAPER / SHADOW pick sheet - ${sheet.date}`,
+    `# PAPER / SHADOW ONLY — NOT PROVEN — pick sheet for ${sheet.date}`,
     "",
-    `> ${sheet.note}`,
+    `> **Do not trade these with real money.** ${sheet.note}`,
     "",
-    `- mode: ${sheet.mode}; paperOnly: ${sheet.paperOnly}; proven: ${sheet.proven}; liveReady: ${sheet.liveReady}; sealedHoldoutCleared: ${sheet.sealedHoldoutCleared}; delistedCoverage: ${sheet.delistedCoverage}; survivorshipDisclosure: ${sheet.survivorshipDisclosure}`,
-    `- strategy: ${sheet.strategyHash}${sheet.frozenSeq876 ? " (frozen seq 876)" : ""}; inception ${sheet.inceptionDate}; paper capital ${usd(sheet.capital)}`,
-    `- equity at decision bar ${sheet.decisionBar}: ${usd(sheet.equityAtDecision)} (cash ${pct(sheet.cashWeightAtDecision)}); rebalance day: ${sheet.rebalanceDay ? (sheet.rebalanceApplied ? "yes (applied)" : "yes (skipped: below min delta)") : "no"}${sheet.riskOff ? "; RISK-OFF" : ""}`,
-    `- engine: ${sheet.engine.costBpsPerSide} bps/side, ${sheet.engine.executionDelayBars}-bar delay, ${sheet.engine.untradedClosePenaltyBps} bps untraded-close penalty`,
-    ...(last ? [`- ledger through ${last.date}: equity ${usd(last.equity)}, cumulative ${pct(last.cumulativeReturn)} vs EW ${pct(last.cumulativeEwReturn)} (excess ${pct(last.cumulativeExcessReturn)}), max drawdown ${pct(last.maxDrawdown)}`] : []),
+    "| | |",
+    "|---|---|",
+    `| Session | ${sheet.date} (decision bar ${sheet.decisionBar}, fills at bar ${sheet.decisionBar + sheet.engine.executionDelayBars}) |`,
+    `| Strategy hash | \`${sheet.strategyHash}\`${sheet.frozenSeq876 ? " (frozen seq 876)" : ""} |`,
+    `| Paper capital | ${usd(sheet.capital)} (inception ${sheet.inceptionDate}) |`,
+    `| Paper equity at decision | ${usd(sheet.equityAtDecision)} (cash ${pct(sheet.cashWeightAtDecision)}) |`,
+    `| Rebalance day | ${sheet.rebalanceDay ? (sheet.rebalanceApplied ? "yes (applied)" : "yes (skipped: below the min L1 change)") : "no (holds, stops only)"}${sheet.riskOff ? " — RISK-OFF" : ""} |`,
+    `| Actions | BUY ${count("BUY")} · REBALANCE ${count("REBALANCE")} · SELL ${count("SELL")} · STOP_EXIT ${count("STOP_EXIT")} · HOLD ${count("HOLD")} |`,
+    `| Stamps | mode ${sheet.mode}; paperOnly ${sheet.paperOnly}; proven ${sheet.proven}; liveReady ${sheet.liveReady}; sealedHoldoutCleared ${sheet.sealedHoldoutCleared}; delistedCoverage ${sheet.delistedCoverage}; survivorshipDisclosure ${sheet.survivorshipDisclosure} |`,
     "",
-    "## Rules",
+    "## Assumptions",
+    `- Execution delay: ${sheet.engine.executionDelayBars} ten-minute bars after the decision bar; costs ${sheet.engine.costBpsPerSide} bps per side; untraded-close / universe-drop penalty ${sheet.engine.untradedClosePenaltyBps} bps.`,
+    "- Shares are whole shares at the decision-bar close (the research engine itself trades fractional value).",
     `- Entry: ${sheet.rules.entry}`,
     `- Exit: ${sheet.rules.exit}`,
     `- Sizing: ${sheet.rules.sizing}`,
-    `- Costs: ${sheet.rules.costs}`,
     "",
-    "## Picks",
-    "| Action | Ticker | Security id | Score | Rank | Weight now -> target | Notional target | Shares now -> target | Ref price | Stop | Delay | Cost bps |",
-    "|---|---|---|---:|---:|---|---:|---|---:|---|---:|---:|",
-    ...sheet.picks.map(
+    "## Actions",
+    "| Action | Ticker | Weight now → target | Shares now → target (trade) | Ref price | Stop price (pct) | Score (rank) | Cost bps |",
+    "|---|---|---|---|---:|---|---|---:|",
+    ...picks.map(
       (p) =>
-        `| ${p.action} | ${p.ticker} | ${p.securityId} | ${p.signalScore === null ? "-" : p.signalScore.toFixed(3)} | ${p.signalRank ?? "-"} | ${pct(p.currentWeight)} -> ${pct(p.targetWeight)} | ${usd(p.targetNotional)} | ${p.currentShares} -> ${p.targetShares} | ${p.referencePrice.toFixed(2)} | ${p.stopPrice === null ? "-" : `${p.stopPrice.toFixed(2)} (${pct(p.stopPct!)})`} | ${p.executionDelayBars} (bar ${p.fillBar}) | ${p.expectedCostBps} |`,
+        `| **${p.action}** | ${mdCell(p.ticker)} | ${pct(p.currentWeight)} → ${pct(p.targetWeight)} | ${p.currentShares} → ${p.targetShares} (${signed(p.tradeShares)}) | ${p.referencePrice.toFixed(2)} | ${p.stopPrice === null ? "—" : `${p.stopPrice.toFixed(2)} (${pct(p.stopPct!)})`} | ${p.signalScore === null ? "—" : `${p.signalScore.toFixed(3)} (#${p.signalRank})`} | ${p.expectedCostBps} |`,
     ),
+    ...(picks.length ? [] : ["| — | (no positions) | | | | | | |"]),
+    "",
+    "## Paper ledger",
+    ...(last
+      ? [
+          "| Sessions | Through | Equity | Cumulative | Equal-weight | Excess | Max drawdown | Stop-outs | Costs |",
+          "|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+          `| ${ledger.length} | ${last.date} | ${usd(last.equity)} | ${pct(last.cumulativeReturn)} | ${pct(last.cumulativeEwReturn)} | ${pct(last.cumulativeExcessReturn)} | ${pct(last.maxDrawdown)} | ${stopOuts} | ${usd(costs)} |`,
+        ]
+      : ["No completed paper session yet (inception day)."]),
     "",
   ];
   return lines.join("\n");
@@ -675,7 +726,7 @@ export function formatPaperSummaryLines(summary: PaperAggregateSummary): string[
   return [
     `paper-picker: ${summary.mode} paperOnly=${summary.paperOnly} proven=${summary.proven} liveReady=${summary.liveReady} sealedHoldoutCleared=${summary.sealedHoldoutCleared} delistedCoverage=${summary.delistedCoverage}`,
     `paper-picker: date=${summary.date} strategy=${summary.strategyHash.slice(0, 12)} rebalanceDay=${summary.rebalanceDay} applied=${summary.rebalanceApplied} riskOff=${summary.riskOff}`,
-    `paper-picker: buy=${c.buy} sell=${c.sell} hold=${c.hold} stopExit=${c.stopExit} namesAfter=${summary.nameCountAfter} gross=${summary.grossTargetWeight} turnover=${summary.expectedTurnover}`,
+    `paper-picker: buy=${c.buy} rebalance=${c.rebalance} sell=${c.sell} hold=${c.hold} stopExit=${c.stopExit} namesAfter=${summary.nameCountAfter} gross=${summary.grossTargetWeight} turnover=${summary.expectedTurnover}`,
     `paper-picker: ledgerSessions=${summary.ledgerSessions} equityMultiple=${summary.equityMultiple}`,
   ];
 }

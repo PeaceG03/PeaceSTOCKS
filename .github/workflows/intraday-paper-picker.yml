@@ -1,0 +1,139 @@
+name: Intraday paper picker (PAPER / SHADOW ONLY, manual)
+# Manual-only daily PAPER / SHADOW pick for the frozen seq 876 multi-day strategy (docs/AUTORESEARCH_INTRADAY_DESIGN.md 8.11 / 8.12).
+# workflow_dispatch ONLY (no schedule, no push / PR trigger), main only, contents: read. It syncs ONLY the paper inputs from R2
+# (read-only GET / LIST), plans the last completed session <= the as-of date (open current-month 10-minute daily objects included),
+# and keeps the PRIVATE pick sheet (tickers, prices, shares) inside the runner temp folder: it is never printed, never committed and
+# never uploaded. Stdout is aggregate-only; the only artifact is the aggregate summary + the aggregate hash-chained ledger, each
+# re-checked (stamps + aggregate-only) before upload. Not proven, not live-ready, no broker, no orders.
+on:
+  workflow_dispatch:
+    inputs:
+      as_of_date:
+        description: "As-of date YYYY-MM-DD (plans the last completed session on or before it; must be after 2026-11-20)"
+        required: true
+        default: ""
+      inception_date:
+        description: "Paper inception session YYYY-MM-DD (needs >= 396 warmup bars of paper sessions before it)"
+        required: true
+        default: ""
+      tenmin_source:
+        description: "10-minute source for lookback days <= 2026-11-20: full or top500"
+        required: true
+        default: "full"
+        type: choice
+        options:
+          - full
+          - top500
+permissions:
+  contents: read
+concurrency:
+  group: intraday-paper-picker
+  cancel-in-progress: false
+jobs:
+  intraday-paper-picker:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Validate inputs (dates and source only)
+        env:
+          AS_OF_DATE: ${{ inputs.as_of_date }}
+          INCEPTION_DATE: ${{ inputs.inception_date }}
+          TENMIN_SOURCE: ${{ inputs.tenmin_source }}
+        run: |
+          set -euo pipefail
+          for v in "$AS_OF_DATE" "$INCEPTION_DATE"; do
+            if ! [[ "$v" =~ ^20[0-9]{2}-[01][0-9]-[0-3][0-9]$ ]]; then echo "::error::dates must be YYYY-MM-DD"; exit 1; fi
+          done
+          if [ "$TENMIN_SOURCE" != "full" ] && [ "$TENMIN_SOURCE" != "top500" ]; then echo "::error::tenmin_source must be full or top500"; exit 1; fi
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Restore pinned zstd 1.5.7
+        id: zstd-cache
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zstd-1.5.7
+          key: zstd-1.5.7-eb33e51f49a15e02-${{ runner.os }}-ubuntu-24.04
+      - name: Build pinned zstd 1.5.7
+        if: ${{ steps.zstd-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+          echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-1.5.7.tar.gz" | sha256sum -c -
+          tar xzf zstd-1.5.7.tar.gz
+          make -C zstd-1.5.7 -j"$(nproc)" zstd-release
+          install -D -m 0755 zstd-1.5.7/programs/zstd ~/.local/zstd-1.5.7/bin/zstd
+      - name: Use pinned zstd 1.5.7
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ~/.local/zstd-1.5.7/bin/zstd --version | grep -F ' v1.5.7,'
+          echo "$HOME/.local/zstd-1.5.7/bin" >> "$GITHUB_PATH"
+      - name: Required read-only R2 secrets present (names only)
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          missing=0
+          for name in PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY; do
+            if [ -z "${!name}" ]; then echo "::error::missing secret: $name"; missing=1; fi
+          done
+          exit "$missing"
+      - name: Sync ONLY the paper inputs from R2 (read-only)
+        env:
+          AS_OF_DATE: ${{ inputs.as_of_date }}
+          TENMIN_SOURCE: ${{ inputs.tenmin_source }}
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/trim-step-env.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \
+            pnpm -s exec tsx src/autoresearch-intraday/paper-picker-cli.ts sync --date "$AS_OF_DATE" --data-dir "$RUNNER_TEMP/intraday-paper-data" --tenmin-source "$TENMIN_SOURCE"
+      - name: Run the PAPER / SHADOW picker (private sheet stays in the runner temp folder; aggregate stdout)
+        env:
+          AS_OF_DATE: ${{ inputs.as_of_date }}
+          INCEPTION_DATE: ${{ inputs.inception_date }}
+          TENMIN_SOURCE: ${{ inputs.tenmin_source }}
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-intraday/paper-picker-cli.ts run \
+            --date "$AS_OF_DATE" \
+            --inception "$INCEPTION_DATE" \
+            --data-dir "$RUNNER_TEMP/intraday-paper-data" \
+            --out-dir "$RUNNER_TEMP/intraday-paper-private" \
+            --tenmin-source "$TENMIN_SOURCE"
+      - name: Aggregate-only + honesty-stamp artifact check
+        run: |
+          set -euo pipefail
+          mkdir -p intraday-paper-picker-report
+          cp "$RUNNER_TEMP"/intraday-paper-private/summary-*.json intraday-paper-picker-report/
+          cp "$RUNNER_TEMP/intraday-paper-private/paper-ledger.jsonl" intraday-paper-picker-report/
+          for f in intraday-paper-picker-report/summary-*.json; do
+            pnpm -s exec tsx src/autoresearch-intraday/paper-picker-cli.ts check-summary --file "$f"
+          done
+          pnpm -s exec tsx src/autoresearch-intraday/paper-picker-cli.ts check-ledger --ledger intraday-paper-picker-report/paper-ledger.jsonl
+          pnpm -s exec tsx src/autoresearch-artifact-check.ts intraday-paper-picker-report/summary-*.json intraday-paper-picker-report/paper-ledger.jsonl
+          if ls intraday-paper-picker-report | grep -q 'pick-sheet'; then echo "::error::private pick sheet in the artifact folder"; exit 1; fi
+      - name: Upload aggregate paper summary + ledger
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: intraday-paper-picker-aggregate
+          path: intraday-paper-picker-report/
+          if-no-files-found: error
+          retention-days: 30

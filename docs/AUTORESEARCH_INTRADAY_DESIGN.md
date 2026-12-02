@@ -436,7 +436,7 @@ only together with its expected hash, fail closed on an invalid spec or a mismat
   inputs only (20 trailing daily sessions for the PIT universe, 20 prior sessions of 10-minute volume for vol z) may precede it; no
   return of a dev or holdout session is ever simulated or scored. Inception needs ≥ 396 warmup bars of paper sessions before it
   (≈ 11 full sessions), so the first possible inception is roughly mid-December 2026; until then the CLI refuses
-  (`insufficient-warmup`). The full-market 2026-11/12 Reply Dust range must also be sealed locally (`range-manifest-missing` otherwise).
+  (`insufficient-warmup`). Open (unsealed) current-month data is supported since 8.12.
 - **Plan for D** (decision bar 18): per name `BUY` / `SELL` / `HOLD` / `STOP_EXIT` (a stop scheduled on a completed close and not yet
   filled), ticker (security master `currentSymbol` via `universes[s].ids[k]`) and `securityId`, current → target weight, notional and
   whole shares at the decision-bar close (the engine trades fractional value), score and rank, stop price / pct (trailing: peak ×
@@ -450,9 +450,40 @@ only together with its expected hash, fail closed on an invalid spec or a mismat
   any live / broker / execute / proven / live-ready / holdout-cleared flag or option is refused first. The pick sheet (JSON + Markdown,
   mode 0600) is private and written only to `--out-dir` outside the repo; the summary and the ledger are aggregate-only (shared +
   holdout structure checks, plus a no-ticker / no-id scan) and stdout prints aggregate lines only.
-- **No workflow.** Nothing in `.github/workflows` runs it (pinned by a test); there is no network, R2 or broker code path in these modules.
+- **Workflow.** Since 8.12 only the manual `intraday-paper-picker.yml` runs it; there is no broker or write path in these modules.
 
 ```
 pnpm autoresearch:intraday-paper-picker run --date <D> --inception <D0> --data-dir <synced root outside repo> --out-dir <private dir outside repo> [--capital 100000] [--spec-file s.json --expected-strategy-hash <sha256>] [--ledger <file>]
 pnpm autoresearch:intraday-paper-picker check-ledger --ledger <file>
 ```
+
+### 8.12 Paper picker hardening + daily usability (`paper-fs.ts`, `paper-md-data.ts`, `intraday-paper-picker.yml`)
+
+- **M1 real-path outside-repo check** (`assertOutsideRepoReal`): realpath of the deepest existing ancestor of the target and of the
+  repo root, the missing segments joined back, then `relative(repoReal, targetReal)` must be `..` or start with `../`. A symlink
+  into the repo (`lnk/newa/newb`), a child literally named `..privateX`, and a dangling symlink on the path are refused. Used for
+  `--data-dir`, `--out-dir`, `--ledger` and the sync destination. The shared `assertOutsideRepo` (protected `src/autoresearch/`) is unchanged.
+- **M2 permissions**: `--out-dir` (and a newly created ledger folder) is created 0700 and explicitly `chmod 0700` (beats umask 022);
+  pick sheets (JSON + Markdown), summary and ledger all end 0600.
+- **M3 atomic writes**: every file goes to `<path>.tmp.<pid>.<random>` (exclusive create 0600, fsync, chmod 0600) and is renamed
+  into place; the ledger is written last. A crash leaves the previous ledger byte-identical (never a `partial-last-line`).
+- **Strict `--capital`**: `^\d+(?:\.\d+)?$`, finite, > 0, ≤ 1e9 (no hex, exponent, sign, NaN, Infinity, empty).
+- **Session contiguity** (read-only `us-calendar.ts`): the first ledger row is the inception session, each later row the next NYSE
+  session (`nextTradingSession`); a skipped trading day is refused on append and flagged by the verifier. The dataset must be
+  contiguous NYSE sessions too.
+- **`REBALANCE`**: a held name whose paper share count changes; `HOLD` is a held name with unchanged shares.
+- **Open current-month data**: per day, (1) `--tenmin-source top500` and day ≤ 2026-11-20 → the sealed targeted pull under
+  `intraday-holdout-top500/` (lookback only); (2) the sealed full-market range when its manifest exists; (3) otherwise the open
+  range's per-session `tenmin-daily` objects through the checksummed daily index, every page verified like a sealed range. A paper
+  session is used only when COMPLETED (sealed range, or daily index with the done-day stamp); the dataset ends at the last
+  completed session ≤ D of the unbroken prefix, and `run --date D` plans that session. Nothing after it is read (pinned by a
+  prefix test). Multi-day history-chain fetches of a not-yet-sealed range that no daily index references are NOT read (no
+  verifiable locator before the seal).
+- **Markdown sheet**: `PAPER / SHADOW ONLY — NOT PROVEN` header, session, strategy hash, capital, equity, stamps, assumptions
+  (3-bar delay, 15 bps, 50 bps), one action table grouped BUY / REBALANCE / SELL / STOP_EXIT / HOLD (ticker, weight and shares now →
+  target, reference and stop price, score, cost) and the ledger summary (equity, cumulative vs EW, excess, max drawdown, stop-outs, costs).
+- **Workflow** `intraday-paper-picker.yml`: `workflow_dispatch` only (health.yml stays the only scheduled workflow), main only,
+  `contents: read`, environment `site`, read-only R2 keys, inputs only via `env:` (zero `${{ }}` in `run:` bodies). It syncs only the
+  paper inputs (`sync`), runs the picker with the private out-dir in `$RUNNER_TEMP` (never uploaded or printed), then copies only the
+  summary + ledger to the artifact folder, re-checks them (`check-summary`, `check-ledger`, `autoresearch-artifact-check.ts`) and
+  uploads them. The runner ledger is ephemeral (recomputed from inception each run).
