@@ -8,6 +8,9 @@ name: Delisted survivorship pull (manual, dry run by default)
 # overwrite, and every PUT in a dry run). Resumable: sealed manifests are skipped, stored pages are verified and reused. 12.5 s
 # request spacing, pauses while any scanner / intraday-holdout-top500-pull / bars-only-catchup run is active (shared Massive key),
 # clean stop at the time budget. dry_run defaults to true (zero Massive requests, zero PUTs); a real pull needs dry_run=false.
+# plan_lookback_years: the Massive plan's history ("2" = Basic, default; "5" = Starter). Listings / ranges before the plan floor
+# (today - years + 2 days) are not requested and stay honestly PARTIAL. A 403 is classified (credential = abort; plan window /
+# per-ticker = gap; 10 consecutive plan-window 403s stop the run with exit 1).
 # No schedule, no chain, no dispatch, no alerts, no ledger, aggregate-only logs (no tickers, security ids, prices or URLs).
 on:
   workflow_dispatch:
@@ -17,6 +20,14 @@ on:
         required: false
         default: true
         type: boolean
+      plan_lookback_years:
+        description: "Massive plan history in years: 2 (Basic) or 5 (Starter)."
+        required: false
+        default: "2"
+        type: choice
+        options:
+          - "2"
+          - "5"
 permissions:
   contents: read
 concurrency:
@@ -68,6 +79,7 @@ jobs:
       - name: Delisted survivorship pull into delisted-survivorship/ (aggregate-only logs)
         env:
           DRY_RUN: ${{ inputs.dry_run }}
+          DELISTED_PLAN_LOOKBACK_YEARS: ${{ inputs.plan_lookback_years }}
           MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
           PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
           PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}

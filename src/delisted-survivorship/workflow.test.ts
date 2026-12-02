@@ -22,7 +22,8 @@ test("delisted-survivorship-pull.yml: manual only, dry_run defaults to true, mai
   assertDispatchOnly(FILE, yml);
   assert.doesNotMatch(code, /\bschedule:|\bcron:|pull_request|\n {2}push:|workflow_run|repository_dispatch/u);
   const on = workflowTriggers(yml);
-  assert.deepEqual([...on.matchAll(/^ {6}([a-z0-9_]+):/gmu)].map((m) => m[1]), ["dry_run"]);
+  assert.deepEqual([...on.matchAll(/^ {6}([a-z0-9_]+):/gmu)].map((m) => m[1]), ["dry_run", "plan_lookback_years"]);
+  assert.match(on, /\n {6}plan_lookback_years:\n {8}description: [^\n]+\n {8}required: false\n {8}default: "2"\n {8}type: choice\n {8}options:\n {10}- "2"\n {10}- "5"\n/u, "Basic by default; only 2 or 5");
   assert.match(on, /\n {6}dry_run:\n {8}description: [^\n]+\n {8}required: false\n {8}default: true\n {8}type: boolean\n/u, "safe by default");
   assert.match(yml, /\npermissions:\n {2}contents: read\nconcurrency:\n {2}group: delisted-survivorship-pull\n {2}cancel-in-progress: false\n/u);
   const jobs = workflowJobs(yml);
@@ -50,7 +51,8 @@ test("delisted-survivorship-pull.yml: zero ${{ }} in run: bodies; dry run unless
   assert.match(pull, /MODE="dry-run"\n {10}if \[ "\$DRY_RUN" = "false" \]; then MODE="run"; fi\n/u);
   assert.match(pull, /pnpm -s exec tsx src\/delisted-survivorship\/pull\.ts "\$MODE"$/mu);
   assert.equal([...code.matchAll(/pnpm -s exec tsx /gu)].length, 1, "one command: the guarded pull");
-  assert.equal([...code.matchAll(/\$\{\{ inputs\./gu)].length, 1);
+  assert.match(pull, /DELISTED_PLAN_LOOKBACK_YEARS: \$\{\{ inputs\.plan_lookback_years \}\}/u);
+  assert.equal([...code.matchAll(/\$\{\{ inputs\./gu)].length, 2);
   assert.doesNotMatch(code, /gh workflow run|git push|git commit|wrangler|scanner\.yml|ledger|NET_RERUN_DISPATCH_TOKEN|upload-artifact|permanent\/|intraday-holdout-top500|holdout-cli|tenmin-history|gap-refill|--live|--alerts|--publish|UNSEAL/u, "no chain, no dispatch, no other writer, no holdout");
 });
 

@@ -10,6 +10,9 @@
  *   GET /stocks/v1/dividends                          dividends (ticker=)
  * Every reply body is kept byte-for-byte (extended hours, vw, n, exact volumes, request_id, delisted_utc ... nothing is dropped);
  * recorded request strings never carry the apiKey; errors carry a class + HTTP status only (no ticker, no URL, no body).
+ * A 403 is classified from its body (read here, never kept): `MASSIVE_HTTP_403:CREDENTIAL_REJECTED` (fatal, like 401),
+ * `MASSIVE_HTTP_403:PLAN_WINDOW` (the plan's history window) or `MASSIVE_HTTP_403:NOT_AUTHORIZED` (anything else, e.g. a per-ticker
+ * entitlement), followed by `:requestId=<[A-Za-z0-9._-]{1,64} | none>`.
  * The 10-minute range method returns the same `TenMinuteRangeReply` pages as `MassiveMarketProvider.getTenMinuteRangeReplies`
  * (same path, same params, same 8-page cap), so the shared range writer stores them unchanged.
  */
@@ -20,6 +23,43 @@ export const DELISTED_PAGE_CAP = 8;
 export const DELISTED_CATALOG_PAGE_CAP = 400;
 export const DELISTED_TICKER_PAGE_LIMIT = 1000;
 const DEFAULT_BASE_URL = "https://api.massive.com";
+
+export const MASSIVE_403_CLASSES = ["CREDENTIAL_REJECTED", "PLAN_WINDOW", "NOT_AUTHORIZED"] as const;
+export type Massive403Class = (typeof MASSIVE_403_CLASSES)[number];
+const CREDENTIAL_403 = /(?:invalid|unknown|disabled|revoked|expired|missing|bad)[\s_-]*(?:api[\s_-]*)?key|api[\s_-]*key[\s_-]*(?:is[\s_-]*)?(?:invalid|unknown|disabled|revoked|expired|not[\s_-]*(?:valid|found|recogni[sz]ed))|credential|authenticat/iu;
+const PLAN_WINDOW_403 = /timeframe|plan|upgrade|entitle|historical|2 years|not_authorized.*timeframe/iu;
+
+/** Pure: classify a Massive 403 body (credential rejection first, then plan window, else per-request authorization). */
+export function classifyMassive403(body: string): Massive403Class {
+  if (CREDENTIAL_403.test(body)) return "CREDENTIAL_REJECTED";
+  if (PLAN_WINDOW_403.test(body)) return "PLAN_WINDOW";
+  return "NOT_AUTHORIZED";
+}
+
+/** `[A-Za-z0-9._-]{1,64}` or "none": never anything else from a provider reply. */
+export function sanitizeRequestId(v: unknown): string {
+  return typeof v === "string" && /^[A-Za-z0-9._-]{1,64}$/u.test(v) ? v : "none";
+}
+
+/** Request id from the x-request-id / request-id header, else the JSON body's request_id (sanitized). */
+export function massiveRequestIdOf(headers: Headers, body: string): string {
+  for (const h of ["x-request-id", "request-id"]) {
+    const v = headers.get(h);
+    if (v !== null) return sanitizeRequestId(v);
+  }
+  try {
+    const j = JSON.parse(body) as { request_id?: unknown };
+    return sanitizeRequestId(j && typeof j === "object" ? j.request_id : undefined);
+  } catch {
+    return "none";
+  }
+}
+
+/** Parses `MASSIVE_HTTP_403:<CLASS>:requestId=<id>` (undefined for anything else). */
+export function massive403Of(e: unknown): { cls: Massive403Class; requestId: string } | undefined {
+  const m = /^MASSIVE_HTTP_403:(CREDENTIAL_REJECTED|PLAN_WINDOW|NOT_AUTHORIZED):requestId=([A-Za-z0-9._-]{1,64})$/u.exec(String((e as Error)?.message ?? e));
+  return m ? { cls: m[1] as Massive403Class, requestId: m[2]! } : undefined;
+}
 
 export type DelistedEndpoint = "tickers-inactive" | "daily-aggs" | "tenmin-aggs" | "splits" | "dividends";
 
@@ -172,7 +212,8 @@ export class DelistedMassiveClient {
         const nextUrl = this.sanitizeNext(record.next_url, request);
         return { body, request, fetchedAt: this.now(), endpoint, ...(nextUrl ? { nextUrl } : {}) };
       }
-      await res.text().catch(() => "");
+      const errBody = (await res.text().catch(() => "")).slice(0, 8192);
+      if (res.status === 403) throw new Error(`MASSIVE_HTTP_403:${classifyMassive403(errBody)}:requestId=${massiveRequestIdOf(res.headers, errBody)}`);
       if ((res.status === 429 || res.status >= 500) && attempt < 3) {
         await this.sleep(this.backoffMs * attempt);
         continue;
