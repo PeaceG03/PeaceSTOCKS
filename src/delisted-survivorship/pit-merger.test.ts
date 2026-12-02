@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { LiquidityRow } from "../autoresearch-intraday/data";
-import { assertDelistingHaircutBps, DEFAULT_DELISTING_HAIRCUT_BPS, delistingExitPrice, listedAsOf, mergedPitUniverse, settleTerminalPositions, terminalSessionOf, type PitListing } from "./pit-merger";
+import { DEFAULT_VANISHED_RECOVERY_BPS, assertPreHoldoutSession, assertDelistingHaircutBps, DEFAULT_DELISTING_HAIRCUT_BPS, delistingExitPrice, listedAsOf, mergedPitUniverse, settleTerminalPositions, terminalSessionOf, type PitListing } from "./pit-merger";
 
 // 30 weekday sessions in Jan-Feb 2025 (synthetic calendar; the merger takes the session list as given)
 const SESSIONS: string[] = [];
@@ -99,4 +99,72 @@ test("delisting liquidation: default 30% haircut, a missing price is a total los
   assert.equal(s.totalLosses, 1);
   assert.deepEqual(s.remaining, [{ securityId: "secA", units: 3, lastTradedPrice: 20 }]);
   assert.equal(s.liquidated + s.remaining.length, 3, "every position is either settled or kept");
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// R6: holdout guard, held-name terminal exits, vanished-name settlement
+// ---------------------------------------------------------------------------------------------------------------
+
+test("R6 holdout guard: the merger refuses every session date >= 2026-08-27 and accepts the last dev date", () => {
+  for (const d of ["2026-08-27", "2026-08-28", "2026-11-20", "2027-01-04"]) {
+    assert.throws(() => assertPreHoldoutSession(d), /holdout-session/u, d);
+    assert.throws(() => mergedPitUniverse({ sessionDate: d, sessions: SESSIONS, active, delisted, rowsBySession: rows(), n: 3 }), /holdout-session/u, d);
+  }
+  assert.equal(assertPreHoldoutSession("2026-08-26"), "2026-08-26");
+  assert.throws(() => assertPreHoldoutSession("2026-8-26"), /session-date/u);
+});
+
+test("R6 held names: terminal exit is flagged for a HELD name that dropped out of the top-N on its terminal day (not only picked ids)", () => {
+  // n = 2: secD (terminal on D) ranks 4th and is NOT picked
+  const u = mergedPitUniverse({ sessionDate: D, sessions: SESSIONS, active, delisted, rowsBySession: rows(), n: 2, held: ["secD", "secA", "secX"] });
+  assert.deepEqual(u.ids, ["secA", "secB"]);
+  assert.deepEqual(u.terminalIds, [], "not picked -> not in the picked terminal list");
+  assert.deepEqual(u.heldTerminalIds, ["secD"], "but a held terminal name is always flagged");
+  assert.deepEqual(u.heldOverdueIds, []);
+  // not held -> not flagged; held list never changes the ranking
+  const none = mergedPitUniverse({ sessionDate: D, sessions: SESSIONS, active, delisted, rowsBySession: rows(), n: 2 });
+  assert.deepEqual(none.heldTerminalIds, []);
+  assert.deepEqual(none.ids, u.ids);
+  // flagged even when there is not enough history to rank at all
+  const early = mergedPitUniverse({ sessionDate: SESSIONS[10]!, sessions: SESSIONS, active: [], delisted: [{ securityId: "secD", listedFrom: "2019-01-02", delistedAt: SESSIONS[10]! }], rowsBySession: rows(), n: 2, held: ["secD"] });
+  assert.equal(early.insufficientHistory, true);
+  assert.deepEqual(early.heldTerminalIds, ["secD"]);
+  // the settlement books it at the haircut price (not dropped, not carried)
+  const s = settleTerminalPositions([{ securityId: "secD", units: 10, lastTradedPrice: 10 }, { securityId: "secA", units: 1, lastTradedPrice: 10 }], new Set(u.heldTerminalIds));
+  assert.equal(s.proceeds, 70);
+  assert.deepEqual(s.remaining.map((p) => p.securityId), ["secA"]);
+});
+
+test("R6 vanished names: an overdue held name with no bar on/after its terminal session is a total loss (configurable); one that traded through is a normal haircut", () => {
+  const noE = rows();
+  for (const s of SESSIONS) if (s >= SESSIONS[20]!) noE.set(s, noE.get(s)!.filter((r) => r.securityId !== "secE"));
+  const vanished = mergedPitUniverse({ sessionDate: D, sessions: SESSIONS, active, delisted, rowsBySession: noE, n: 10, held: ["secE", "secA"] });
+  assert.deepEqual(vanished.heldOverdueIds, ["secE"]);
+  assert.deepEqual(vanished.heldVanishedIds, ["secE"]);
+  assert.ok(!vanished.ids.includes("secE"));
+  const pos = [{ securityId: "secE", units: 100, lastTradedPrice: 10 }, { securityId: "secA", units: 2, lastTradedPrice: 10 }];
+  const settle = new Set([...vanished.heldTerminalIds, ...vanished.heldOverdueIds]);
+  const total = settleTerminalPositions(pos, settle, DEFAULT_DELISTING_HAIRCUT_BPS, { vanishedIds: new Set(vanished.heldVanishedIds) });
+  assert.equal(DEFAULT_VANISHED_RECOVERY_BPS, 0);
+  assert.equal(total.liquidated, 1);
+  assert.equal(total.vanished, 1);
+  assert.equal(total.proceeds, 0);
+  assert.equal(total.haircutLoss, 1000);
+  assert.deepEqual(total.remaining.map((p) => p.securityId), ["secA"]);
+  // configurable recovery; vanishedIds alone is enough to settle (never silently kept)
+  const partial = settleTerminalPositions(pos, new Set(), DEFAULT_DELISTING_HAIRCUT_BPS, { vanishedIds: new Set(["secE"]), vanishedRecoveryBps: 1000 });
+  assert.equal(partial.proceeds, 100);
+  assert.equal(partial.liquidated, 1);
+  assert.throws(() => settleTerminalPositions(pos, new Set(), 3000, { vanishedRecoveryBps: 10_001 }), /vanished-recovery-bps/u);
+  // a name that DID trade on its terminal session (rows() has every id every session) is overdue but not vanished -> haircut
+  const traded = mergedPitUniverse({ sessionDate: D, sessions: SESSIONS, active, delisted, rowsBySession: rows(), n: 10, held: ["secE"] });
+  assert.deepEqual(traded.heldOverdueIds, ["secE"]);
+  assert.deepEqual(traded.heldVanishedIds, []);
+  assert.equal(settleTerminalPositions(pos.slice(0, 1), new Set(traded.heldOverdueIds)).proceeds, 700);
+  // a relisted security (still listed on D through another listing) is neither terminal nor overdue
+  const relisted = mergedPitUniverse({ sessionDate: D, sessions: SESSIONS, active: [...active, { securityId: "secE", listedFrom: SESSIONS[22]! }], delisted, rowsBySession: rows(), n: 10, held: ["secE"] });
+  assert.deepEqual([relisted.heldOverdueIds, relisted.heldTerminalIds, relisted.heldVanishedIds], [[], [], []]);
+  // a held name delisted AFTER D is untouched
+  const later = mergedPitUniverse({ sessionDate: D, sessions: SESSIONS, active, delisted, rowsBySession: rows(), n: 10, held: ["secC"] });
+  assert.deepEqual([later.heldOverdueIds, later.heldTerminalIds], [[], []]);
 });

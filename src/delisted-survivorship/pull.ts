@@ -35,7 +35,7 @@ import {
   ACTIONS_MANIFEST_SCHEMA,
   CATALOG_MANIFEST_SCHEMA,
   DAILY_MANIFEST_SCHEMA,
-  evaluateDelistedCoverage,
+  evaluateDelistedCoverageVerified,
   loadDelistedCoverageState,
   type ActionsManifest,
   type CatalogManifest,
@@ -145,17 +145,22 @@ export function createDelistedActiveRunCheck(o: { env: NodeJS.ProcessEnv; fetchI
     for (const file of DELISTED_PAUSE_WORKFLOWS) {
       let body: { workflow_runs?: ScannerRunLike[] };
       try {
-        const res = await (o.fetchImpl ?? fetch)(`${api}/repos/${repo}/actions/workflows/${file}/runs?per_page=30`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } });
+        const res = await (o.fetchImpl ?? fetch)(`${api}/repos/${repo}/actions/workflows/${file}/runs?per_page=30`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" }, redirect: "error" });
         if (!res.ok) {
           clearAt = undefined;
           return `${ACTIVE_RUN_CHECK_FAILED}:http-${res.status}`;
         }
         body = (await res.json()) as { workflow_runs?: ScannerRunLike[] };
+        // a reply without a workflow_runs array (e.g. {}) is NOT "0 active runs": fail closed
+        if (!body || !Array.isArray(body.workflow_runs)) {
+          clearAt = undefined;
+          return `${ACTIVE_RUN_CHECK_FAILED}:bad-response`;
+        }
       } catch {
         clearAt = undefined;
         return `${ACTIVE_RUN_CHECK_FAILED}:fetch`;
       }
-      const reason = pickDelistedPauseRun(file, body.workflow_runs ?? [], Number(o.env.GITHUB_RUN_ID));
+      const reason = pickDelistedPauseRun(file, body.workflow_runs!, Number(o.env.GITHUB_RUN_ID));
       if (reason) {
         clearAt = undefined;
         return reason;
@@ -329,7 +334,7 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
   const finish = async (): Promise<DelistedPullReport> => {
     deps.client.beforeRequest = undefined;
     const state = await loadDelistedCoverageState(store, DELISTED_PULL_WINDOW, ranges);
-    const coverage = evaluateDelistedCoverage(DELISTED_PULL_WINDOW, state, ranges);
+    const coverage = await evaluateDelistedCoverageVerified(store, DELISTED_PULL_WINDOW, state, ranges);
     const result: DelistedPullResult = dry ? "dry" : fatal ? "fatal" : stopReason === "BUDGET" ? "budget" : stopReason ? "stopped" : "complete";
     log(`catalog: sealed=${rep.catalog.sealed} alreadySealed=${rep.catalog.alreadySealed} pages=${rep.catalog.pages} listings=${rep.catalog.listings}`);
     log(`daily: required=${rep.daily.required} alreadySealed=${rep.daily.alreadySealed} sealed=${rep.daily.sealed} gaps=${rep.daily.gaps} pending=${rep.daily.pending}`);
@@ -362,6 +367,12 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
   let catalog = await readDelistedManifest<CatalogManifest>(store, catalogManifestKey(), CATALOG_MANIFEST_SCHEMA);
   if (catalog) {
     rep.catalog = { sealed: true, alreadySealed: true, pages: catalog.pages.length, listings: catalog.listings.length };
+    if (catalog.listings.length === 0 || planDelistedDaily(catalog.listings).length === 0) {
+      fatal = !dry;
+      stopReason = "CATALOG_EMPTY";
+      log("refuse: the sealed catalog has 0 listings or 0 required listings (nothing is fetched)");
+      return finish();
+    }
   } else if (dry) {
     rep.catalog.pages = (await store.list(`${catalogManifestKey().replace(/manifest\.json$/u, "")}pages/`)).length;
     log("dry: catalog unsealed (later phases are planned once it is sealed)");
@@ -372,13 +383,22 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
       const parsed = bodies.map((b, i) => parseCatalogPage(b, i + 1));
       const skipped = { active: 0, notUsStocks: 0, type: 0, noDelistedDate: 0 };
       for (const p of parsed) for (const k of Object.keys(skipped) as Array<keyof typeof skipped>) skipped[k] += p.skipped[k];
+      const listings = mergeCatalogListings(parsed);
+      // never seal an immutable catalog with 0 listings or 0 required listings (an empty / wrong reply would freeze a false catalog)
+      if (listings.length === 0 || planDelistedDaily(listings).length === 0) {
+        fatal = true;
+        stopReason = "CATALOG_EMPTY";
+        rep.catalog.pages = pages.length;
+        log(`refuse: catalog not sealed (listings=${listings.length} required=${planDelistedDaily(listings).length}); stored pages are kept`);
+        return finish();
+      }
       catalog = await writeDelistedManifest(store, catalogManifestKey(), {
         schemaVersion: CATALOG_MANIFEST_SCHEMA,
         provider: "massive-stocks",
         pages,
         results: parsed.reduce((a, p) => a + p.results, 0),
         skipped,
-        listings: mergeCatalogListings(parsed),
+        listings,
         sealedAt: now(),
       } as Omit<CatalogManifest, "checksum">) as CatalogManifest;
       rep.catalog = { sealed: true, alreadySealed: false, pages: pages.length, listings: catalog.listings.length };
