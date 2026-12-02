@@ -1,0 +1,90 @@
+# Delisted-stock survivorship coverage (`src/delisted-survivorship/`, `delisted-survivorship-pull.yml`)
+
+Every intraday report so far is stamped `delistedCoverage: "MISSING"`: the universe and the bars come from names that are listed
+today, so securities that were delisted during the window are absent (survivorship bias). This module set closes that gap honestly:
+it ingests the delisted names into a separate R2 prefix, merges them into a point-in-time universe without lookahead, books a
+delisting exit instead of letting a name vanish at 0%, and reports coverage with a status that can only reach `VERIFIED_WINDOW`
+when 100% of the required units are sealed with zero gaps. Coverage never implies `PROVEN`: every report stamps `proven: false`.
+
+Nothing here touches `src/pit-universe.ts`, any of the 25 dev cache-key files, any ledger, or any existing workflow (the warm dev
+cache key is unchanged). The engine (`md-simulator`) is NOT wired to the merger in this change; that is a separate, approved step.
+
+## Massive and Dust rules
+
+- Endpoints (allowlist in `massive-delisted.ts`, checked before every request, including a provider `next_url`):
+  `/v3/reference/tickers` (first page `market=stocks&locale=us&active=false`, then the cursor only), `/v2/aggs/ticker/{T}/range/1/day/...`
+  (daily bars, `adjusted=false`), `/v2/aggs/ticker/{T}/range/10/minute/...` (10-minute bars, `adjusted=false`), `/stocks/v1/splits` and
+  `/stocks/v1/dividends` (`ticker=`). Everything else is refused (`DELISTED_MASSIVE_ENDPOINT_REFUSED`).
+- Every reply is stored byte-for-byte (extended hours, `vw`, `n`, exact volumes, `request_id`, `delisted_utc`, every ticker-list
+  field): Reply Dust v1 (zstd 19 + the pinned dictionary, raw zstd-19 fallback only when the dictionary transform does not round-trip),
+  verified by decode before and after the PUT, written only with pinned zstd 1.5.7. Requests are recorded without the apiKey.
+- Massive's ticker list gives no delisting reason; listings carry `delistingReason: "NOT_PROVIDED_BY_TICKER_LIST"` (the raw record is
+  in the stored page). Identity follows the security master: `securityId("massive-stocks", share_class_figi ?? composite_figi ??
+  ticker, STOCK|ETF)`; a listing (`lst_...`) is one (securityId, ticker, delisted_utc), so a reused ticker stays separate.
+
+## R2 layout and write guard
+
+```
+delisted-survivorship/catalog/v1/pages/page-00001.rdust     inactive ticker list pages
+delisted-survivorship/catalog/v1/manifest.json              sealed catalog (listings), written last
+delisted-survivorship/daily/<listingId>/page-001.rdust      daily aggregate pages
+delisted-survivorship/daily/<listingId>/manifest.json       sealed (span, sessions, pages), written last
+delisted-survivorship/actions/<listingId>/{splits,dividends}/page-001.rdust
+delisted-survivorship/actions/<listingId>/manifest.json
+delisted-survivorship/tenmin/ranges/<from>_<to>/...         10-minute range pages + sealed manifest (the existing range writer)
+```
+
+`delistedWriteGuard` (on the physical client) refuses any PUT outside `delisted-survivorship/` (also `..`, `//`, `\`, a leading `/`,
+any character outside `[A-Za-z0-9._/-]`), any overwrite, and every PUT in a dry run. Its errors start with `R2_` so every writer,
+including the shared 10-minute range writer, aborts the run instead of recording a per-security gap. The 10-minute writer speaks
+canonical `permanent/tenmin-reply-dust/<from>_<to>/` keys; `delistedTenMinStore` re-roots exactly the window's ranges and refuses
+anything else, so nothing is ever written to `permanent/`, `intraday-holdout-top500/` or a full-market prefix.
+
+## Pull (`pull.ts`)
+
+Development window only: 2024-11-25..2025-12-31 (daily lookback from 2024-10-11). Every request date is checked `< 2026-08-27`; the
+sealed holdout window is never requested. Phases, each resumable / idempotent (sealed manifests skipped, stored pages verified and
+reused, only the missing tail of a page chain fetched, manifests written last):
+
+1. catalog (all inactive pages) -> required listings = CS / ETF delisted on or after 2024-11-25 and listed on or before 2025-12-31;
+2. daily bars per listing over `[max(2024-10-11, listDate), min(delistedAt, 2025-12-31)]`;
+3. splits + dividends per listing;
+4. the window's two-month 10-minute ranges, one span per listing per range = [first, last] stored daily session inside it, only once
+   every required listing's daily bars are sealed (a gap or pending listing blocks the phase rather than freezing an incomplete plan).
+
+One 12.5 s pacer for every request; before each request the time budget (default 5 h 15 min) and an active-run check: the pull
+pauses while any `scanner.yml` (non-idle), `intraday-holdout-top500-pull.yml` or `bars-only-catchup.yml` run is queued / running
+(shared Massive key); a failed check stops the run (fail closed). Errors: credentials / 401 / 403 / 429-after-retries / R2 / Reply
+Dust / endpoint refusals abort; five consecutive network / 5xx stop (`MASSIVE_OUTAGE`); anything else (e.g. a 404) is a counted gap
+that is retried by the next dispatch. A real pull runs only on GitHub Actions. Logs: counts, PASS/FAIL, error classes only.
+
+## PIT merger (`pit-merger.ts`)
+
+As of session D a security is listed when a listing has `listedFrom <= D` and `delistedAt >= D` (active names: no delisting date).
+Among listed securities the top-n by dollar volume over the 20 daily sessions strictly before D is chosen with the production
+`selectPitTopLiquid` (which refuses any trailing session >= D). Rows on/after D and the exact later delisting date cannot change
+the pick (perturbation-tested). `terminalIds` are picked delisted names whose terminal session (last session on/before the delisting
+date) is D: accounting for the simulator, never a ranking input. `settleTerminalPositions` books the exit at the last traded price
+minus a haircut (default 3000 bps = 30%, the conventional performance-delisting return; 0 needs an explicit ack; a missing price is
+a total loss), so a delisted name never silently vanishes at 0% loss.
+
+## Coverage (`coverage.ts`)
+
+`evaluateDelistedCoverage([from, to], state, ranges)` (state from `loadDelistedCoverageState`, GET / LIST only, checksums verified):
+
+| status | when |
+| --- | --- |
+| `MISSING` | no sealed catalog, or 0% of the window's required units covered |
+| `PARTIAL` | any listing without sealed daily bars covering its in-window span or sealed corporate actions, any required range absent / unsealed / `gaps > 0`, or a listing that traded in a range but is absent from its manifest |
+| `VERIFIED_WINDOW` | 100%: all of the above sealed with `gaps === 0` (a range in which no required listing traded is vacuously covered) |
+
+Every report: `proven: false`, `survivorshipDisclosure: true`, aggregate-only counts and reason codes. The existing
+`delistedCoverage: "MISSING"` stamps in caches, reports and ledgers are unchanged by this change.
+
+## Workflow
+
+`delisted-survivorship-pull.yml`: `workflow_dispatch` only, `dry_run` boolean defaulting to `true` (zero Massive requests, zero PUTs;
+a real pull needs `dry_run=false` exactly), main only, `scanner-data` environment, top-level `contents: read` + job `actions: read`
+(active-run pause), concurrency `delisted-survivorship-pull`, `timeout-minutes: 330`, pinned zstd 1.5.7, inputs only through `env:`
+(zero `${{ }}` in `run:` bodies). No schedule, chain, dispatch, alerts, artifact or ledger. It was NOT dispatched by the PR that
+added it.

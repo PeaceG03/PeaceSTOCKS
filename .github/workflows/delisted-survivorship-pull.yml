@@ -1,0 +1,81 @@
+name: Delisted survivorship pull (manual, dry run by default)
+# Manual-only delisted-stock survivorship pull (docs/DELISTED_SURVIVORSHIP.md). Development window only
+# (2024-11-25..2025-12-31, daily lookback from 2024-10-11; never a date >= 2026-08-27). Phases: the inactive ticker list
+# (/v3/reference/tickers active=false), then per required delisted listing its daily bars, splits and dividends, then the window's
+# 10-minute ranges through the existing range writer. Only Massive's ticker list, daily bars, 10-minute bars, splits and dividends
+# endpoints (an allowlist refuses anything else before a request). Every reply is stored byte-for-byte as Reply Dust (pinned zstd
+# 1.5.7, level 19, the pinned dictionary) ONLY under delisted-survivorship/ (a hard write guard refuses every other key, every
+# overwrite, and every PUT in a dry run). Resumable: sealed manifests are skipped, stored pages are verified and reused. 12.5 s
+# request spacing, pauses while any scanner / intraday-holdout-top500-pull / bars-only-catchup run is active (shared Massive key),
+# clean stop at the time budget. dry_run defaults to true (zero Massive requests, zero PUTs); a real pull needs dry_run=false.
+# No schedule, no chain, no dispatch, no alerts, no ledger, aggregate-only logs (no tickers, security ids, prices or URLs).
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Plan only (no Massive requests, no R2 writes). Set false for a real pull."
+        required: false
+        default: true
+        type: boolean
+permissions:
+  contents: read
+concurrency:
+  group: delisted-survivorship-pull
+  cancel-in-progress: false
+jobs:
+  pull:
+    environment: scanner-data
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SCANNER_MANUAL_ONLY: "true"
+      SCANNER_AUTO_CHAIN: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Restore pinned zstd 1.5.7
+        id: zstd-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zstd-1.5.7
+          key: zstd-1.5.7-eb33e51f49a15e02-${{ runner.os }}-ubuntu-24.04
+      - name: Build pinned zstd 1.5.7
+        if: ${{ steps.zstd-cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+          echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-1.5.7.tar.gz" | sha256sum -c -
+          tar xzf zstd-1.5.7.tar.gz
+          make -C zstd-1.5.7 -j"$(nproc)" zstd-release > /dev/null
+          install -D -m 0755 zstd-1.5.7/programs/zstd ~/.local/zstd-1.5.7/bin/zstd
+      - name: Use pinned zstd 1.5.7
+        run: |
+          set -euo pipefail
+          ~/.local/zstd-1.5.7/bin/zstd --version | grep -F ' v1.5.7,'
+          echo "$HOME/.local/zstd-1.5.7/bin" >> "$GITHUB_PATH"
+      - name: Delisted survivorship pull into delisted-survivorship/ (aggregate-only logs)
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_SECRET_ACCESS_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          MODE="dry-run"
+          if [ "$DRY_RUN" = "false" ]; then MODE="run"; fi
+          pnpm -s exec tsx src/delisted-survivorship/pull.ts "$MODE"
