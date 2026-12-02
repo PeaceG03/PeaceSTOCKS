@@ -5,6 +5,11 @@ same-day strategies on the sealed **10-minute** Reply Dust development ranges wi
 execution model. It is exploratory: a KEEP is a hypothesis for prospective forward paper-tracking only,
 never evidence of an edge, and never `PROVEN`.
 
+> **Update (multi-day engine, spec v2).** The default `run` engine is now `multi-day-v2` (section 8):
+> positions may be held across sessions (overnight) with low-turnover levers, a 12-seed catalog and an
+> anti-lock-in search. The v1 flat-by-close engine described in sections 2-4 is unchanged and still
+> available as `--engine flat-v1`. The judge, its thresholds and the ledger rules are unchanged.
+
 Code: `src/autoresearch-intraday/` (constants, spec, columnar, evaluator, judge, mutator, ledger, loop, data),
 `src/autoresearch-intraday-cli.ts`, `src/autoresearch-intraday-ledger-check.ts`, ledger
 `autoresearch-intraday-ledger/`, workflow `.github/workflows/autoresearch-intraday.yml`.
@@ -138,3 +143,121 @@ Delisted names are missing from the 10-minute ranges (coverage `MISSING`), so re
 bias toward names that still trade. Fills are modeled at bar opens with a flat cost; no queue, spread or
 impact model beyond `costBpsPerSide`. In-loop development sessions are reused across trials; the deflated
 Sharpe and Holm accounting discount, but do not remove, that search bias.
+
+## 8. Multi-day engine (spec v2, `holding: "multi_day"`)
+
+**Why.** A same-day strategy pays 15 bps per side on a ~20-60 bp edge, every day. Holding names for days and
+rebalancing weekly cuts turnover by an order of magnitude. The v2 engine mirrors the crypto engine's
+architecture (holdings / cash, pending orders, B1 stop preservation, M1 risk-off bypass, hysteresis, min-hold,
+rebalance gating, multi-seed anti-lock-in search) on stock sessions. The explicit spec field
+`holding: "multi_day"` (and `version: 2`) separates it from v1; v1 specs keep validating, hashing and evaluating
+exactly as before. v1 and v2 trials may share one ledger (validation and hashing dispatch on `spec.version`).
+
+### 8.1 Cache v3: anonymous cross-session links (+ split factors)
+
+Slots stay anonymous per session (k-th point-in-time liquidity rank). Cache v3 (`INTRADAY_CACHE_VERSION = 3`)
+adds two arrays and still stores **no security IDs or tickers**:
+
+- `prevSlot[s * slots + k]`: the slot of the *same name* in session `s - 1`, or `-1` (not in the previous
+  universe, first session, or a broken split record). Built from the builder's `slotOf` map.
+- `prevPriceFactor[s * slots + k]`: product of split factors effective in `(date[s-1], date[s]]`
+  (`volumeSplitDivisor`, the same split semantics as the volume z-score: a 2-for-1 is `0.5`; multiply the old
+  price by it). A missing / `NaN` / `<= 0` factor breaks the link (counted in the aggregate
+  `brokenSplitLinks`), so a position is exited instead of being carried with a mis-scaled price.
+- **Dividends are NOT adjusted.** Bars are split-adjusted only; an ex-dividend drop reads as a small loss on a
+  carried position (disclosed, conservative for long books; it also biases benchmark returns equally for linked
+  names). Delisted coverage stays `MISSING` and survivorship is disclosed.
+
+### 8.2 Execution (no lookahead, across the night)
+
+Global bar timeline: session `s` bar `b` is global bar `sessStart[s] + b`; the overnight is just the step from a
+session's last bar to the next session's bar 0. Per bar: session-boundary remap along `prevSlot` -> gap mark to
+the open -> fills at `open(g)` (pending stops first, then sells, then buys scaled to cash; every fill pays
+`costBpsPerSide` on its notional) -> intrabar mark to the close -> stops on the **completed** close -> decision.
+
+- A decision at bar `t` fills at `t + executionDelayBars` counted in **global** bars, so a late decision on a
+  half day fills at the *next session's* first open. The delay **floor stays 3 bars** (default 3; max 12);
+  it is not lowered for multi-day.
+- **Gap-through-stop:** a stop triggered on a completed close is scheduled for `g + delay` and filled at the
+  next *executable* open (carried over untraded bars), never at the stale stop price.
+- **B1:** a pending stop lives in its own set and is never cancelled or overwritten by a rebalance (`pend = next`
+  skips names with a pending stop); a stopped name is blocked from re-entry in that session.
+- **Universe drop:** a held name with no successor in the next session exits at its last mark minus cost and
+  the 50 bps penalty (counted in `untradedCloseExits` / `universeDropExits`).
+- **End of window (fold):** everything is sold at the last bar's open (untraded: cost + 50 bps penalty);
+  no position, order or stop leaks into the next fold. A decision whose fill bar is not strictly before the
+  window's last bar is never taken.
+- Returns are close-to-close per session (overnight included). The benchmark is the equal-weight
+  close-to-close return of linked names (also overnight-inclusive, gross), so overnight drift is not credited
+  as alpha.
+
+### 8.3 Low-turnover levers (all bounded, all in the spec)
+
+`schedule.rebalanceEverySessions` {1,2,3,5,10}; `selection.rankHysteresis` {0,2,5,10} (held names stay while
+ranked `< topK + hysteresis`); `schedule.minHoldSessions` {0,1,2,3,5,10} (fresh entries are protected - a
+risk-off regime overrides the protection); `schedule.minRebalanceDelta` [0, 0.4] (skip a rebalance whose L1
+weight change is below the threshold). **M1:** a risk-off or all-cash target always bypasses
+`minRebalanceDelta`. `weighting`: `equal` or `inverse_vol`, `maxSingleWeight` in [0.04, 0.20] with the cap rule
+`topK * maxSingleWeight >= 1 - 1e-12` (no cash hiding). `decisionBar` {3,6,12,18}. Stops: none / fixed /
+trailing, 2-20%, on completed closes.
+
+### 8.4 Features, 391-bar lookback and embargo
+
+Cross-session features follow each name's chain on the global bar timeline with **bar-indexed rolling windows**
+(each value at global bar `g` reads only bars `g - h .. g`): `mom_1d/5d/10d`, `vol_10d`, `vol_adj_mom_10d`,
+`resid_mom_5d/10d` (OLS beta vs the equal-weight market, clamped [-3, 3]), `atr_pullback_1d`, `breakout_10d`,
+`vol_compress_1d_10d`, `dvol_surge_1d_10d`; regime: `mkt_trend_5d/10d`, `mkt_dd_10d`, `breadth_5d`. Windows need
+>= 80% valid bars; variances are clamped at 0 and `sd <= 1e-12` is `NaN`, never `Inf`; ratios are clamped.
+**`NaN` means ineligible for ranking and risk-off for regime filters (fail closed).** The maximum lookback is
+**391 bars** (390-bar return window). Folds are 5 contiguous segments; each fold starts at the first session
+at least `embargoBars = 391 + executionDelayBars + 2` bars after its segment start (396 at delay 3) and is
+simulated independently from cash. Causality is pinned by a test: mutating any bar (or link) after `T` leaves
+every feature, regime value and breadth at `<= T` bit-identical.
+
+### 8.5 Seeds and the anti-lock-in search
+
+`md-seeds.ts` ships **12 seed templates** (momentum, volatility-adjusted momentum, residual momentum,
+short-term reversal, ATR pullback, breakout + dollar volume, volatility-compression breakout, breadth-gated
+trend, low-vol defensive, pullback mean-reversion with a stop, residual reversal, dollar-volume momentum). Each
+is a mutation **family**. All seeds are evaluated first (catalog order): `seed` at `trialSeq 0`,
+`seed_restart` at `trialSeq > 0` (the ledger check enforces both, plus `parentStrategyHash` is `null` iff the op
+is a seed marker, and a parent must be an earlier trial of the same spec version).
+
+**Anti-lock-in rule (`md-search.ts`).** Family = root seed template (follow parents to the root). Mutation
+trial `m` (0-based count of v2 mutation trials): if `m % 4 === 0` it is a **global slot** - parent =
+the champion (latest `EXPLORATORY_KEEP`; KEEP-only) or, when none, `bestExploratory`; otherwise a **family
+slot** - families ordered by fewest mutation trials (ties: catalog order), each offering its leader and up to 7
+more elites. Candidates are tried in order (single op, then a genuine compound). Effect: 3 of 4 mutation trials
+rotate over the least-explored family, so no family exceeds about `1/4 + 3/(4F)` of the budget (~31% with 12
+families) while the best strategy is still exploited. The unit test simulates 300 trials with a strongly
+improving family and asserts every family stays <= 40% (a champion-only control exceeds 60%).
+`bestExploratory` = floors-clearing (invested >= 0.80, active >= 0.80) first, then `excessEwSharpe`, then
+earliest; it is for parent selection and reporting only. **The champion stays `EXPLORATORY_KEEP`-only** and
+statuses stay `EXPLORATORY_*` (never `PROVEN`).
+
+### 8.6 Metrics mapping, the judge and what is deliberately unchanged
+
+The multi-day evaluator fills the unchanged `IntradayMetrics`, so every judge threshold is unchanged (mean
+invested >= 0.80, active sessions >= 0.80, trades >= 100, untraded-close exit rate <= 5%, drawdown <= 15% and
+<= 1.25 x the benchmark's, KEEP margin 0.02; DSR and Holm inputs unchanged). Extra aggregate fields live under
+`devMetrics.multiDay` (rebalances, skipped rebalances, risk-off decisions, stop exits, universe-drop exits,
+overnight carries, annualised turnover, embargo bars, max lookback).
+
+- `activeSessions` = sessions whose mean invested weight is > 5%; `meanInvestedWeight` is measured from each
+  fold's first fill opportunity; `totalTrades` = entries.
+- **`excessSpy* = null`** for multi-day: the cached SPY series is open -> close and would be a mismatched
+  benchmark for a close-to-close strategy. The equal-weight linked-name benchmark is the only one used.
+- Held-out stays unevaluated (`heldOutEvaluated: false`), delisted coverage `MISSING`, survivorship disclosed,
+  every artifact and ledger line aggregate-only (no tickers, prices, per-symbol PnL or trade lists).
+
+### 8.7 Cache key (`autoresearch-intraday-v3-...`)
+
+The `actions/cache` key is `autoresearch-intraday-v3-<synced data manifest sha256>-<hashFiles(exact builder files)>`
+(no `restore-keys`). The manifest sha already covers the data and `INTRADAY_CACHE_VERSION`; the hashed files are
+only the code that shapes the cached OHLCV bytes (`constants.ts`, `columnar.ts`, `data.ts` and the modules the
+builder imports at runtime: split, PIT universe, Massive bar decoding, Reply Dust, session calendar, range
+manifests, scanner's SPY resolver and their direct helpers). A test pins the list and fails if the builders gain
+a runtime import that is not hashed. The previous key hashed every `src/**/*.ts`, so any feature / mutator /
+search / judge PR (and the crypto PRs) went cold; with the narrowed key those PRs hit the warm cache. Bump the
+`v3` prefix together with `INTRADAY_CACHE_VERSION`. The first dispatch after this change builds the v3 cache
+(~14 minutes); later runs reuse it.

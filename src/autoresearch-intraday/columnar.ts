@@ -4,8 +4,14 @@
  *
  * - Slots are anonymous per session: slot k of session s is the k-th name of that session's strictly
  *   point-in-time liquidity ranking (trailing 20-session daily dollar volume from sessions <= D-1).
- *   The engine is flat by the close, so no identity is needed across sessions; the store holds NO
- *   security IDs or tickers (it does hold bar prices, so it lives outside the repo and is never uploaded).
+ *   The store holds NO security IDs or tickers (it does hold bar prices, so it lives outside the repo and
+ *   is never uploaded). The only cross-session identity is the anonymous link (cache v3):
+ *   `prevSlot[s * slots + k]` = the slot of the SAME name in session s - 1 (-1 when it was not in s - 1's
+ *   universe, or for s = 0), and `prevPriceFactor[s * slots + k]` = the product of split factors effective in
+ *   (date[s - 1], date[s]] (multiply a session s - 1 price by it to put it on session s's share basis; NaN
+ *   when a split record is unusable, which breaks the link). Prices are split-adjusted ONLY: cash dividends are NOT
+ *   adjusted (disclosed; an ex-dividend drop reads as a small loss on a carried position). The flat-by-close v1 engine ignores both; the
+ *   multi-day engine (`md-*.ts`) carries positions and cross-session features along them.
  * - `valid` is 1 only for a `VALID_TRADED` bar; `NO_TRADE` / `HALTED` / `PROVIDER_MISSING` / bars past a
  *   half-day close are 0 with NaN prices (NO_TRADE keeps volume 0).
  * - `volZ` (vol_z_interval_20d) is precomputed by the builder from SPLIT-ADJUSTED interval volumes of
@@ -60,6 +66,10 @@ export interface IntradayColumnar extends IntradayColumnarMeta {
   volZ: Float64Array;
   /** Daily SPY open -> close per session (NaN when missing); optional secondary benchmark. */
   spySession: Float64Array;
+  /** Slot of the same name in session s - 1 (-1 = no link), per s * slots + k. */
+  prevSlot: Int32Array;
+  /** Split factor product effective in (date[s - 1], date[s]] for the link (NaN = unusable), per s * slots + k. */
+  prevPriceFactor: Float64Array;
 }
 
 export const cell = (slots: number, s: number, b: number, k: number): number => (s * MAX_BARS + b) * slots + k;
@@ -93,6 +103,8 @@ export function allocateIntradayColumnar(dates: readonly string[], slots: number
     valid: new Uint8Array(n),
     volZ: nan(),
     spySession: new Float64Array(S).fill(Number.NaN),
+    prevSlot: new Int32Array(S * slots).fill(-1),
+    prevPriceFactor: new Float64Array(S * slots).fill(Number.NaN),
   };
 }
 
@@ -118,10 +130,20 @@ export function assertIntradayColumnar(data: IntradayColumnar): IntradayColumnar
   const n = data.sessionCount * MAX_BARS * data.slots;
   for (const name of ["open", "high", "low", "close", "vwap", "volume", "volZ"] as const) if (data[name].length !== n) bad(`length:${name}`);
   if (data.valid.length !== n || data.slotFilled.length !== data.sessionCount * data.slots || data.spySession.length !== data.sessionCount) bad("length");
+  if (!(data.prevSlot instanceof Int32Array) || data.prevSlot.length !== data.sessionCount * data.slots) bad("length:prevSlot");
+  if (!(data.prevPriceFactor instanceof Float64Array) || data.prevPriceFactor.length !== data.sessionCount * data.slots) bad("length:prevPriceFactor");
+  for (let s = 0; s < data.sessionCount; s += 1)
+    for (let k = 0; k < data.slots; k += 1) {
+      const p = data.prevSlot[s * data.slots + k]!;
+      if (p === -1) continue;
+      // a link only points one session back, at a filled slot, from a filled slot, with a usable factor
+      if (s === 0 || p < 0 || p >= data.slots || !data.slotFilled[s * data.slots + k] || !data.slotFilled[(s - 1) * data.slots + p]) bad("prevSlot");
+      if (!(data.prevPriceFactor[s * data.slots + k]! > 0)) bad("prevPriceFactor");
+    }
   return data;
 }
 
-const ARRAYS = ["barCount", "slotFilled", "open", "high", "low", "close", "vwap", "volume", "valid", "volZ", "spySession"] as const;
+const ARRAYS = ["barCount", "slotFilled", "open", "high", "low", "close", "vwap", "volume", "valid", "volZ", "spySession", "prevSlot", "prevPriceFactor"] as const;
 type ArrayName = (typeof ARRAYS)[number];
 
 function metaOf(data: IntradayColumnar): IntradayColumnarMeta {
@@ -192,6 +214,8 @@ export function loadIntradayColumnar(dir: string, options: { expectedManifestSha
     valid: u8("valid"),
     volZ: f64("volZ"),
     spySession: f64("spySession"),
+    prevSlot: i32("prevSlot"),
+    prevPriceFactor: f64("prevPriceFactor"),
   });
 }
 
