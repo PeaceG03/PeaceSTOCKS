@@ -401,6 +401,13 @@ test("CLI: seeds / JSON array / trials.jsonl + --trial-seqs select candidates; f
     const rows = readFileSync(trials, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
     rows[2]!.strategyHash = "0".repeat(64);
     assert.throws(() => candidatesFromTrialsJsonl(rows.map((r) => JSON.stringify(r)).join("\n"), [2]), /trial-hash-mismatch:2/u);
+    // a missing / non-string / empty strategyHash fails closed (it is never silently skipped)
+    for (const missing of [undefined, null, 5, "", {}] as const) {
+      const row = { ...rows[2]! } as Record<string, unknown>;
+      if (missing === undefined) delete row.strategyHash;
+      else row.strategyHash = missing;
+      assert.throws(() => candidatesFromTrialsJsonl(JSON.stringify(row), [2]), /trial-hash-missing:2/u, String(missing));
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -22,7 +22,8 @@
     "scan:reliability": "tsx src/scan-reliability-cli.ts",
     "repair:backfill-asof": "tsx src/repair-backfill-asof.ts",
     "autoresearch": "tsx src/autoresearch-cli.ts",
-    "autoresearch:intraday-stress": "tsx src/autoresearch-intraday/stress-cli.ts"
+    "autoresearch:intraday-stress": "tsx src/autoresearch-intraday/stress-cli.ts",
+    "autoresearch:intraday-holdout": "tsx src/autoresearch-intraday/holdout-cli.ts"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

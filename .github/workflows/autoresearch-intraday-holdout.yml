@@ -1,0 +1,113 @@
+name: Intraday sealed holdout (ONE-SHOT, seq 876 only)
+# ONE-SHOT, manual-only sealed-holdout evaluation (docs/AUTORESEARCH_INTRADAY_DESIGN.md section 8.9) of the single frozen multi-day
+# (spec v2) candidate seq 876 (strategy hash 69e1950f3174b8964645c98bbdae341addd862191e0c3d26c417258ca905ba15, family low_vol_defensive,
+# dev run 46825599515) on the holdout window 2026-08-27..2026-11-20. workflow_dispatch ONLY (no schedule, no push/PR trigger), main only,
+# and only with the exact confirmation token. It syncs ONLY the holdout + warmup range from R2 (read-only GET/LIST), builds the holdout
+# columnar in memory from the downloaded data (never the dev cache; no cache restore or save at all), runs the real engine once with the
+# hard-pinned cost 15 bps/side, delay 3 bars, untraded-close penalty 50 bps, writes one aggregate-only report, never writes any ledger,
+# never pushes and never uploads anything but that report. The spec cannot be overridden: there is no spec input.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_unseal:
+        description: "Exact confirmation token to unseal the holdout for the single frozen candidate"
+        required: true
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: autoresearch-intraday-holdout
+  cancel-in-progress: false
+jobs:
+  autoresearch-intraday-holdout:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Validate the exact unseal confirmation token
+        env:
+          CONFIRM_UNSEAL: ${{ inputs.confirm_unseal }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM_UNSEAL" != "UNSEAL-SEQ876-69E1950F" ]; then echo "::error::confirm_unseal must be the exact unseal token for the single frozen candidate"; exit 1; fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Restore pinned zstd 1.5.7
+        id: zstd-cache
+        continue-on-error: true
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zstd-1.5.7
+          key: zstd-1.5.7-eb33e51f49a15e02-${{ runner.os }}-ubuntu-24.04
+      - name: Build pinned zstd 1.5.7
+        if: ${{ steps.zstd-cache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+          echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-1.5.7.tar.gz" | sha256sum -c -
+          tar xzf zstd-1.5.7.tar.gz
+          make -C zstd-1.5.7 -j"$(nproc)" zstd-release
+          install -D -m 0755 zstd-1.5.7/programs/zstd ~/.local/zstd-1.5.7/bin/zstd
+      - name: Use pinned zstd 1.5.7
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ~/.local/zstd-1.5.7/bin/zstd --version | grep -F ' v1.5.7,'
+          echo "$HOME/.local/zstd-1.5.7/bin" >> "$GITHUB_PATH"
+      - name: Required read-only R2 secrets present (names only)
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          missing=0
+          for name in PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY; do
+            if [ -z "${!name}" ]; then echo "::error::missing secret: $name"; missing=1; fi
+          done
+          exit "$missing"
+      - name: Sync ONLY the holdout and warmup data from R2 (read-only)
+        env:
+          CONFIRM_UNSEAL: ${{ inputs.confirm_unseal }}
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/trim-step-env.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \
+            pnpm -s exec tsx src/autoresearch-intraday/holdout-cli.ts sync --data-dir "$RUNNER_TEMP/intraday-holdout-data" --confirm-unseal "$CONFIRM_UNSEAL"
+      - name: Run the ONE-SHOT sealed holdout evaluation (aggregate-only report)
+        env:
+          CONFIRM_UNSEAL: ${{ inputs.confirm_unseal }}
+        run: |
+          set -euo pipefail
+          mkdir -p autoresearch-intraday-holdout-report
+          pnpm -s exec tsx src/autoresearch-intraday/holdout-cli.ts run \
+            --data-dir "$RUNNER_TEMP/intraday-holdout-data" \
+            --out autoresearch-intraday-holdout-report/holdout-seq876.json \
+            --confirm-unseal "$CONFIRM_UNSEAL"
+      - name: Aggregate-only + honesty-stamp artifact check
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-intraday/holdout-cli.ts check --file autoresearch-intraday-holdout-report/holdout-seq876.json
+      - name: Upload aggregate holdout report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoresearch-intraday-holdout-seq876
+          path: autoresearch-intraday-holdout-report/
+          if-no-files-found: error
+          retention-days: 90
