@@ -26,7 +26,10 @@ import {
   MIN_REBALANCE_DELTA_STEPS,
   RANK_HYSTERESIS_VALUES,
   REBALANCE_EVERY_BARS,
-  REGIME_THRESHOLD_ABS_MAX,
+  DD_REGIME_DEFAULT_THRESHOLD,
+  DD_REGIME_THRESHOLD_STEPS,
+  isDrawdownRegimeFeature,
+  regimeThresholdRange,
   STOP_MODES,
   STOP_PCT_MAX,
   STOP_PCT_MIN,
@@ -143,8 +146,21 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
       s.regimeFilter.enabled = !s.regimeFilter.enabled;
       break;
     case "adjust_regime":
-      if (rng() < 0.3) s.regimeFilter.feature = pick(rng, REGIME_FEATURES.filter((f) => f !== s.regimeFilter.feature));
-      else s.regimeFilter.threshold = step(rng, s.regimeFilter.threshold, 0.02, -REGIME_THRESHOLD_ABS_MAX, REGIME_THRESHOLD_ABS_MAX);
+      if (rng() < 0.3) {
+        const was = s.regimeFilter.feature;
+        s.regimeFilter.feature = pick(rng, REGIME_FEATURES.filter((f) => f !== was));
+        // The drawdown regime lives on a different (negative) threshold scale: reset it when crossing scales.
+        if (isDrawdownRegimeFeature(s.regimeFilter.feature) && !isDrawdownRegimeFeature(was)) s.regimeFilter.threshold = DD_REGIME_DEFAULT_THRESHOLD;
+        else if (!isDrawdownRegimeFeature(s.regimeFilter.feature) && isDrawdownRegimeFeature(was)) s.regimeFilter.threshold = 0;
+      } else if (isDrawdownRegimeFeature(s.regimeFilter.feature)) {
+        const steps: readonly number[] = DD_REGIME_THRESHOLD_STEPS;
+        let at = 0;
+        for (let i = 1; i < steps.length; i += 1) if (Math.abs(steps[i]! - s.regimeFilter.threshold) < Math.abs(steps[at]! - s.regimeFilter.threshold)) at = i;
+        s.regimeFilter.threshold = steps[clamp(at + (rng() < 0.5 ? -1 : 1), 0, steps.length - 1)]!;
+      } else {
+        const [lo, hi] = regimeThresholdRange(s.regimeFilter.feature);
+        s.regimeFilter.threshold = step(rng, s.regimeFilter.threshold, 0.02, lo, hi);
+      }
       break;
     case "adjust_stop":
       if (s.stop.mode === "none" || rng() < 0.3) s.stop.mode = pick(rng, STOP_MODES.filter((m) => m !== s.stop.mode));
@@ -174,23 +190,36 @@ export function proposeCryptoChild(parent: CryptoStrategySpec, rng: Rng, seen: R
   return undefined;
 }
 
-/** Two distinct eligible ops applied in sequence (both steps valid); label `compound:<opA>+<opB>`. */
-export function proposeCompoundChild(parent: CryptoStrategySpec, rng: Rng, seen: ReadonlySet<string>): { spec: CryptoStrategySpec; mutationOp: string } | undefined {
+/** A compound is genuine only when step 1 changed the parent, step 2 changed the intermediate, and the child is not the parent. */
+export const isGenuineCompound = (parentHash: string, midHash: string, childHash: string): boolean => midHash !== parentHash && childHash !== midHash && childHash !== parentHash;
+
+/**
+ * One attempt at a compound child: two distinct eligible ops applied in sequence, label `compound:<opA>+<opB>`.
+ * Every step must really change the strategy: a first step that is a no-op (`mid === parent`, e.g. a bound-clamped
+ * step) would mislabel a 1-step `<opB>` child as a compound, and a no-op second step (`child === mid`) a 1-step `<opA>`.
+ */
+export function attemptCompoundChild(parent: CryptoStrategySpec, rng: Rng): { spec: CryptoStrategySpec; mutationOp: string } | undefined {
   const parentHash = hashCryptoSpec(parent);
+  const first = pick(rng, eligibleOps(parent));
+  let mid: CryptoStrategySpec;
+  let child: CryptoStrategySpec;
+  let second: CryptoMutationOp;
+  try {
+    mid = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(parent, first, rng)));
+    second = pick(rng, eligibleOps(mid).filter((op) => op !== first));
+    child = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(mid, second, rng)));
+  } catch {
+    return undefined;
+  }
+  if (!isGenuineCompound(parentHash, hashCryptoSpec(mid), hashCryptoSpec(child))) return undefined;
+  return { spec: child, mutationOp: `compound:${first}+${second}` };
+}
+
+/** A valid, canonical, never-seen compound child of `parent`, or undefined when no attempt found one. */
+export function proposeCompoundChild(parent: CryptoStrategySpec, rng: Rng, seen: ReadonlySet<string>): { spec: CryptoStrategySpec; mutationOp: string } | undefined {
   for (let a = 0; a < MAX_COMPOUND_ATTEMPTS; a += 1) {
-    const first = pick(rng, eligibleOps(parent));
-    let mid: CryptoStrategySpec;
-    let child: CryptoStrategySpec;
-    let second: CryptoMutationOp;
-    try {
-      mid = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(parent, first, rng)));
-      second = pick(rng, eligibleOps(mid).filter((op) => op !== first));
-      child = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(mid, second, rng)));
-    } catch {
-      continue;
-    }
-    const h = hashCryptoSpec(child);
-    if (h !== parentHash && h !== hashCryptoSpec(mid) && !seen.has(h)) return { spec: child, mutationOp: `compound:${first}+${second}` };
+    const c = attemptCompoundChild(parent, rng);
+    if (c && !seen.has(hashCryptoSpec(c.spec))) return c;
   }
   return undefined;
 }

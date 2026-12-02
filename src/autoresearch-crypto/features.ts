@@ -13,7 +13,20 @@
  *   mom_{720,1440}h          slow (30d / 60d) momentum
  *   vol_adj_mom_{336,720}h   mom_h / (sd of 1-bar log returns over h x sqrt(h))  (return per unit realized vol)
  *   trend_sma_720h           close(t) / SMA_720h(close)(t) - 1
- * Regime features (benchmark only): btc_trend_{168,336,720,1440}h = close(t) / SMA_h(close)(t) - 1.
+ *   resid_mom_{168,720}h     pair mom_h - beta x BTC mom_h; beta = OLS slope of the pair's 1-bar log returns on
+ *                            BTC's over the trailing h hours (overlapping valid bars only, >= 80% coverage),
+ *                            clamped to [-3, 3]; beta 0 when BTC is flat (variance ~ 0)
+ *   vol_compress_24h_336h    ln(vol_336h / vol_24h), capped at 5 (about [-1.32, 5]; higher = recent vol compressed vs 14d)
+ *   breakout_336h            (close(t) - minLow) / (maxHigh - minLow) - 0.5 over the trailing 336h valid bars
+ *                            (in [-0.5, 0.5]; NaN when the range is 0)
+ *   atr_pullback_72h         (SMA_72h(close) - close(t)) / ATR_72h clamped to [-20, 20] (positive = below its mean);
+ *                            true range uses the previous close only when that bar is valid
+ *   dvol_surge_24h_168h      ln((D24 + 1) / (D168 + 1)), D24 = USD volume (close x volume) over the last 24h and
+ *                            D168 = the 168h mean scaled to 24h; floored at -5 (at most ln 7 = 1.95)
+ * Regime features (benchmark only): btc_trend_{168,336,720,1440}h = close(t) / SMA_h(close)(t) - 1, and
+ *   btc_dd_720h = close(t) / max(close over the trailing 720h valid bars) - 1, in [-1, 0] (risk-on when >= a
+ *   negative threshold, so a deep drawdown switches the strategy to cash; a missing value is risk-off).
+ * Every window is <= 1,440 hours, so the fold embargo (maxLookbackBars + delay) is unchanged.
  * Breadth (universe): breadth_720h = fraction of pairs with a finite mom_720h at t whose mom_720h > 0
  *   (NaN below 2 such pairs); reads only bars <= t of every pair.
  */
@@ -37,12 +50,34 @@ export const CRYPTO_FEATURES = [
   "vol_adj_mom_336h",
   "vol_adj_mom_720h",
   "trend_sma_720h",
+  "resid_mom_168h",
+  "resid_mom_720h",
+  "vol_compress_24h_336h",
+  "breakout_336h",
+  "atr_pullback_72h",
+  "dvol_surge_24h_168h",
 ] as const;
 export type CryptoFeature = (typeof CRYPTO_FEATURES)[number];
-export const REGIME_FEATURES = ["btc_trend_168h", "btc_trend_336h", "btc_trend_720h", "btc_trend_1440h"] as const;
+export const REGIME_FEATURES = ["btc_trend_168h", "btc_trend_336h", "btc_trend_720h", "btc_trend_1440h", "btc_dd_720h"] as const;
 export type RegimeFeature = (typeof REGIME_FEATURES)[number];
 export const MAX_LOOKBACK_HOURS = 1440;
 export const MIN_WINDOW_COVERAGE = 0.8;
+/** Longest window (hours) each feature added after v2 reads; all must stay <= MAX_LOOKBACK_HOURS. */
+export const NEW_FEATURE_LOOKBACK_HOURS = {
+  resid_mom_168h: 168,
+  resid_mom_720h: 720,
+  vol_compress_24h_336h: 336,
+  breakout_336h: 336,
+  atr_pullback_72h: 72,
+  dvol_surge_24h_168h: 168,
+  btc_dd_720h: 720,
+} as const;
+export const RESID_BETA_CLAMP = 3;
+export const BETA_MIN_BENCH_VARIANCE = 1e-12;
+export const VOL_COMPRESS_CLAMP = 5;
+export const ATR_PULLBACK_CLAMP = 20;
+export const DVOL_SURGE_CLAMP = 5;
+export const DVOL_EPS_USD = 1;
 
 export interface CryptoFeatureSet {
   /** values[feature][pairIndex][bar] */
@@ -168,6 +203,135 @@ export function breadthOf(moms: readonly Float64Array[], n: number): Float64Arra
   return out;
 }
 
+const clampTo = (x: number, c: number): number => Math.min(c, Math.max(-c, x));
+
+/**
+ * Residual momentum: mom_h(pair) - beta x mom_h(benchmark) with beta = cov(r_pair, r_bench) / var(r_bench) over the
+ * trailing h bars, computed on bars where BOTH 1-bar returns are finite (>= 80% overlap), clamped to [-3, 3].
+ * A flat benchmark window (variance ~ 0) gives beta 0 (the residual is the raw momentum).
+ */
+function residualMomentum(rp: Float64Array, rb: Float64Array, momPair: Float64Array, momBench: Float64Array, h: number): Float64Array {
+  const n = rp.length;
+  const xp = nanArr(n);
+  const xb = nanArr(n);
+  const xpb = nanArr(n);
+  const xbb = nanArr(n);
+  for (let t = 0; t < n; t += 1) {
+    if (Number.isFinite(rp[t]!) && Number.isFinite(rb[t]!)) {
+      xp[t] = rp[t]!;
+      xb[t] = rb[t]!;
+      xpb[t] = rp[t]! * rb[t]!;
+      xbb[t] = rb[t]! * rb[t]!;
+    }
+  }
+  const sp = rolling(xp, h);
+  const sb = rolling(xb, h);
+  const spb = rolling(xpb, h);
+  const sbb = rolling(xbb, h);
+  const out = nanArr(n);
+  const need = Math.max(2, Math.ceil(MIN_WINDOW_COVERAGE * h));
+  for (let t = h; t < n; t += 1) {
+    const c = sp.cnt[t]!;
+    if (c < need || !Number.isFinite(momPair[t]!) || !Number.isFinite(momBench[t]!)) continue;
+    const mp = sp.sum[t]! / c;
+    const mb = sb.sum[t]! / c;
+    const varB = (sbb.sum[t]! - c * mb * mb) / (c - 1);
+    const cov = (spb.sum[t]! - c * mp * mb) / (c - 1);
+    const beta = varB > BETA_MIN_BENCH_VARIANCE ? clampTo(cov / varB, RESID_BETA_CLAMP) : 0;
+    out[t] = momPair[t]! - beta * momBench[t]!;
+  }
+  return out;
+}
+
+/**
+ * ln(vol_long / vol_short), capped above at 5; NaN when either vol is missing or not positive. The 24h window sits
+ * inside the 336h one, so the ratio cannot fall below ~ -ln(sqrt(14)) = -1.32: only the upper cap can bind.
+ */
+export function volCompression(volShort: Float64Array, volLong: Float64Array): Float64Array {
+  const out = nanArr(volShort.length);
+  for (let t = 0; t < out.length; t += 1) if (volShort[t]! > 0 && volLong[t]! > 0) out[t] = Math.min(VOL_COMPRESS_CLAMP, Math.log(volLong[t]! / volShort[t]!));
+  return out;
+}
+
+/** Trailing min(low) / max(high) over the last h bars (valid bars only, >= 80% coverage), via monotonic deques. */
+function rollingRange(high: Float64Array, low: Float64Array, valid: Uint8Array, h: number): { lo: Float64Array; hi: Float64Array } {
+  const n = valid.length;
+  const lo = nanArr(n);
+  const hi = nanArr(n);
+  const minQ: number[] = [];
+  const maxQ: number[] = [];
+  let minHead = 0;
+  let maxHead = 0;
+  const prefix = new Int32Array(n + 1);
+  for (let t = 0; t < n; t += 1) prefix[t + 1] = prefix[t]! + (valid[t] ? 1 : 0);
+  const need = Math.max(1, Math.ceil(MIN_WINDOW_COVERAGE * h));
+  for (let t = 0; t < n; t += 1) {
+    if (valid[t]) {
+      while (minQ.length > minHead && low[minQ.at(-1)!]! >= low[t]!) minQ.pop();
+      minQ.push(t);
+      while (maxQ.length > maxHead && high[maxQ.at(-1)!]! <= high[t]!) maxQ.pop();
+      maxQ.push(t);
+    }
+    while (minQ.length > minHead && minQ[minHead]! <= t - h) minHead += 1;
+    while (maxQ.length > maxHead && maxQ[maxHead]! <= t - h) maxHead += 1;
+    if (t >= h - 1 && valid[t] && prefix[t + 1]! - prefix[t + 1 - h]! >= need && minQ.length > minHead && maxQ.length > maxHead) {
+      lo[t] = low[minQ[minHead]!]!;
+      hi[t] = high[maxQ[maxHead]!]!;
+    }
+  }
+  return { lo, hi };
+}
+
+function breakoutPosition(close: Float64Array, high: Float64Array, low: Float64Array, valid: Uint8Array, h: number): Float64Array {
+  const { lo, hi } = rollingRange(high, low, valid, h);
+  const out = nanArr(close.length);
+  for (let t = 0; t < out.length; t += 1) {
+    const range = hi[t]! - lo[t]!;
+    if (range > 0) out[t] = Math.min(0.5, Math.max(-0.5, (close[t]! - lo[t]!) / range - 0.5));
+  }
+  return out;
+}
+
+/** (SMA_h(close) - close) / ATR_h, clamped to [-20, 20]; true range uses the previous close only if that bar is valid. */
+function atrPullback(close: Float64Array, high: Float64Array, low: Float64Array, valid: Uint8Array, h: number): Float64Array {
+  const n = close.length;
+  const tr = nanArr(n);
+  for (let t = 0; t < n; t += 1) {
+    if (!valid[t]) continue;
+    let x = high[t]! - low[t]!;
+    if (t > 0 && valid[t - 1]) x = Math.max(x, Math.abs(high[t]! - close[t - 1]!), Math.abs(low[t]! - close[t - 1]!));
+    tr[t] = x;
+  }
+  const atr = rollingMean(tr, h, valid);
+  const sma = rollingMean(close.map((x, t) => (valid[t] ? x : Number.NaN)), h, valid);
+  const out = nanArr(n);
+  for (let t = 0; t < n; t += 1) if (valid[t] && atr[t]! > 0 && Number.isFinite(sma[t]!)) out[t] = clampTo((sma[t]! - close[t]!) / atr[t]!, ATR_PULLBACK_CLAMP);
+  return out;
+}
+
+/**
+ * ln((D_short + eps) / (D_long_per_short + eps)): USD volume of the last `short` bars vs the long-window mean scaled
+ * to the same length, floored at -5 (the short window is inside the long one, so the value cannot exceed ln(168/24) = 1.95).
+ */
+function dollarVolumeSurge(close: Float64Array, volume: Float64Array, valid: Uint8Array, short: number, long: number): Float64Array {
+  const dv = nanArr(close.length);
+  for (let t = 0; t < dv.length; t += 1) if (valid[t]) dv[t] = close[t]! * volume[t]!;
+  const ms = rollingMean(dv, short, valid);
+  const ml = rollingMean(dv, long, valid);
+  const out = nanArr(close.length);
+  for (let t = 0; t < out.length; t += 1)
+    if (Number.isFinite(ms[t]!) && Number.isFinite(ml[t]!)) out[t] = Math.max(-DVOL_SURGE_CLAMP, Math.log((ms[t]! * short + DVOL_EPS_USD) / (ml[t]! * short + DVOL_EPS_USD)));
+  return out;
+}
+
+/** close(t) / max(close over the last h valid bars) - 1 in [-1, 0]; needs >= 80% valid coverage and a valid bar t. */
+function drawdownFromMax(close: Float64Array, valid: Uint8Array, h: number): Float64Array {
+  const { hi } = rollingRange(close, close, valid, h);
+  const out = nanArr(close.length);
+  for (let t = 0; t < out.length; t += 1) if (Number.isFinite(hi[t]!) && hi[t]! > 0) out[t] = Math.min(0, close[t]! / hi[t]! - 1);
+  return out;
+}
+
 function trend(close: Float64Array, valid: Uint8Array, h: number): Float64Array {
   const c = close.map((x, t) => (valid[t] ? x : Number.NaN));
   const sma = rollingMean(c, h, valid);
@@ -182,8 +346,10 @@ export function computeCryptoFeatures(d: CryptoColumnar): CryptoFeatureSet {
   const bench = d.columns[d.benchmarkIndex]!;
   const benchMom24 = momentum(bench.close, bench.validMask, b(24));
   const benchMom168 = momentum(bench.close, bench.validMask, b(168));
+  const benchMom720 = momentum(bench.close, bench.validMask, b(720));
+  const benchR = logReturns(bench.close, bench.validMask);
   for (const col of d.columns) {
-    const { close, volume, validMask: v } = col;
+    const { close, high, low, volume, validMask: v } = col;
     const r = logReturns(close, v);
     const m24 = momentum(close, v, b(24));
     const m168 = momentum(close, v, b(168));
@@ -205,6 +371,12 @@ export function computeCryptoFeatures(d: CryptoColumnar): CryptoFeatureSet {
     values.vol_adj_mom_336h.push(volAdjMomentum(m336, rollingSd(r, b(336), v), b(336)));
     values.vol_adj_mom_720h.push(volAdjMomentum(m720, rollingSd(r, b(720), v), b(720)));
     values.trend_sma_720h.push(trend(close, v, b(720)));
+    values.resid_mom_168h.push(residualMomentum(r, benchR, m168, benchMom168, b(168)));
+    values.resid_mom_720h.push(residualMomentum(r, benchR, m720, benchMom720, b(720)));
+    values.vol_compress_24h_336h.push(volCompression(values.vol_24h.at(-1)!, rollingSd(r, b(336), v)));
+    values.breakout_336h.push(breakoutPosition(close, high, low, v, b(336)));
+    values.atr_pullback_72h.push(atrPullback(close, high, low, v, b(72)));
+    values.dvol_surge_24h_168h.push(dollarVolumeSurge(close, volume, v, b(24), b(168)));
   }
   return {
     values,
@@ -213,6 +385,7 @@ export function computeCryptoFeatures(d: CryptoColumnar): CryptoFeatureSet {
       btc_trend_336h: trend(bench.close, bench.validMask, b(336)),
       btc_trend_720h: trend(bench.close, bench.validMask, b(720)),
       btc_trend_1440h: trend(bench.close, bench.validMask, b(1440)),
+      btc_dd_720h: drawdownFromMax(bench.close, bench.validMask, b(720)),
     },
     breadth_720h: breadthOf(values.mom_720h, d.barCount),
     maxLookbackBars: b(MAX_LOOKBACK_HOURS) + 1,

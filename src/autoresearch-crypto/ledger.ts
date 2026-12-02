@@ -213,6 +213,9 @@ export function verifyCryptoTrialsText(text: string): { records: CryptoTrialReco
     if (r.hash !== recordHash(r as unknown as Record<string, unknown>)) problems.push(`${at}:hash`);
     if (r.cumulativeSearchTrials !== k + 1) problems.push(`${at}:cumulativeSearchTrials`);
     problems.push(...cryptoTrialLineProblems(r, at));
+    // seed markers are pinned to their position: the very first trial is the only `seed`; every later template restart is `seed_restart`
+    if (r.mutationOp === "seed" && k !== 0) problems.push(`${at}:seed-marker-not-at-trialSeq-0`);
+    if (r.mutationOp === "seed_restart" && k === 0) problems.push(`${at}:seed_restart-at-trialSeq-0`);
     // lineage: a mutation's parent is a strategy logged EARLIER in this chain (so never the trial itself)
     if (typeof r.parentStrategyHash === "string" && !seen.has(r.parentStrategyHash)) problems.push(`${at}:parent-not-an-earlier-trial`);
     if (seen.has(r.strategyHash)) problems.push(`${at}:duplicate-strategyHash`);

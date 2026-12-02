@@ -35,9 +35,9 @@ const DOWN = syntheticColumnar({ bars: 19_608, seed: 31, drift: DRIFT_DOWN });
 const MID = syntheticColumnar({ bars: 8000, seed: 31, drift: DRIFT_DOWN });
 const MID_UP = syntheticColumnar({ bars: 8000, seed: 23 });
 
-test("seed catalog: 6-8 distinct hypotheses, each valid, canonical, mutually distinct; template 0 is the default seed", () => {
+test("seed catalog: 11-12 distinct hypotheses, each valid, canonical, mutually distinct; template 0 is the default seed", () => {
   const T = CRYPTO_SEED_TEMPLATES;
-  assert.ok(T.length >= 6 && T.length <= 8, `${T.length} templates`);
+  assert.ok(T.length >= 11 && T.length <= 12, `${T.length} templates`);
   assert.equal(hashCryptoSpec(T[0]!.spec), hashCryptoSpec(DEFAULT_CRYPTO_SEED_SPEC));
   assert.equal(new Set(T.map((t) => hashCryptoSpec(t.spec))).size, T.length);
   assert.equal(new Set(T.map((t) => t.name)).size, T.length);
@@ -151,15 +151,15 @@ function runLoop(data: typeof FULL, maxTrials: number, ledgerDir = fresh(), runI
   return { ledgerDir, summary, ...cryptoLedgerDirProblems(ledgerDir) };
 }
 
-test("full-size dry run (12 x 19,608, max_trials 200): all 200 unique trials, valid chain, honest verdicts, seeds first", () => {
+test("full-size dry run (12 x 19,608, max_trials 300): all 300 unique trials, valid chain, honest verdicts, seeds first", () => {
   for (const [name, data] of [["default-data", FULL], ["down-data", DOWN]] as const) {
-    const { summary, records, problems } = runLoop(data, 200);
+    const { summary, records, problems } = runLoop(data, 300);
     assert.deepEqual(problems, [], name);
     assert.equal(summary.stopReason, "max-trials", name);
-    assert.equal(records.length, 200);
-    assert.equal(summary.trialsThisRun, 200);
-    assert.equal(summary.cumulativeSearchTrials, 200);
-    assert.equal(new Set(records.map((r) => r.strategyHash)).size, 200, "200 unique strategies");
+    assert.equal(records.length, 300);
+    assert.equal(summary.trialsThisRun, 300);
+    assert.equal(summary.cumulativeSearchTrials, 300);
+    assert.equal(new Set(records.map((r) => r.strategyHash)).size, 300, "300 unique strategies");
     records.forEach((r, k) => {
       assert.equal(r.trialSeq, k);
       assert.equal(r.cumulativeSearchTrials, k + 1, "cumulativeSearchTrials strictly 1..N");
@@ -279,6 +279,10 @@ test("resume: 120 + 80 trials plan exactly the same ledger as 200 straight (dete
 });
 
 function tamper(ledgerDir: string, k: number, edit: (r: Record<string, unknown>) => void): string[] {
+  return cryptoLedgerDirProblems(tamperedDir(ledgerDir, k, edit)).problems;
+}
+
+function tamperedDir(ledgerDir: string, k: number, edit: (r: Record<string, unknown>) => void): string {
   const copy = mkdtempSync(join(tmpdir(), "crypto-ms-tamper-"));
   const dst = join(copy, "autoresearch-crypto-ledger");
   cpSync(ledgerDir, dst, { recursive: true });
@@ -293,7 +297,7 @@ function tamper(ledgerDir: string, k: number, edit: (r: Record<string, unknown>)
   }
   writeFileSync(join(dst, TRIALS), lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
   writeFileSync(join(dst, `${TRIALS}.head`), `${JSON.stringify({ trialSeq: lines.length - 1, hash: prev })}\n`);
-  return cryptoLedgerDirProblems(dst).problems;
+  return dst;
 }
 
 test("ledger check: accepts seed / seed_restart / single-op / compound lineage and rejects forged mutationOp or parent", () => {
@@ -310,6 +314,17 @@ test("ledger check: accepts seed / seed_restart / single-op / compound lineage a
   bad("PROVEN as an op", first, (r) => (r.mutationOp = "PROVEN"), /PROVEN|mutationOp-invalid/u);
   bad("compound with equal halves", first, (r) => (r.mutationOp = "compound:adjust_stop+adjust_stop"), /mutationOp-invalid/u);
   bad("three-step compound", first, (r) => (r.mutationOp = "compound:adjust_stop+adjust_top_k+adjust_min_hold"), /mutationOp-invalid/u);
+  // seed markers are pinned to their position: `seed` only at trialSeq 0, `seed_restart` only at trialSeq > 0
+  bad("seed marker at trialSeq > 0", 3, (r) => (r.mutationOp = "seed"), /trials:line-3:seed-marker-not-at-trialSeq-0/u);
+  bad("seed marker on a mutation row", first, (r) => {
+    r.mutationOp = "seed";
+    r.parentStrategyHash = null;
+  }, /seed-marker-not-at-trialSeq-0/u);
+  bad("seed_restart at trialSeq 0", 0, (r) => (r.mutationOp = "seed_restart"), /trials:line-0:seed_restart-at-trialSeq-0/u);
+  bad("swapped markers", 0, (r) => (r.mutationOp = "seed_restart"), /seed_restart-at-trialSeq-0/u);
+  assert.deepEqual(tamper(ledgerDir, 0, () => undefined), [], "the genuine pair (seed at 0, seed_restart at 1..) is accepted");
+  assert.equal(records[0]!.mutationOp, "seed");
+  assert.ok(records.slice(1, CRYPTO_SEED_TEMPLATES.length).every((r) => r.mutationOp === "seed_restart"));
   bad("seed with a parent", 0, (r) => (r.parentStrategyHash = "a".repeat(64)), /parentStrategyHash-vs-mutationOp/u);
   bad("seed_restart with a parent", 3, (r) => (r.parentStrategyHash = "a".repeat(64)), /parentStrategyHash-vs-mutationOp/u);
   bad("mutation with a null parent", first, (r) => (r.parentStrategyHash = null), /parentStrategyHash-vs-mutationOp/u);
