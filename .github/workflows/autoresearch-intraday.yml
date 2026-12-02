@@ -66,7 +66,7 @@ jobs:
           if [ "$COST_BPS" -lt 10 ]; then echo "::error::cost_bps below the 10 bps/side floor"; exit 1; fi
           if [ "$DELAY_BARS" -lt 3 ]; then echo "::error::execution_delay_bars below the 3-bar floor"; exit 1; fi
           if [ "$DELAY_BARS" -gt 12 ]; then echo "::error::execution_delay_bars above 12"; exit 1; fi
-          if [ "$MAX_TRIALS" -gt 500 ] || [ "$MAX_SECONDS" -gt 10800 ]; then echo "::error::budget above the per-run cap"; exit 1; fi
+          if [ "$MAX_TRIALS" -gt 1000 ] || [ "$MAX_SECONDS" -gt 10800 ]; then echo "::error::budget above the per-run cap"; exit 1; fi
       - name: Restore pinned zstd 1.5.7
         id: zstd-cache
         continue-on-error: true
@@ -125,7 +125,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/intraday-cache
-          key: autoresearch-intraday-v3-${{ steps.intradaykey.outputs.manifest_sha256 }}-${{ hashFiles('src/append-only-log.ts', 'src/autoresearch/constants.ts', 'src/autoresearch-intraday/columnar.ts', 'src/autoresearch-intraday/constants.ts', 'src/autoresearch-intraday/data.ts', 'src/dust.ts', 'src/et-time.ts', 'src/intraday-reply-dust.ts', 'src/intraday.ts', 'src/massive-provider.ts', 'src/pit-universe.ts', 'src/reply-dust-dictionary.ts', 'src/reply-dust-pin.ts', 'src/reply-dust.ts', 'src/scan-yield.ts', 'src/scanner.ts', 'src/split-adjust.ts', 'src/tenmin-history.ts', 'src/tenmin-range-reply-dust.ts', 'src/us-calendar.ts') }}
+          key: autoresearch-intraday-v3-${{ steps.intradaykey.outputs.manifest_sha256 }}-${{ hashFiles('src/append-only-log.ts', 'src/autoresearch-intraday/columnar.ts', 'src/autoresearch-intraday/constants.ts', 'src/autoresearch-intraday/data.ts', 'src/autoresearch/constants.ts', 'src/contracts.ts', 'src/dust.ts', 'src/et-time.ts', 'src/identity.ts', 'src/intraday-reply-dust.ts', 'src/intraday.ts', 'src/massive-provider.ts', 'src/object-store.ts', 'src/pit-universe.ts', 'src/reply-dust-dictionary.ts', 'src/reply-dust-pin.ts', 'src/reply-dust.ts', 'src/scan-yield.ts', 'src/scanner.ts', 'src/split-adjust.ts', 'src/tenmin-grouped-daily.ts', 'src/tenmin-history.ts', 'src/tenmin-range-entries.ts', 'src/tenmin-range-reply-dust.ts', 'src/us-calendar.ts') }}
       - name: Build intraday columnar cache
         if: ${{ steps.intradaycache.outputs.cache-hit != 'true' }}
         env:

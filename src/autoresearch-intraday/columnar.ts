@@ -132,14 +132,21 @@ export function assertIntradayColumnar(data: IntradayColumnar): IntradayColumnar
   if (data.valid.length !== n || data.slotFilled.length !== data.sessionCount * data.slots || data.spySession.length !== data.sessionCount) bad("length");
   if (!(data.prevSlot instanceof Int32Array) || data.prevSlot.length !== data.sessionCount * data.slots) bad("length:prevSlot");
   if (!(data.prevPriceFactor instanceof Float64Array) || data.prevPriceFactor.length !== data.sessionCount * data.slots) bad("length:prevPriceFactor");
-  for (let s = 0; s < data.sessionCount; s += 1)
+  for (let s = 0; s < data.sessionCount; s += 1) {
+    // Two slots linking to the SAME previous slot would clone one carried position (double-counting it).
+    const claimed = new Uint8Array(data.slots);
     for (let k = 0; k < data.slots; k += 1) {
       const p = data.prevSlot[s * data.slots + k]!;
       if (p === -1) continue;
+      if (p >= 0 && p < data.slots) {
+        if (claimed[p]) bad("prevSlot:duplicate");
+        claimed[p] = 1;
+      }
       // a link only points one session back, at a filled slot, from a filled slot, with a usable factor
       if (s === 0 || p < 0 || p >= data.slots || !data.slotFilled[s * data.slots + k] || !data.slotFilled[(s - 1) * data.slots + p]) bad("prevSlot");
       if (!(data.prevPriceFactor[s * data.slots + k]! > 0)) bad("prevPriceFactor");
     }
+  }
   return data;
 }
 

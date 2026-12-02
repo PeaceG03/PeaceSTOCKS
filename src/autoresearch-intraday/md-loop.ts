@@ -12,8 +12,8 @@ import { IntradayLedger, TRACK, type IntradayTrialRecord } from "./ledger";
 import type { IntradayLoopOptions, IntradayLoopSummary } from "./loop";
 import { evaluateMdSpec, mdEmbargoBars, mdFolds } from "./md-evaluator";
 import { computeMdFeatures } from "./md-features";
-import { proposeMdChild, proposeMdCompoundChild, trialRng, type MdProposal } from "./md-mutator";
-import { clearsFloors, isSeedMarker, mdBestExploratory, mdChampionOf, mdFamilies, mdFamilyMutationCounts, planMdTrial, type MdTrialView } from "./md-search";
+import { trialRng } from "./md-mutator";
+import { clearsFloors, isSeedMarker, mdBestExploratory, mdChampionOf, mdFamilies, mdFamilyMutationCounts, planMdTrial, proposeMdFromPlan, type MdTrialView } from "./md-search";
 import { canonicalizeMdSpec, hashMdSpec, type MdStrategySpec } from "./md-spec";
 
 export interface MdLoopSummary extends IntradayLoopSummary {
@@ -21,6 +21,8 @@ export interface MdLoopSummary extends IntradayLoopSummary {
   seedTrials: number;
   seedRestartTrials: number;
   compoundTrials: number;
+  /** compoundTrials / mutation trials of THIS run (0 when there were none). */
+  compoundTrialShare: number;
   globalSlotTrials: number;
   familySlotTrials: number;
   familyMutationTrials: Record<string, number>;
@@ -78,15 +80,7 @@ export function runIntradayMdLoop(options: Omit<IntradayLoopOptions, "seedSpec">
       if (mutationOp === "seed") counters.seedTrials += 1;
       else counters.seedRestartTrials += 1;
     } else {
-      const rng = trialRng(options.seed, trialSeq);
-      let found: { proposal: MdProposal; parentHash: string } | undefined;
-      for (const c of plan.candidates) {
-        const proposal = proposeMdChild(c.spec, rng, seen) ?? proposeMdCompoundChild(c.spec, rng, seen);
-        if (proposal) {
-          found = { proposal, parentHash: c.strategyHash };
-          break;
-        }
-      }
+      const found = proposeMdFromPlan(plan, trialRng(options.seed, trialSeq), seen);
       if (!found) {
         stopReason = "mutation-space-exhausted";
         break;
@@ -167,6 +161,7 @@ export function runIntradayMdLoop(options: Omit<IntradayLoopOptions, "seedSpec">
     survivorshipDisclosure: SURVIVORSHIP_DISCLOSURE,
     devWindow,
     ...counters,
+    compoundTrialShare: ran - counters.seedTrials - counters.seedRestartTrials > 0 ? counters.compoundTrials / (ran - counters.seedTrials - counters.seedRestartTrials) : 0,
     familyMutationTrials,
     maxFamilyMutationShare: totalMut ? maxFam / totalMut : 0,
     bestExploratoryStrategyHash: best?.strategyHash ?? null,

@@ -27,7 +27,7 @@ import {
   proposeMdCompoundChild,
   trialRng,
 } from "./md-mutator";
-import { MD_FAMILY_ELITES, MD_GLOBAL_SLOT_EVERY, mdBestExploratory, mdChampionOf, mdFamilies, mdFamilyMutationCounts, mdRankExploratory, planMdTrial, type MdTrialView } from "./md-search";
+import { MD_FAMILY_ELITES, MD_GLOBAL_SLOT_EVERY, mdBestExploratory, mdChampionOf, mdFamilies, mdFamilyMutationCounts, mdRankExploratory, planMdTrial, proposeMdFromPlan, MD_COMPOUND_EVERY, type MdTrialView } from "./md-search";
 import { MD_SEED_TEMPLATES } from "./md-seeds";
 import { capFill, mdRiskOn, mdTargets, simulateMdWindow } from "./md-simulator";
 import {
@@ -458,6 +458,34 @@ test("chains: links follow prevSlot one session back; no identity is stored; eva
 // Seeds
 // ---------------------------------------------------------------------------------------------------------------
 
+test("M2: assertIntradayColumnar rejects a session where two different slots link to the same previous slot (a double-counted carried position)", () => {
+  const data = linkedRandomColumnar({ sessions: 80, slots: 12, seed: 4 });
+  assertIntradayColumnar(data);
+  const N = data.slots;
+  // baseline: slots 2 and 3 in session 5 link to distinct previous slots 2 and 3
+  assert.equal(data.prevSlot[5 * N + 2], 2);
+  assert.equal(data.prevSlot[5 * N + 3], 3);
+  // malformed: BOTH slots 2 and 3 now claim previous slot 2 (all slots filled, factor valid: only the duplicate is wrong)
+  const dup = cloneColumnar(data);
+  dup.prevSlot[5 * N + 3] = 2;
+  assert.ok(dup.slotFilled[5 * N + 3] && dup.slotFilled[4 * N + 2] && dup.prevPriceFactor[5 * N + 3]! > 0, "only the duplicate link is malformed");
+  assert.throws(() => assertIntradayColumnar(dup), /INTRADAY_CACHE_INVALID:.*prevSlot:duplicate/u);
+  // the same prevSlot in DIFFERENT sessions is legitimate (every name links to its own slot each night)
+  assert.doesNotThrow(() => assertIntradayColumnar(cloneColumnar(data)));
+  // a cleared link (-1) never counts as a claim: two slots without a predecessor are fine
+  const cleared = cloneColumnar(data);
+  cleared.prevSlot[5 * N + 2] = -1;
+  cleared.prevSlot[5 * N + 3] = -1;
+  assert.doesNotThrow(() => assertIntradayColumnar(cleared));
+  // the check runs on the cache save path too
+  const dir = tmp();
+  try {
+    assert.throws(() => saveIntradayColumnar(join(dir, "cache"), dup), /INTRADAY_CACHE_INVALID|prevSlot/u);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("seeds: 12 distinct, valid, cap-feasible, multi-day templates (v1 hashes are disjoint)", () => {
   assert.equal(MD_SEED_TEMPLATES.length, 12);
   assert.equal(new Set(MD_SEED_TEMPLATES.map((t) => t.name)).size, 12);
@@ -636,11 +664,18 @@ function simulateSearch(trials: number, dominant: string, naive = false): MdTria
       continue;
     }
     const fam = mdFamilies(records);
-    const candidates = naive ? [{ family: "", spec: (mdChampionOf(records) ?? mdBestExploratory(records))!.spec as MdStrategySpec, strategyHash: (mdChampionOf(records) ?? mdBestExploratory(records))!.strategyHash }] : plan.candidates;
+    const choices: Array<{ proposal: { spec: MdStrategySpec; mutationOp: string }; parentHash: string }> = [];
+    if (naive) {
+      const lead = (mdChampionOf(records) ?? mdBestExploratory(records))!;
+      const p = proposeMdChild(lead.spec as MdStrategySpec, trialRng(1, i), seen) ?? proposeMdCompoundChild(lead.spec as MdStrategySpec, trialRng(1, i), seen);
+      if (p) choices.push({ proposal: p, parentHash: lead.strategyHash });
+    } else {
+      const found = proposeMdFromPlan(plan, trialRng(1, i), seen);
+      if (found) choices.push(found);
+    }
     let made = false;
-    for (const c of candidates) {
-      const p = proposeMdChild(c.spec, trialRng(1, i), seen) ?? proposeMdCompoundChild(c.spec, trialRng(1, i), seen);
-      if (!p) continue;
+    for (const { proposal: p, parentHash } of choices) {
+      const c = { strategyHash: parentHash };
       const family = fam.get(c.strategyHash)!;
       const gain = family === dominant ? 0.05 : 0.01 * Math.sin(i * 1.7);
       const sc = (score.get(c.strategyHash) ?? 0) + gain;
@@ -699,6 +734,66 @@ test("anti-lock-in: over 300 simulated trials no family exceeds 40% of mutation 
   const early = simulateSearch(12 + 40, "voladj_mom_10d");
   const ec = mdFamilyMutationCounts(early);
   assert.ok(Math.max(...Object.values(ec)) / 40 <= 0.45);
+});
+
+test("compound cadence: 200+ simulated trials include genuine two-step compounds (~1/3) while no family exceeds 40%, seeds stay pinned and the champion stays KEEP-only", () => {
+  for (const dominant of ["voladj_mom_10d", "short_term_reversal", "dvol_momentum"]) {
+    const trials = 400;
+    const records = simulateSearch(trials, dominant);
+    const mutations = records.slice(12);
+    assert.equal(mutations.length, trials - 12);
+    const compounds = mutations.filter((r) => r.mutationOp.startsWith("compound:"));
+    const share = compounds.length / mutations.length;
+    assert.ok(compounds.length > 0, "compoundTrials > 0");
+    assert.ok(share >= 0.25 && share <= 0.45, `${dominant}: compound share ${share.toFixed(3)}`);
+    // exactly the cadence slots are compound-first: m % MD_COMPOUND_EVERY === MD_COMPOUND_EVERY - 1 (single-op fallback is the only exception)
+    const cadenceSlots = mutations.filter((_, m) => m % MD_COMPOUND_EVERY === MD_COMPOUND_EVERY - 1);
+    assert.ok(cadenceSlots.filter((r) => r.mutationOp.startsWith("compound:")).length / cadenceSlots.length >= 0.9, "compound-first slots produce compounds");
+    // every compound is genuine: distinct ops A != B, a real parent, and a child that differs from it
+    const byHash = new Map(records.map((r) => [r.strategyHash, r] as const));
+    for (const r of compounds) {
+      const [a, b] = r.mutationOp.slice("compound:".length).split("+");
+      assert.ok(a && b && a !== b, r.mutationOp);
+      assert.ok(isValidMdMutationOp(r.mutationOp));
+      assert.notEqual(r.parentStrategyHash, r.strategyHash);
+      assert.ok(byHash.has(r.parentStrategyHash!));
+    }
+    assert.equal(new Set(records.map((r) => r.strategyHash)).size, records.length, "no duplicate strategies");
+    // anti-lock-in is preserved with compounds in the mix
+    const counts = mdFamilyMutationCounts(records);
+    const total = Object.values(counts).reduce((s, v) => s + v, 0);
+    const max = Math.max(...Object.values(counts));
+    assert.ok(max / total <= 0.4, `${dominant}: max family share ${(max / total).toFixed(3)}`);
+    assert.ok(Math.min(...Object.values(counts)) >= 8);
+    // seed pinning is untouched
+    records.forEach((r, k) => {
+      if (k === 0) assert.equal(r.mutationOp, "seed");
+      else if (k < 12) assert.equal(r.mutationOp, "seed_restart");
+      else assert.ok(r.mutationOp !== "seed" && r.mutationOp !== "seed_restart");
+    });
+    // champion is the latest KEEP (never a revert); bestExploratory is separate report / parent-selection state
+    const keeps = records.filter((r) => r.decision === "EXPLORATORY_KEEP");
+    assert.equal(mdChampionOf(records)?.strategyHash, keeps.at(-1)?.strategyHash);
+    console.log(`# compound cadence ${dominant}: compounds ${compounds.length}/${mutations.length} (${share.toFixed(3)}), max family share ${(max / total).toFixed(3)}`);
+  }
+});
+
+test("compound cadence: the plan marks every MD_COMPOUND_EVERY-th mutation slot compound-first; proposeMdFromPlan honours it and falls back to a single op", () => {
+  const records = simulateSearch(12 + 9, "none");
+  for (let m = 0; m < 9; m += 1) {
+    const plan = planMdTrial(records.slice(0, 12 + m));
+    assert.equal(plan.kind, "mutate");
+    assert.equal((plan as { compoundFirst: boolean }).compoundFirst, m % MD_COMPOUND_EVERY === MD_COMPOUND_EVERY - 1, `slot ${m}`);
+  }
+  const plan = planMdTrial(records.slice(0, 12 + 2)) as Extract<ReturnType<typeof planMdTrial>, { kind: "mutate" }>;
+  assert.equal(plan.compoundFirst, true);
+  const seen = new Set(records.map((r) => r.strategyHash));
+  const found = proposeMdFromPlan(plan, trialRng(1, 14), seen);
+  assert.ok(found && found.proposal.mutationOp.startsWith("compound:"));
+  const single = proposeMdFromPlan({ ...plan, compoundFirst: false }, trialRng(1, 14), seen);
+  assert.ok(single && !single.proposal.mutationOp.startsWith("compound:"));
+  // deterministic: same inputs -> same child
+  assert.equal(proposeMdFromPlan(plan, trialRng(1, 14), seen)?.proposal.spec && hashMdSpec(proposeMdFromPlan(plan, trialRng(1, 14), seen)!.proposal.spec), hashMdSpec(found!.proposal.spec));
 });
 
 test("anti-lock-in rule: global slot = champion (KEEP-only) else bestExploratory; family slots rotate by fewest trials; elites are bounded", () => {
@@ -792,6 +887,36 @@ test("md loop: deterministic + resumable (3 + 3 == 6), seeds first, all 12 seeds
     const rows = ta.split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
     (rows[2]!.spec as { selection: { topK: number } }).selection.topK += 1;
     assert.ok(verifyIntradayTrialsText(rechain(rows)).problems.some((p) => p.includes("strategyHash") || p.includes("spec-invalid")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("md loop: genuine compound mutations really run in the loop (compoundTrials > 0, ~1/3 of mutation trials) with a valid, deterministic ledger", () => {
+  const dir = tmp();
+  try {
+    const s = runIntradayMdLoop(loopOpts(join(dir, "c"), 12 + 13));
+    assert.equal(s.cumulativeSearchTrials, 25);
+    assert.ok(s.compoundTrials > 0, `compoundTrials=${s.compoundTrials}`);
+    const mutations = 25 - s.seedTrials - s.seedRestartTrials;
+    assert.equal(mutations, 13);
+    assert.ok(s.compoundTrialShare > 0.2 && s.compoundTrialShare <= 0.5, `share ${s.compoundTrialShare}`);
+    assert.equal(s.compoundTrialShare, s.compoundTrials / mutations);
+    const { records, problems } = verifyIntradayTrialsText(readFileSync(join(dir, "c", "trials.jsonl"), "utf8"));
+    assert.deepEqual(problems, []);
+    const compounds = records.filter((r) => r.mutationOp.startsWith("compound:"));
+    assert.equal(compounds.length, s.compoundTrials);
+    for (const r of compounds) {
+      const [a, b] = r.mutationOp.slice("compound:".length).split("+");
+      assert.ok(a && b && a !== b);
+      assert.notEqual(r.parentStrategyHash, null);
+      assert.notEqual(r.parentStrategyHash, r.strategyHash);
+    }
+    assert.ok(s.maxFamilyMutationShare <= 0.4);
+    assert.equal(s.heldOutEvaluated, false);
+    assert.equal(s.delistedCoverage, "MISSING");
+    const keeps = records.filter((r) => r.decision === "EXPLORATORY_KEEP");
+    assert.equal(s.championStrategyHash, keeps.at(-1)?.strategyHash ?? null, "champion is KEEP-only");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
