@@ -1,8 +1,8 @@
 /**
- * The crypto autoresearch loop: propose (1 bounded mutation) -> evaluate (5-fold chronological
+ * The crypto autoresearch loop: propose (a seed template, a 1-step mutation, or a 2-step compound; see search.ts) -> evaluate (5-fold chronological
  * walk-forward with purge/embargo, dev bars only, delayed fills, Coinbase fee floor) -> judge
  * (gates, keep / revert) -> log (append-only, hash-chained autoresearch-crypto-ledger/).
- * Deterministic and resumable: the Champion, seen hashes, and cumulativeSearchTrials are rebuilt from
+ * Deterministic and resumable: the Champion, bestExploratory, seen hashes, and cumulativeSearchTrials are rebuilt from
  * trials.jsonl on start; each trial's PRNG is derived from (seed, trialSeq). Budget-capped by
  * maxTrials / maxSeconds (checked before each trial). heldOutEvaluated is false unconditionally.
  */
@@ -11,9 +11,10 @@ import { DELISTED_COVERAGE, isoOf, resolveCryptoEvalConfig, assertDevMs, SURVIVO
 import { computeCryptoFeatures } from "./features";
 import { judgeCryptoTrial, type TrialStatus } from "./judge";
 import { assertCryptoAggregateOnly, CryptoLedger, type CryptoTrialRecord } from "./ledger";
-import { proposeCryptoChild, trialRng } from "./mutator";
+import { bestExploratoryOf, planCryptoTrial } from "./search";
+import { CRYPTO_SEED_TEMPLATES, type CryptoSeedTemplate } from "./seeds";
 import { evaluateCryptoSpec } from "./simulator";
-import { canonicalizeCryptoSpec, DEFAULT_CRYPTO_SEED_SPEC, hashCryptoSpec, type CryptoStrategySpec } from "./spec";
+import { canonicalizeCryptoSpec, hashCryptoSpec, type CryptoStrategySpec } from "./spec";
 
 export const CRYPTO_LOOP = "CRYPTO_LOOP";
 
@@ -25,7 +26,9 @@ export interface CryptoLoopOptions {
   maxSeconds: number;
   evalConfig: Partial<CryptoEvalConfig>;
   runId: string;
+  /** Single-template override (tests); defaults to the full seed catalog. */
   seedSpec?: CryptoStrategySpec;
+  seedCatalog?: readonly CryptoSeedTemplate[];
   now?: () => string;
   clockMs?: () => number;
 }
@@ -41,6 +44,12 @@ export interface CryptoLoopSummary {
   championStrategyHash: string | null;
   championScore: number | null;
   championTrialSeq: number | null;
+  /** Best-scoring trial so far by excess Sharpe vs BTC (floors-clearing preferred); NOT a champion. */
+  bestExploratoryStrategyHash: string | null;
+  bestExploratoryTrialSeq: number | null;
+  bestExploratoryExcessBtcSharpe: number | null;
+  seedTrials: number;
+  compoundTrials: number;
   stopReason: "max-trials" | "max-seconds" | "mutation-space-exhausted";
   evalConfig: CryptoEvalConfig;
   universeSize: number;
@@ -69,7 +78,7 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
   const started = clock();
   const ledger = new CryptoLedger(options.ledgerDir);
   const features = computeCryptoFeatures(data);
-  const seedSpec = canonicalizeCryptoSpec(options.seedSpec ?? DEFAULT_CRYPTO_SEED_SPEC);
+  const catalog: readonly CryptoSeedTemplate[] = options.seedCatalog ?? (options.seedSpec ? [{ name: "custom", hypothesis: "caller-supplied seed", spec: canonicalizeCryptoSpec(options.seedSpec) }] : CRYPTO_SEED_TEMPLATES);
   let records = ledger.read();
   const startTrialSeq = records.length;
   const seen = new Set(records.map((r) => r.strategyHash));
@@ -77,31 +86,20 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
   const decisions: Record<TrialStatus, number> = { EXPLORATORY_KEEP: 0, EXPLORATORY_REVERT: 0, EXPLORATORY_REJECT_GATE: 0 };
   let stopReason: CryptoLoopSummary["stopReason"] = "max-trials";
   let ran = 0;
+  let seedTrials = 0;
+  let compoundTrials = 0;
   while (ran < options.maxTrials) {
     if ((clock() - started) / 1000 >= options.maxSeconds) {
       stopReason = "max-seconds";
       break;
     }
     const trialSeq = records.length;
-    const seedHash = hashCryptoSpec(seedSpec);
-    let spec: CryptoStrategySpec;
-    let mutationOp: string;
-    let parentStrategyHash: string | null;
-    if (!seen.has(seedHash)) {
-      spec = seedSpec;
-      mutationOp = "seed";
-      parentStrategyHash = null;
-    } else {
-      const parent = champion ? champion.spec : seedSpec;
-      const proposal = proposeCryptoChild(parent, trialRng(options.seed, trialSeq), seen);
-      if (!proposal) {
-        stopReason = "mutation-space-exhausted";
-        break;
-      }
-      spec = proposal.spec;
-      mutationOp = proposal.mutationOp;
-      parentStrategyHash = hashCryptoSpec(parent);
+    const plan = planCryptoTrial({ records, seen, seed: options.seed, catalog });
+    if (!plan) {
+      stopReason = "mutation-space-exhausted";
+      break;
     }
+    const { spec, mutationOp, parentStrategyHash } = plan;
     const strategyHash = hashCryptoSpec(spec);
     const cumulativeSearchTrials = trialSeq + 1;
     const { metrics } = evaluateCryptoSpec(data, features, spec, evalConfig);
@@ -145,9 +143,12 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
     records = [...records, rec];
     seen.add(strategyHash);
     decisions[verdict.decision] += 1;
+    if (mutationOp === "seed" || mutationOp === "seed_restart") seedTrials += 1;
+    if (mutationOp.startsWith("compound:")) compoundTrials += 1;
     if (verdict.decision === "EXPLORATORY_KEEP") champion = rec;
     ran += 1;
   }
+  const best = bestExploratoryOf(records);
   const summary: CryptoLoopSummary = {
     track: TRACK,
     venue: VENUE,
@@ -159,6 +160,11 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
     championStrategyHash: champion?.strategyHash ?? null,
     championScore: champion?.objective ?? null,
     championTrialSeq: champion?.trialSeq ?? null,
+    bestExploratoryStrategyHash: best?.strategyHash ?? null,
+    bestExploratoryTrialSeq: best?.trialSeq ?? null,
+    bestExploratoryExcessBtcSharpe: best?.devMetrics.excessBtcSharpe ?? null,
+    seedTrials,
+    compoundTrials,
     stopReason,
     evalConfig,
     universeSize: UNIVERSE_SIZE,

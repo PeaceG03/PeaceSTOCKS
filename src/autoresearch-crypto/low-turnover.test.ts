@@ -220,3 +220,65 @@ test("full-size dry run (12 pairs x 19,608 1h bars, 5 folds): the low-turnover s
   assert.ok(lo.annualizedTurnover < 173);
   console.log(`# dry-run annualizedTurnover: low-turnover seed ${lo.annualizedTurnover.toFixed(2)}x/yr vs v1 seed ${v1.annualizedTurnover.toFixed(2)}x/yr`);
 });
+
+/**
+ * M1 fixtures: BTC + 3 crashers (ETH / SOL / XRP) rise together and are held equally (topK 4 of 5; ADA is the laggard).
+ * The crashers fall 40% at bar 450 (stops exit them), leaving only BTC at ~0.36 invested.
+ */
+const M1_PAIRS = ["BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD", "ADA-USD"];
+const M1_SLOPE: Record<string, number> = { "BTC-USD": 7.5, "ETH-USD": 7, "SOL-USD": 6.5, "XRP-USD": 6, "ADA-USD": 0.5 };
+function m1Data(btc: (i: number) => number) {
+  const crash = (p: string) => (i: number) => (i < 450 ? 100 + M1_SLOPE[p]! * i * 0.01 : (100 + M1_SLOPE[p]! * 450 * 0.01) * 0.6);
+  const ada = (i: number) => 100 + M1_SLOPE["ADA-USD"]! * Math.min(i, 450) * 0.01;
+  const d = syntheticColumnar({ pairs: M1_PAIRS, bars: 900, path: { "BTC-USD": btc, "ETH-USD": crash("ETH-USD"), "SOL-USD": crash("SOL-USD"), "XRP-USD": crash("XRP-USD"), "ADA-USD": ada } });
+  return { d, f: computeCryptoFeatures(d), btc: d.pairs.indexOf("BTC-USD") };
+}
+const M1_SPEC: CryptoStrategySpec = {
+  ...BASE,
+  terms: [{ feature: "mom_12h", weight: 1 }],
+  topK: 4,
+  maxSingleWeight: 1,
+  positiveScoreOnly: false,
+  rebalanceEveryBars: 168,
+  minRebalanceDelta: 0.4,
+  regimeFilter: { enabled: true, feature: "btc_trend_168h", threshold: 0, breadthThreshold: null },
+  stop: { mode: "trailing", pct: 0.3 },
+};
+const M1_WINDOW = { fromBar: 400, toBar: 899 };
+const investedAt = (r: { weightsAt?: (b: number) => number[] }, t: number): number => r.weightsAt!(t).reduce((a, x) => a + x, 0);
+
+test("M1: a risk-off exit to cash is never blocked by minRebalanceDelta, even when only ~0.36 is invested after stops", () => {
+  // BTC rises to bar 480 then falls: the 168h trend is negative at the 568 (= 400 + 168) rebalance
+  const { d, f, btc } = m1Data((i) => (i < 480 ? 100 + 0.04 * i : 119.2 - 0.1 * (i - 480)));
+  const spec = M1_SPEC;
+  const r = simulateCryptoWindow(d, f, spec, CFG, M1_WINDOW, { keepWeights: true });
+  assert.ok(investedAt(r, 401) > 0.95, "fully invested after the first rebalance");
+  const mid = investedAt(r, 560);
+  assert.ok(mid > 0.25 && mid < 0.4, `after the stops only BTC is held: ${mid}`);
+  assert.ok(r.stopExits >= 3, `stopExits ${r.stopExits}`);
+  assert.ok(regimeRiskOff(f, spec, 568), "risk-off at the 568 rebalance");
+  assert.ok(targetWeightsAt(d, f, spec, 568).riskOff);
+  assert.ok(mid < spec.minRebalanceDelta, "the band alone would have skipped this exit");
+  assert.equal(investedAt(r, 569), 0, "exited to 0% invested at open(569)");
+  assert.ok(Math.abs(r.cashWeightAt!(569) - 1) < 1e-12 && r.weightsAt!(569)[btc] === 0, "100% cash");
+  // the band still damps invested -> invested rebalances: with the regime off the same bar trades nothing
+  const calm = simulateCryptoWindow(d, f, { ...spec, regimeFilter: { ...spec.regimeFilter, enabled: false } }, CFG, M1_WINDOW, { keepWeights: true });
+  assert.ok(investedAt(calm, 569) > 0.25, "regime off + band 0.40: the same rebalance stays skipped");
+  // B1 and the cash identity still hold on every bar
+  for (let t = M1_WINDOW.fromBar; t <= M1_WINDOW.toBar; t += 1) assert.ok(Math.abs(r.weightsAt!(t).reduce((a, x) => a + x, 0) + r.cashWeightAt!(t) - 1) < 1e-12 && r.cashWeightAt!(t) >= -1e-15);
+});
+
+test("M1: an all-zero (non risk-off) target also bypasses the band; a non-cash target inside the band is still skipped", () => {
+  // BTC goes flat with everything else after bar 450: every score ties at 0, so positiveScoreOnly leaves no pick
+  const { d, f } = m1Data((i) => 100 + 7.5 * Math.min(i, 450) * 0.01);
+  const spec: CryptoStrategySpec = { ...M1_SPEC, positiveScoreOnly: true, regimeFilter: { ...M1_SPEC.regimeFilter, enabled: false } };
+  const { riskOff, target } = targetWeightsAt(d, f, spec, 568);
+  assert.equal(riskOff, false);
+  assert.ok(target.every((x) => x === 0), "no positive score: empty target");
+  const r = simulateCryptoWindow(d, f, spec, CFG, M1_WINDOW, { keepWeights: true });
+  const mid = investedAt(r, 560);
+  assert.ok(mid > 0.25 && mid < 0.4, `only BTC held after the stops: ${mid}`);
+  assert.equal(investedAt(r, 569), 0, "empty target exits to cash despite delta < minRebalanceDelta");
+  const keep = simulateCryptoWindow(d, f, { ...spec, positiveScoreOnly: false }, CFG, M1_WINDOW, { keepWeights: true });
+  assert.ok(investedAt(keep, 569) > 0.25, "a non-cash target inside the band is still skipped");
+});

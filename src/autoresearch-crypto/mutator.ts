@@ -4,6 +4,12 @@
  * run proposes exactly what an uninterrupted run would have. Every child is validated, canonicalized,
  * and skipped when its hash was ever logged. Cost, execution delay, the untraded-end penalty, the
  * granularity, and the universe are engine-level (config.ts) and unreachable from any op here.
+ *
+ * Eligibility (M2): an op that could not change the strategy is never proposed, so it never burns a
+ * cumulativeSearchTrials slot: the breadth / regime-parameter ops need `regimeFilter.enabled`, and a
+ * stop with mode "none" can only change mode. `applyCryptoMutation` fails closed on an ineligible op.
+ * When every 1-step neighbour of a parent was already logged, `proposeCompoundChild` applies two
+ * distinct eligible ops in sequence (label `compound:<opA>+<opB>`).
  */
 import { trialRng, type Rng } from "../autoresearch/mutator";
 import { CRYPTO_FEATURES, REGIME_FEATURES } from "./features";
@@ -54,12 +60,31 @@ export const CRYPTO_MUTATION_OPS = [
 ] as const;
 export type CryptoMutationOp = (typeof CRYPTO_MUTATION_OPS)[number];
 export const MAX_PROPOSAL_ATTEMPTS = 64;
+export const MAX_COMPOUND_ATTEMPTS = 192;
+export const CRYPTO_MUTATOR = "CRYPTO_MUTATOR";
+
+/** True when `op` can change a spec in this state (regime-dependent ops are inert while the filter is off). */
+export function isCryptoOpEligible(spec: CryptoStrategySpec, op: CryptoMutationOp): boolean {
+  if (op === "adjust_breadth_filter" || op === "adjust_regime") return spec.regimeFilter.enabled;
+  return true;
+}
+
+/** Every op string a ledger line may carry: seed markers, one op, or `compound:<opA>+<opB>` (A != B). */
+export function isValidCryptoMutationOp(op: unknown): boolean {
+  if (typeof op !== "string") return false;
+  if (op === "seed" || op === "seed_restart") return true;
+  const ops: readonly string[] = CRYPTO_MUTATION_OPS;
+  if (ops.includes(op)) return true;
+  const m = /^compound:([a-z_]+)\+([a-z_]+)$/u.exec(op);
+  return !!m && m[1] !== m[2] && ops.includes(m[1]!) && ops.includes(m[2]!);
+}
 
 const pick = <T>(rng: Rng, xs: readonly T[]): T => xs[Math.floor(rng() * xs.length) % xs.length]!;
 const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
 const step = (rng: Rng, x: number, by: number, lo: number, hi: number): number => clamp(x + (rng() < 0.5 ? -by : by), lo, hi);
 
 export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutationOp, rng: Rng): CryptoStrategySpec {
+  if (!isCryptoOpEligible(parent, op)) throw new Error(`${CRYPTO_MUTATOR}:ineligible-op:${op}`);
   const s = cloneCryptoSpec(parent);
   switch (op) {
     case "adjust_feature_weight": {
@@ -122,24 +147,50 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
       else s.regimeFilter.threshold = step(rng, s.regimeFilter.threshold, 0.02, -REGIME_THRESHOLD_ABS_MAX, REGIME_THRESHOLD_ABS_MAX);
       break;
     case "adjust_stop":
-      if (rng() < 0.3) s.stop.mode = pick(rng, STOP_MODES.filter((m) => m !== s.stop.mode));
+      if (s.stop.mode === "none" || rng() < 0.3) s.stop.mode = pick(rng, STOP_MODES.filter((m) => m !== s.stop.mode));
       else s.stop.pct = step(rng, s.stop.pct, 0.03, STOP_PCT_MIN, STOP_PCT_MAX);
       break;
   }
   return s;
 }
 
-/** One valid, canonical, never-seen child of `parent`, or undefined when the space looks exhausted. */
+const eligibleOps = (spec: CryptoStrategySpec): CryptoMutationOp[] => CRYPTO_MUTATION_OPS.filter((op) => isCryptoOpEligible(spec, op));
+
+/** One valid, canonical, never-seen child of `parent` (always different from it), or undefined when the space looks exhausted. */
 export function proposeCryptoChild(parent: CryptoStrategySpec, rng: Rng, seen: ReadonlySet<string>): { spec: CryptoStrategySpec; mutationOp: CryptoMutationOp } | undefined {
+  const parentHash = hashCryptoSpec(parent);
+  const ops = eligibleOps(parent);
   for (let a = 0; a < MAX_PROPOSAL_ATTEMPTS; a += 1) {
-    const op = pick(rng, CRYPTO_MUTATION_OPS);
+    const op = pick(rng, ops);
     let child: CryptoStrategySpec;
     try {
       child = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(parent, op, rng)));
     } catch {
       continue;
     }
-    if (!seen.has(hashCryptoSpec(child))) return { spec: child, mutationOp: op };
+    const h = hashCryptoSpec(child);
+    if (h !== parentHash && !seen.has(h)) return { spec: child, mutationOp: op };
+  }
+  return undefined;
+}
+
+/** Two distinct eligible ops applied in sequence (both steps valid); label `compound:<opA>+<opB>`. */
+export function proposeCompoundChild(parent: CryptoStrategySpec, rng: Rng, seen: ReadonlySet<string>): { spec: CryptoStrategySpec; mutationOp: string } | undefined {
+  const parentHash = hashCryptoSpec(parent);
+  for (let a = 0; a < MAX_COMPOUND_ATTEMPTS; a += 1) {
+    const first = pick(rng, eligibleOps(parent));
+    let mid: CryptoStrategySpec;
+    let child: CryptoStrategySpec;
+    let second: CryptoMutationOp;
+    try {
+      mid = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(parent, first, rng)));
+      second = pick(rng, eligibleOps(mid).filter((op) => op !== first));
+      child = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(mid, second, rng)));
+    } catch {
+      continue;
+    }
+    const h = hashCryptoSpec(child);
+    if (h !== parentHash && h !== hashCryptoSpec(mid) && !seen.has(h)) return { spec: child, mutationOp: `compound:${first}+${second}` };
   }
   return undefined;
 }
