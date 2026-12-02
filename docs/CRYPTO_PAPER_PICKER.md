@@ -9,11 +9,12 @@ Delisted coverage is `MISSING` and survivorship is disclosed everywhere (`delist
 
 ## Candidates (frozen)
 
-| id | trialSeq | dev run | strategy hash | unseal token |
-|---|---|---|---|---|
-| `crypto_seq364` (default) | 364 | 46812960974 | `08ad3ce7…3678` | `UNSEAL-CRYPTO-08AD3CE7` |
-| `crypto_seq100` | 100 | 46801470339 | `bc184b4d…e64f` | `UNSEAL-CRYPTO-BC184B4D` |
-| `crypto_seq387` | 387 | 46986859000 | `e29c602a…0835` | `UNSEAL-CRYPTO-E29C602A` |
+| id | trialSeq | dev run | strategy hash | default universe | unseal token |
+|---|---|---|---|---|---|
+| `crypto_seq364` (default) | 364 | 46812960974 | `08ad3ce7…3678` | v1 (12 pairs) | `UNSEAL-CRYPTO-08AD3CE7` |
+| `crypto_seq100` | 100 | 46801470339 | `bc184b4d…e64f` | v1 (12 pairs) | `UNSEAL-CRYPTO-BC184B4D` |
+| `crypto_seq387` | 387 | 46986859000 | `e29c602a…0835` | v1 (12 pairs) | `UNSEAL-CRYPTO-E29C602A` |
+| `crypto_v2_seq390` | 390 | 46990942110 | `ae471fa3…15e4` | v2 (26 pairs) | `UNSEAL-CRYPTO-AE471FA3` |
 
 Specs are copied verbatim from the dev-ledger artifacts and re-verified with `hashCryptoSpec` at module load. All were
 `EXPLORATORY_REJECT_GATE` in dev (they did not clear the DSR / Holm gates). They are tracked as exploratory hypotheses
@@ -24,6 +25,13 @@ instead of going to cash) was the best exploratory trial of the fresh dev search
 failed the gates). It is stamped `exploratory: true`, `proven: false`, `delistedCoverage: "MISSING"`, `survivorshipDisclosure: true`, `defaultUniverse: "v1"`
 (the 12-pair dev universe it was found on); the opt-in `--universe v2` (26 pairs) is still allowed. Its unseal token is derived from the hash by `unsealTokenFor`.
 It is selectable in `crypto-paper-picker.yml` and `autoresearch-crypto-holdout.yml`; the holdout stays one-shot, never dispatched without Auditor approval.
+
+`crypto_v2_seq390` is the best exploratory trial of the first 26-pair v2 dev search (run 46990942110; trialSeq 390; hash `ae471fa37eea7f5d9a773dad9e17fa51fef4067cfbdcb5f951ee5b7e812415e4`).
+It uses a slow 240h cadence, top-3 equal weight, positive scores only, rank hysteresis 6, a 336h min-hold, and `riskOffBtcWeight: 0.5`.
+Dev excess-BTC Sharpe was about 1.55, but deflated Sharpe was about 0.12 and Holm p was 1, so it failed the gates (`EXPLORATORY_REJECT_GATE`).
+It is stamped `exploratory: true`, `proven: false`, `delistedCoverage: "MISSING"`, `survivorshipDisclosure: true`, and `defaultUniverse: "v2"`.
+The paper picker and the one-shot holdout both resolve it to the 26-pair v2 universe unless `--universe` overrides. Its unseal token is `UNSEAL-CRYPTO-AE471FA3`
+(from `unsealTokenFor`). It is selectable in both workflows; the holdout stays one-shot and must not be dispatched without Auditor approval. Default cost is 50 bps/side and `execution_delay_bars` is 1.
 
 ## Honest gates (unchanged)
 
