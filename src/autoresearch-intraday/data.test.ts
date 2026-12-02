@@ -7,7 +7,8 @@ import test from "node:test";
 import type { CanonicalTenMinuteBar, SecurityMasterRecord, TenMinuteRangeReply } from "../contracts";
 import { intradaySessionSpec } from "../intraday";
 import { MemoryObjectClient } from "../object-store";
-import { buildTenMinRangeManifest, readTenMinRangeManifest, tenMinRangeFileKey, writeTenMinRangeFetch, writeTenMinRangeManifest } from "../tenmin-range-reply-dust";
+import { sealTenMinRangeCompactV2 } from "../tenmin-range-entries";
+import { buildTenMinRangeManifest, readTenMinRangeManifest, tenMinRangeFileKey, writeTenMinRangeFetch, writeTenMinRangeManifest, type TenMinRangeTickerFetch } from "../tenmin-range-reply-dust";
 import { cell, saveIntradayColumnar } from "./columnar";
 import {
   buildIntradayColumnar,
@@ -304,12 +305,14 @@ const dvOf = (k: number, d: string): number => (k === 11 && d >= "2025-03-03" ? 
 const NEVER = ids2.slice(12);
 const b64 = (v: string): string => Buffer.from(v, "utf8").toString("base64url");
 
-async function sealedRanges2(store: MemoryObjectClient): Promise<void> {
+/** `compact` = the production format (compact v2 manifest + entries object, `sessionDates` hydrated as []); false = fat v1. */
+async function sealedRanges2(store: MemoryObjectClient, compact = true): Promise<void> {
   for (const r of RANGES2) {
     const sessions = SESSIONS2.filter((d) => d >= r.calendarFrom && d <= r.calendarTo && d <= W2.to);
     const fetchFrom = sessions[0]!;
     const fetchTo = sessions.at(-1)!;
     const securities = [];
+    const doneFetches = new Map<string, { securityId: string; fetch: TenMinRangeTickerFetch }>();
     for (const [k, id] of [...ids2, "SYNSPY"].entries()) {
       const sym = id === "SYNSPY" ? "SPY" : `SYM${k}`;
       const results: string[] = [];
@@ -334,12 +337,14 @@ async function sealedRanges2(store: MemoryObjectClient): Promise<void> {
       }));
       const { fetch } = await writeTenMinRangeFetch(store, pages, { provider: "massive-stocks", calendarFrom: r.calendarFrom, calendarTo: r.calendarTo, fetchFrom, fetchTo });
       securities.push({ securityId: id, dataset: "stocks-aggregates-10m" as const, fetches: [fetch], sessionDates: fetch.sessionDates });
+      doneFetches.set(`${id}|${fetchFrom}|${fetchTo}`, { securityId: id, fetch });
     }
-    await writeTenMinRangeManifest(store, buildTenMinRangeManifest({ provider: "massive-stocks", from: r.calendarFrom, to: r.calendarTo, securities }));
+    if (compact) await sealTenMinRangeCompactV2({ store, provider: "massive-stocks", from: r.calendarFrom, to: r.calendarTo, doneFetches, gaps: [], delistedCoverage: "MISSING" });
+    else await writeTenMinRangeManifest(store, buildTenMinRangeManifest({ provider: "massive-stocks", from: r.calendarFrom, to: r.calendarTo, securities }));
   }
 }
 
-async function remote2(): Promise<MemoryObjectClient> {
+async function remote2(compact = true): Promise<MemoryObjectClient> {
   const store = new MemoryObjectClient();
   await store.put(SECURITY_MASTER_KEY, enc.encode(JSON.stringify(MASTER2)));
   await store.put(CORPORATE_ACTIONS_KEY, enc.encode(""));
@@ -351,7 +356,7 @@ async function remote2(): Promise<MemoryObjectClient> {
   }
   for (const [mo, lines] of byMonth) await store.put(`permanent/daily-bars/${mo}.jsonl`, enc.encode(`${lines.join("\n")}\n`));
   await store.put("permanent/daily-bars/2026-09.jsonl", enc.encode('{"securityId":"SYN0001","sessionDate":"2026-09-01","close":1,"volume":1}\n'));
-  await sealedRanges2(store);
+  await sealedRanges2(store, compact);
   return store;
 }
 
@@ -510,6 +515,91 @@ test("two-phase PIT sync: 2026 / traversal keys stay refused fail-closed (daily,
     await syncIntradayData({ reader: { get: async (k) => (gets.push(k), store.get(k)), list: (p) => store.list(p) }, dest, window: W2, n: 10 });
     assert.ok(!gets.some((k) => k.includes("2026")));
     assert.ok(!tree(dest).some((f) => f.includes("2026")));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Real-writer roundtrip: production compact-v2 sealing -> two-phase sync -> build (barsDecoded=0 regression)
+// ---------------------------------------------------------------------------------------------
+const volOfBar = (k: number, d: string, i: number): number => 100 + ((k * 31 + SESSIONS2.indexOf(d) * 7 + i * 3) % 50);
+
+test("real writer roundtrip: compact v2 manifests (sessionDates hydrated as []) sync and decode to exact OHLCV values", async () => {
+  const root = tmp();
+  try {
+    const store = await remote2(true);
+    const manifest = (await readTenMinRangeManifest(store, RANGES2[0]!.calendarFrom, RANGES2[0]!.calendarTo))!;
+    assert.equal(manifest.schemaVersion, "tenmin-range-reply-dust-manifest-compact-v2", "fixture must use the production compact format");
+    assert.ok(manifest.securities.every((sec) => sec.fetches.every((f) => f.sessionDates.length === 0 && f.files.every((x) => x.sessionDates.length === 0))), "compact hydrate leaves session dates empty");
+    const dest = join(root, "two");
+    const counts = await syncIntradayData({ reader: { get: (k) => store.get(k), list: (p) => store.list(p) }, dest, window: W2, n: 10 });
+    assert.ok(counts.tenminObjectsMatched! > 0);
+    const daily = await loadIntradayDaily(dest, W2);
+    const data = await buildIntradayColumnar({ daily, bars: replyDustBarsSource(dest, W2), window: W2, n: 10, manifestSha256: intradayDataManifestSha256(dest, W2, 10) });
+    assert.ok(data.coverage!.barsDecoded! > 0 && data.coverage!.validBars! > 0, JSON.stringify(data.coverage));
+    // Exact values for a known (session, slot, bar): D = 2025-02-03, SYN0001 (k=0), bars 5 and 38.
+    const universes = intradayUniverses(daily, W2, 10);
+    const D = "2025-02-03";
+    const s = data.dates.indexOf(D);
+    const slot = universes.find((u) => u.sessionDate === D)!.ids.indexOf("SYN0001");
+    assert.ok(s >= 0 && slot >= 0);
+    for (const i of [0, 5, 38]) {
+      const c = cell(10, s, i, slot);
+      assert.equal(data.valid[c], 1);
+      assert.ok(Math.abs(data.open[c]! - (10 + i / 100)) < 1e-9, `open ${data.open[c]}`);
+      assert.ok(Math.abs(data.close[c]! - (10 + i / 100)) < 1e-9, `close ${data.close[c]}`);
+      assert.ok(Math.abs(data.high[c]! - (10.1 + i / 100)) < 1e-9, `high ${data.high[c]}`);
+      assert.ok(Math.abs(data.low[c]! - (9.9 + i / 100)) < 1e-9, `low ${data.low[c]}`);
+      assert.ok(Math.abs(data.vwap[c]! - (10 + i / 100)) < 1e-9, `vwap ${data.vwap[c]}`);
+      assert.equal(data.volume[c], volOfBar(0, D, i));
+    }
+    // vol z is populated (>= 10 prior same-interval observations are decoded from the compact manifests).
+    assert.ok(Number.isFinite(data.volZ[cell(10, s, 5, slot)]!), "vol z must be finite once prior sessions decode");
+    // Fat v1 manifests give byte-identical arrays (compact vs fat format cannot change the cache).
+    const fatStore = await remote2(false);
+    const fat = join(root, "fat");
+    await syncIntradayData({ reader: { get: (k) => fatStore.get(k), list: (p) => fatStore.list(p) }, dest: fat, window: W2, n: 10 });
+    const fatData = await buildIntradayColumnar({ daily: await loadIntradayDaily(fat, W2), bars: replyDustBarsSource(fat, W2), window: W2, n: 10 });
+    saveIntradayColumnar(join(root, "c-compact"), data);
+    saveIntradayColumnar(join(root, "c-fat"), fatData);
+    for (const f of readdirSync(join(root, "c-compact")).filter((x) => x.endsWith(".bin"))) assert.deepEqual(readFileSync(join(root, "c-compact", f)), readFileSync(join(root, "c-fat", f)), f);
+    assert.deepEqual(data.coverage, fatData.coverage);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fail closed: an empty, no-valid-bar, missing-page or corrupt-page build throws (never a silent all-NaN cache)", async () => {
+  const root = tmp();
+  try {
+    const store = await remote2(true);
+    const dest = join(root, "d");
+    await syncIntradayData({ reader: { get: (k) => store.get(k), list: (p) => store.list(p) }, dest, window: W2, n: 10 });
+    const daily = await loadIntradayDaily(dest, W2);
+    const build = (bars: BarsSource) => buildIntradayColumnar({ daily, bars, window: W2, n: 10 });
+    await assert.rejects(build(async () => new Map()), /INTRADAY_DATA:no-bars-decoded/u);
+    const noTrade: BarsSource = async (_ri, union, wanted) => {
+      const out = new Map<string, Map<string, CanonicalTenMinuteBar[]>>();
+      for (const id of union) out.set(id, new Map([...wanted].map((d) => [d, Array.from({ length: intradaySessionSpec(d).expectedIntervals }, (_, b) => ({ securityId: id, sessionDate: d, intervalIndex: b, state: "NO_TRADE" }) as unknown as CanonicalTenMinuteBar)])));
+      return out;
+    };
+    await assert.rejects(build(noTrade), /INTRADAY_DATA:no-valid-bars/u);
+    // A needed page that is not on disk, or corrupted on disk, is a hard error.
+    const pages = tree(dest).filter((f) => f.endsWith(".rdust") && f.includes(b64("SYN0001") + "."));
+    assert.ok(pages.length >= 2);
+    const victim = join(dest, pages[0]!);
+    const good = readFileSync(victim);
+    const bad = Buffer.from(good);
+    bad[bad.length - 1] = bad[bad.length - 1]! ^ 0xff;
+    writeFileSync(victim, bad);
+    await assert.rejects(build(replyDustBarsSource(dest, W2)), /INTRADAY_DATA:page-|REPLY_DUST|zstd|decode/iu);
+    writeFileSync(victim, good.subarray(0, good.length - 3));
+    await assert.rejects(build(replyDustBarsSource(dest, W2)), /INTRADAY_DATA:page-length/u);
+    rmSync(victim);
+    await assert.rejects(build(replyDustBarsSource(dest, W2)), /INTRADAY_DATA:page-missing/u);
+    writeFileSync(victim, good);
+    assert.ok((await build(replyDustBarsSource(dest, W2))).coverage!.validBars! > 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

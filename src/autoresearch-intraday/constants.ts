@@ -31,7 +31,7 @@ export const UNIVERSE_SIZE = 500;
 export const LIQUIDITY_LOOKBACK_SESSIONS = 20;
 export const VOL_Z_LOOKBACK_SESSIONS = 20;
 export const VOL_Z_MIN_OBSERVATIONS = 10;
-export const INTRADAY_CACHE_VERSION = 1;
+export const INTRADAY_CACHE_VERSION = 2;
 export const SESSIONS_PER_YEAR = 252;
 export const INTRADAY_FOLDS = 5;
 

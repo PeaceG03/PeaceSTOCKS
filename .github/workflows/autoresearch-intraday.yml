@@ -125,7 +125,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/intraday-cache
-          key: autoresearch-intraday-v1-${{ steps.intradaykey.outputs.manifest_sha256 }}-${{ hashFiles('src/**/*.ts', 'pnpm-lock.yaml') }}
+          key: autoresearch-intraday-v2-${{ steps.intradaykey.outputs.manifest_sha256 }}-${{ hashFiles('src/**/*.ts', 'pnpm-lock.yaml') }}
       - name: Build intraday columnar cache
         if: ${{ steps.intradaycache.outputs.cache-hit != 'true' }}
         env:
