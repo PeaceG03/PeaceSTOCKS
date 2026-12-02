@@ -1,0 +1,129 @@
+name: Crypto v2 autoresearch loop (26 pairs, read-only, dev-only, Coinbase public data)
+# Manual-only Zone 1 CRYPTO v2 autoresearch run (docs/AUTORESEARCH_CRYPTO.md; opt-in). Same loop, judge and gates as the v1 crypto
+# workflow on the wider 26-pair universe (src/autoresearch-crypto/universe.ts UNIVERSE_V2), against its OWN ledger
+# autoresearch-crypto-v2-ledger/ and its OWN cache key (the v1 crypto cache is never touched). Fetches, read-only and without
+# any API key, the public Coinbase Exchange 1h candles over the development window only (never the sealed holdout). Pairs listed
+# mid-window are point-in-time eligible only after firstValidBarIndex + 168h (no forward fill). Fills are delayed >= 1 bar, costs
+# default to 50 bps per side (floor 35). No secrets, no R2, no Massive, no broker, no orders. Never pushes; new trial lines are
+# uploaded as an aggregate-only artifact. Exploratory only: delisted coverage MISSING, survivorship disclosed, never proven.
+on:
+  workflow_dispatch:
+    inputs:
+      max_trials:
+        description: "Maximum trials this run (budget cap)"
+        required: false
+        default: "20"
+      max_seconds:
+        description: "Maximum seconds of trial evaluation this run (budget cap)"
+        required: false
+        default: "600"
+      seed:
+        description: "Mutation seed (deterministic and resumable)"
+        required: false
+        default: "1"
+      cost_bps:
+        description: "Cost per side in bps (refused below 35)"
+        required: false
+        default: "50"
+      execution_delay_bars:
+        description: "Fill delay in bars after the signal bar close (refused below 1; 15m bars require >= 2)"
+        required: false
+        default: "1"
+permissions:
+  contents: read
+concurrency:
+  group: autoresearch-crypto-v2
+  cancel-in-progress: false
+jobs:
+  autoresearch-crypto-v2:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Validate budget inputs (cost floor 35 bps per side, delay floor 1 bar)
+        env:
+          MAX_TRIALS: ${{ inputs.max_trials }}
+          MAX_SECONDS: ${{ inputs.max_seconds }}
+          SEED: ${{ inputs.seed }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          DELAY_BARS: ${{ inputs.execution_delay_bars }}
+        run: |
+          set -euo pipefail
+          for v in "$MAX_TRIALS" "$MAX_SECONDS" "$SEED" "$COST_BPS" "$DELAY_BARS"; do
+            if ! [[ "$v" =~ ^[0-9]{1,6}$ ]]; then echo "::error::inputs must be plain integers"; exit 1; fi
+          done
+          if [ "$COST_BPS" -lt 35 ]; then echo "::error::cost_bps below the 35 bps/side floor"; exit 1; fi
+          if [ "$COST_BPS" -gt 500 ]; then echo "::error::cost_bps above 500"; exit 1; fi
+          if [ "$DELAY_BARS" -lt 1 ]; then echo "::error::execution_delay_bars below the 1-bar floor"; exit 1; fi
+          if [ "$DELAY_BARS" -gt 12 ]; then echo "::error::execution_delay_bars above 12"; exit 1; fi
+          if [ "$MAX_TRIALS" -gt 500 ] || [ "$MAX_SECONDS" -gt 10800 ]; then echo "::error::budget above the per-run cap"; exit 1; fi
+      - name: Committed crypto ledgers (v1 and v2) are valid
+        run: pnpm -s exec tsx src/autoresearch-crypto-v2-ledger-check.ts HEAD
+      # Separate v2 cache: the key prefix differs from the v1 crypto cache and covers the universe (universe.ts) and the v2 sync file,
+      # plus the shared files that decide the raw OHLCV bytes (window / grid, fetch + parse, columnar build). v1 never reads this key.
+      # The reader re-verifies version, SHA-256, dev window and stamps and fails closed on any mismatch.
+      - name: Restore crypto v2 columnar cache
+        id: cryptocache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/crypto-v2-cache
+          key: autoresearch-crypto-v2-v1-${{ hashFiles('src/autoresearch-crypto/universe.ts', 'src/autoresearch-crypto/v2-sync-cli.ts', 'src/autoresearch-crypto/config.ts', 'src/autoresearch-crypto/coinbase-client.ts', 'src/autoresearch-crypto/columnar-cache.ts') }}
+      - name: Sync Coinbase public candles for the 26-pair v2 universe (dev window only, read-only)
+        if: ${{ steps.cryptocache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-crypto/v2-sync-cli.ts --out "$RUNNER_TEMP/crypto-v2-cache"
+      - name: Run crypto v2 autoresearch loop (dev-only, delayed fills, budget-capped)
+        env:
+          MAX_TRIALS: ${{ inputs.max_trials }}
+          MAX_SECONDS: ${{ inputs.max_seconds }}
+          SEED: ${{ inputs.seed }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          DELAY_BARS: ${{ inputs.execution_delay_bars }}
+          RUN_ID: gha-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cp -R autoresearch-crypto-v2-ledger "$RUNNER_TEMP/autoresearch-crypto-v2-ledger"
+          mkdir -p autoresearch-crypto-v2-report
+          pnpm -s exec tsx src/autoresearch-crypto/v2-cli.ts run \
+            --cache "$RUNNER_TEMP/crypto-v2-cache" \
+            --ledger-dir "$RUNNER_TEMP/autoresearch-crypto-v2-ledger" \
+            --out autoresearch-crypto-v2-report/summary.json \
+            --seed "$SEED" \
+            --max-trials "$MAX_TRIALS" \
+            --max-seconds "$MAX_SECONDS" \
+            --cost-bps "$COST_BPS" \
+            --execution-delay-bars "$DELAY_BARS" \
+            --run-id "$RUN_ID"
+      - name: Verify run ledger and extract new trial lines
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-crypto-v2-ledger-check.ts HEAD --ledger-dir "$RUNNER_TEMP/autoresearch-crypto-v2-ledger"
+          committed="$(wc -c < autoresearch-crypto-v2-ledger/trials.jsonl)"
+          tail -c +"$((committed + 1))" "$RUNNER_TEMP/autoresearch-crypto-v2-ledger/trials.jsonl" > autoresearch-crypto-v2-report/new-trials.jsonl
+          echo "new trial lines: $(wc -l < autoresearch-crypto-v2-report/new-trials.jsonl)"
+      - name: Aggregate-only artifact check
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-artifact-check.ts autoresearch-crypto-v2-report/summary.json autoresearch-crypto-v2-report/new-trials.jsonl
+          pnpm -s exec tsx src/autoresearch-crypto/artifact-check.ts autoresearch-crypto-v2-report/summary.json autoresearch-crypto-v2-report/new-trials.jsonl
+      - name: Upload aggregate crypto autoresearch report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoresearch-crypto-v2-report
+          path: autoresearch-crypto-v2-report/
+          if-no-files-found: error
+          retention-days: 30

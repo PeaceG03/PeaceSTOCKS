@@ -64,3 +64,7 @@ jobs:
       # heldOutEvaluated false, delistedCoverage MISSING, Coinbase fee/delay floors, aggregate-only, append-only. Read-only git.
       - name: Crypto autoresearch ledger is valid and append-only against main
         run: pnpm -s exec tsx src/autoresearch-crypto-ledger-check.ts origin/main
+      # autoresearch-crypto-v2-ledger/ (src/autoresearch-crypto-v2-ledger-check.ts, which re-verifies the v1 crypto ledger too): v2 manifest
+      # (universeSize 26), hash chain, EXPLORATORY_* only, heldOutEvaluated false, delistedCoverage MISSING, floors, aggregate-only, append-only.
+      - name: Crypto v1 + v2 autoresearch ledgers are valid and append-only against main
+        run: pnpm -s exec tsx src/autoresearch-crypto-v2-ledger-check.ts origin/main

@@ -69,6 +69,18 @@ export const CRYPTO_LEDGER_MANIFEST = {
   statuses: ["EXPLORATORY_KEEP", "EXPLORATORY_REVERT", "EXPLORATORY_REJECT_GATE"],
 } as const;
 
+/**
+ * A ledger "profile": the directory name, the pinned universe size and the exact manifest a ledger directory must carry.
+ * The default (v1) is the committed 12-pair `autoresearch-crypto-ledger/`; the v2 profile (v2.ts) is the separate 26-pair
+ * `autoresearch-crypto-v2-ledger/`. Every check below defaults to v1, so v1 behaviour is unchanged.
+ */
+export interface CryptoLedgerProfile {
+  rel: string;
+  universeSize: number;
+  manifest: unknown;
+}
+export const CRYPTO_V1_LEDGER_PROFILE: CryptoLedgerProfile = { rel: CRYPTO_LEDGER_REL, universeSize: UNIVERSE_SIZE, manifest: CRYPTO_LEDGER_MANIFEST };
+
 export interface CryptoTrialBody {
   track: typeof TRACK;
   venue: typeof VENUE;
@@ -145,7 +157,7 @@ function splitLines(text: string, file: string, problems: string[]): unknown[] {
 const isHex64 = (v: unknown): boolean => typeof v === "string" && /^[0-9a-f]{64}$/u.test(v);
 
 /** Problems with one trial line's own content (no chain position checks). */
-export function cryptoTrialLineProblems(r: Partial<CryptoTrialRecord>, at: string): string[] {
+export function cryptoTrialLineProblems(r: Partial<CryptoTrialRecord>, at: string, universeSize: number = UNIVERSE_SIZE): string[] {
   const out: string[] = [];
   if (r.track !== TRACK) out.push(`${at}:track`);
   if (r.venue !== VENUE) out.push(`${at}:venue`);
@@ -158,7 +170,7 @@ export function cryptoTrialLineProblems(r: Partial<CryptoTrialRecord>, at: strin
   if (r.delistedCoverage !== DELISTED_COVERAGE) out.push(`${at}:delistedCoverage`);
   if (r.survivorshipDisclosure !== true) out.push(`${at}:survivorshipDisclosure`);
   if (r.zone !== "dev") out.push(`${at}:zone`);
-  if (r.universeSize !== UNIVERSE_SIZE) out.push(`${at}:universeSize`);
+  if (r.universeSize !== universeSize) out.push(`${at}:universeSize`);
   if (!isHex64(r.dataContentSha256)) out.push(`${at}:dataContentSha256`);
   if (typeof r.runId !== "string" || !/^[A-Za-z0-9._:-]{1,80}$/u.test(r.runId)) out.push(`${at}:runId`);
   const c = r.evalConfig;
@@ -196,7 +208,7 @@ export function cryptoTrialLineProblems(r: Partial<CryptoTrialRecord>, at: strin
   return out;
 }
 
-export function verifyCryptoTrialsText(text: string): { records: CryptoTrialRecord[]; problems: string[] } {
+export function verifyCryptoTrialsText(text: string, universeSize: number = UNIVERSE_SIZE): { records: CryptoTrialRecord[]; problems: string[] } {
   const problems: string[] = [];
   if (/\bPROVEN\b/u.test(text)) problems.push("trials:forbidden-status-PROVEN");
   const rows = splitLines(text, "trials", problems) as CryptoTrialRecord[];
@@ -212,7 +224,7 @@ export function verifyCryptoTrialsText(text: string): { records: CryptoTrialReco
     if (r.prevHash !== prev) problems.push(`${at}:prevHash`);
     if (r.hash !== recordHash(r as unknown as Record<string, unknown>)) problems.push(`${at}:hash`);
     if (r.cumulativeSearchTrials !== k + 1) problems.push(`${at}:cumulativeSearchTrials`);
-    problems.push(...cryptoTrialLineProblems(r, at));
+    problems.push(...cryptoTrialLineProblems(r, at, universeSize));
     // seed markers are pinned to their position: the very first trial is the only `seed`; every later template restart is `seed_restart`
     if (r.mutationOp === "seed" && k !== 0) problems.push(`${at}:seed-marker-not-at-trialSeq-0`);
     if (r.mutationOp === "seed_restart" && k === 0) problems.push(`${at}:seed_restart-at-trialSeq-0`);
@@ -225,12 +237,12 @@ export function verifyCryptoTrialsText(text: string): { records: CryptoTrialReco
   return { records: rows, problems };
 }
 
-export function cryptoManifestProblems(text: string | undefined): string[] {
+export function cryptoManifestProblems(text: string | undefined, manifest: unknown = CRYPTO_LEDGER_MANIFEST): string[] {
   if (text === undefined) return ["manifest:missing"];
   if (/\bPROVEN\b/u.test(text)) return ["manifest:forbidden-status-PROVEN"];
   try {
     const m = JSON.parse(text) as unknown;
-    return JSON.stringify(m) === JSON.stringify(CRYPTO_LEDGER_MANIFEST) ? [] : ["manifest:mismatch"];
+    return JSON.stringify(m) === JSON.stringify(manifest) ? [] : ["manifest:mismatch"];
   } catch {
     return ["manifest:not-json"];
   }
@@ -249,10 +261,10 @@ export function assertCryptoLedgerDir(dir: string, repoRoot?: string): void {
 }
 
 /** Every problem of a ledger directory's own content (no git). */
-export function cryptoLedgerDirProblems(dir: string): { records: CryptoTrialRecord[]; problems: string[] } {
+export function cryptoLedgerDirProblems(dir: string, profile: CryptoLedgerProfile = CRYPTO_V1_LEDGER_PROFILE): { records: CryptoTrialRecord[]; problems: string[] } {
   const read = (f: string): string | undefined => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8") : undefined);
-  const problems: string[] = [...cryptoManifestProblems(read(MANIFEST_FILE))];
-  const { records, problems: tp } = verifyCryptoTrialsText(read(TRIALS_FILE) ?? "");
+  const problems: string[] = [...cryptoManifestProblems(read(MANIFEST_FILE), profile.manifest)];
+  const { records, problems: tp } = verifyCryptoTrialsText(read(TRIALS_FILE) ?? "", profile.universeSize);
   problems.push(...tp);
   const headText = read(`${TRIALS_FILE}.head`);
   if (records.length) {
@@ -275,14 +287,14 @@ export function cryptoLedgerDirProblems(dir: string): { records: CryptoTrialReco
 export class CryptoLedger {
   readonly trialsPath: string;
   readonly headPath: string;
-  constructor(readonly dir: string) {
+  constructor(readonly dir: string, readonly profile: CryptoLedgerProfile = CRYPTO_V1_LEDGER_PROFILE) {
     assertCryptoLedgerDir(dir);
     this.trialsPath = join(dir, TRIALS_FILE);
     this.headPath = `${this.trialsPath}.head`;
   }
 
   read(): CryptoTrialRecord[] {
-    const { records, problems } = cryptoLedgerDirProblems(this.dir);
+    const { records, problems } = cryptoLedgerDirProblems(this.dir, this.profile);
     if (problems.length) throw new Error(`${CRYPTO_LEDGER_TAMPERED}:${problems.join(",")}`);
     return records;
   }
@@ -294,7 +306,7 @@ export class CryptoLedger {
     if (records.some((r) => r.strategyHash === body.strategyHash)) throw new Error(`${CRYPTO_LEDGER_TAMPERED}:duplicate-strategyHash`);
     const unhashed = finiteJson({ trialSeq, prevHash: records.at(-1)?.hash ?? GENESIS_HASH, ...body });
     const rec = { ...unhashed, hash: recordHash(unhashed as unknown as Record<string, unknown>) } as CryptoTrialRecord;
-    const own = cryptoTrialLineProblems(rec, "append");
+    const own = cryptoTrialLineProblems(rec, "append", this.profile.universeSize);
     if (own.length) throw new Error(`${CRYPTO_LEDGER_TAMPERED}:refusing-append:${own.join(",")}`);
     mkdirSync(this.dir, { recursive: true });
     appendFileSync(this.trialsPath, `${JSON.stringify(rec)}\n`, { flag: "a" });
@@ -305,11 +317,11 @@ export class CryptoLedger {
 }
 
 /** Initialize an empty ledger directory (manifest + empty trials/promoted). Refuses a non-empty one. */
-export function initCryptoLedger(dir: string): void {
+export function initCryptoLedger(dir: string, profile: CryptoLedgerProfile = CRYPTO_V1_LEDGER_PROFILE): void {
   assertCryptoLedgerDir(dir);
   if (existsSync(join(dir, TRIALS_FILE)) && readFileSync(join(dir, TRIALS_FILE), "utf8").length) throw new Error(`${CRYPTO_LEDGER_TAMPERED}:init-non-empty`);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, MANIFEST_FILE), `${JSON.stringify(CRYPTO_LEDGER_MANIFEST, null, 2)}\n`);
+  writeFileSync(join(dir, MANIFEST_FILE), `${JSON.stringify(profile.manifest, null, 2)}\n`);
   writeFileSync(join(dir, TRIALS_FILE), "");
   writeFileSync(join(dir, PROMOTED_FILE), "");
 }

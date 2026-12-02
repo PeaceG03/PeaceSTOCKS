@@ -13,10 +13,17 @@ Delisted coverage is `MISSING` and survivorship is disclosed everywhere (`delist
 |---|---|---|---|---|
 | `crypto_seq364` (default) | 364 | 46812960974 | `08ad3ce7…3678` | `UNSEAL-CRYPTO-08AD3CE7` |
 | `crypto_seq100` | 100 | 46801470339 | `bc184b4d…e64f` | `UNSEAL-CRYPTO-BC184B4D` |
+| `crypto_seq387` | 387 | 46986859000 | `e29c602a…0835` | `UNSEAL-CRYPTO-E29C602A` |
 
-Specs are copied verbatim from the dev-ledger artifacts and re-verified with `hashCryptoSpec` at module load. Both were
+Specs are copied verbatim from the dev-ledger artifacts and re-verified with `hashCryptoSpec` at module load. All were
 `EXPLORATORY_REJECT_GATE` in dev (they did not clear the DSR / Holm gates). They are tracked as exploratory hypotheses
 (`paperOnly`, `proven: false`, `PAPER_SHADOW_ONLY`). A custom spec is allowed only with `--spec-file` **and** `--expected-strategy-hash`.
+
+`crypto_seq387` (240h rebalance, top-3 equal weight, positive scores only, `riskOffBtcWeight: 0.5`: while the BTC regime filter is risk-off it holds a 50% BTC sleeve
+instead of going to cash) was the best exploratory trial of the fresh dev search (dev excess-BTC Sharpe about 0.98, but deflated Sharpe 0.03 and Holm p 1, so it
+failed the gates). It is stamped `exploratory: true`, `proven: false`, `delistedCoverage: "MISSING"`, `survivorshipDisclosure: true`, `defaultUniverse: "v1"`
+(the 12-pair dev universe it was found on); the opt-in `--universe v2` (26 pairs) is still allowed. Its unseal token is derived from the hash by `unsealTokenFor`.
+It is selectable in `crypto-paper-picker.yml` and `autoresearch-crypto-holdout.yml`; the holdout stays one-shot, never dispatched without Auditor approval.
 
 ## Honest gates (unchanged)
 
@@ -71,6 +78,22 @@ A positive result is a hypothesis for continued paper tracking only. Workflow `a
 * Slower cadence (`rebalanceEveryBars` 240; 336 already existed) and wider `rankHysteresis` (4, 6); mutator ops `adjust_btc_core`, `adjust_risk_off_btc`; two slow BTC-core seed templates.
 * `universe.ts`: opt-in `UNIVERSE_V2` (26 liquid `-USD` pairs, all online on the public products list when added). Point-in-time eligibility is unchanged and tested: a pair
   listed mid-window is never eligible before `firstValidBarIndex` + `MIN_HISTORY_HOURS` (168h) and the longest term lookback, and missing bars are never forward-filled.
-* **Limitation:** `UNIVERSE` (12 pairs) and `CRYPTO_CACHE_VERSION` are unchanged because the committed crypto ledger manifest pins `universeSize` 12 and the ledgers are protected.
-  Dev research on v2 needs a v2 ledger follow-up; here v2 is selectable (`--universe v2`) for the picker / holdout only and is exploratory.
+* **Limitation (resolved by the v2 dev search below):** `UNIVERSE` (12 pairs) and `CRYPTO_CACHE_VERSION` are unchanged because the committed crypto ledger manifest pins
+  `universeSize` 12 and the ledgers are protected; v2 is selectable (`--universe v2`) for the picker / holdout and is exploratory.
+
+## v2 dev search (26 pairs, separate ledger and cache)
+
+The opt-in 26-pair universe now has its own dev search, with **zero change to v1**: `src/autoresearch-crypto/config.ts`, `coinbase-client.ts`, `columnar-cache.ts`, `sync-cli.ts`,
+`autoresearch-crypto.yml` and `autoresearch-crypto-ledger/` are byte-identical.
+
+* `autoresearch-crypto-v2-ledger/`: `manifest.json` (`universeSize: 26`, `universeVersion: "v2"`, dev window 2024-06-01..2026-08-26, sealed holdout 2026-08-27..2026-11-20,
+  `costBpsPerSide: 50`, `executionDelayBars: 1`, DSR >= 0.5, Holm p <= 0.5, objective `excessBtcSharpe`), an empty `trials.jsonl` and an empty `promoted.jsonl`.
+* `src/autoresearch-crypto/v2.ts` (manifest + ledger profile), `v2-sync-cli.ts` (public Coinbase candles for the 26 pairs, dev window only), `v2-cli.ts run` (same loop, judge and
+  gates; `universe`/`ledgerProfile` are optional `runCryptoLoop` options that default to v1) and `src/autoresearch-crypto-v2-ledger-check.ts` (verifies **both** the v1 and the v2 ledger,
+  append-only against the base; also run in `tests.yml`).
+* `.github/workflows/autoresearch-crypto-v2.yml`: `workflow_dispatch` only, no schedule, `permissions: contents: read`, `environment: site`, main-ref guard, no secrets, no `${{ }}`
+  inside `run:`, its own cache key (`autoresearch-crypto-v2-v1-...`, keyed on `universe.ts`, `v2-sync-cli.ts` and the shared fetch/parse files), a `$RUNNER_TEMP` copy of the v2 ledger
+  (never pushes), aggregate-only artifact checks. **Not dispatched in this PR.**
+* Point-in-time: a pair listed mid-window is never eligible before `firstValidBarIndex + 168h` (and its term lookbacks); bars are never forward-filled. Results are exploratory only
+  (delisted coverage MISSING, survivorship disclosed), never proven.
 * `autoresearch-crypto.yml` is untouched.

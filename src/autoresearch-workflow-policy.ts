@@ -38,7 +38,7 @@ export function assertReadOnlyResearchWorkflow(file: string, yml: string): void 
   assert.equal(all.length, 1, file);
   assert.match(all[0]!.text, /^ {4}environment: site$/mu, `${file}: environment site`);
   assert.match(all[0]!.text, /^ {4}if: \$\{\{ github\.ref == 'refs\/heads\/main' \}\}$/mu, `${file}: main only`);
-  assert.match(c, /\nconcurrency:\n {2}group: [a-z-]+\n {2}cancel-in-progress: false\n/u, `${file}: concurrency`);
+  assert.match(c, /\nconcurrency:\n {2}group: [a-z0-9-]+\n {2}cancel-in-progress: false\n/u, `${file}: concurrency`);
   assert.doesNotMatch(yml, /holdout-eval|\bunseal\b/iu, `${file}: zero holdout-eval / unseal references`);
   assert.doesNotMatch(c, /PEACESTOCKS_R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b/u, `${file}: read keys only`);
   assert.doesNotMatch(c, /MASSIVE_API_KEY|CLOUDFLARE_API_TOKEN|NET_RERUN_DISPATCH_TOKEN|PEACESTOCKS_SITE_ALLOWED_EMAIL/u, file);
