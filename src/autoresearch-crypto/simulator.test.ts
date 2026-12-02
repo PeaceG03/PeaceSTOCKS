@@ -16,7 +16,9 @@ const BASE: CryptoStrategySpec = {
   positiveScoreOnly: false,
   rebalanceEveryBars: 24,
   minRebalanceDelta: 0,
-  regimeFilter: { enabled: false, feature: "btc_trend_168h", threshold: 0 },
+  rankHysteresis: 0,
+  minHoldBars: 0,
+  regimeFilter: { enabled: false, feature: "btc_trend_168h", threshold: 0, breadthThreshold: null },
   stop: { mode: "none", pct: 0.1 },
 };
 const CFG = { costBpsPerSide: 50, executionDelayBars: 1 };
@@ -194,17 +196,22 @@ test("dual benchmarks on the same grid: BTC buy-and-hold and equal-weight univer
 });
 
 test("5 chronological folds with purge/embargo >= maxLookbackBars + delay; aggregate metrics only", () => {
-  const folds = cryptoFolds(19_608, 338);
+  // live 1h dev grid: 19,608 bars; embargo = maxLookbackBars (1441) + delay (1) = 1442
+  const folds = cryptoFolds(19_608, 1442);
   assert.equal(folds.length, 5);
-  for (let k = 1; k < 5; k += 1) assert.ok(folds[k]!.fromBar - folds[k - 1]!.toBar - 1 >= 338, "embargo gap");
+  for (let k = 1; k < 5; k += 1) assert.ok(folds[k]!.fromBar - folds[k - 1]!.toBar - 1 >= 1442, "embargo gap");
+  for (const w of folds) assert.ok(w.toBar - w.fromBar + 1 >= 2400, `fold trading bars ${w.toBar - w.fromBar + 1}`);
   assert.equal(folds[4]!.toBar, 19_607);
   assert.throws(() => cryptoFolds(1000, 338), /fold-too-short/u);
   assert.throws(() => cryptoFolds(19_608, 0), /embargo/u);
-  const d = syntheticColumnar({ bars: 2400, seed: 4 });
+  const d = syntheticColumnar({ bars: 8000, seed: 4 });
   const f = computeCryptoFeatures(d);
+  const short = syntheticColumnar({ bars: 2400, seed: 4 });
+  assert.throws(() => evaluateCryptoSpec(short, computeCryptoFeatures(short), DEFAULT_CRYPTO_SEED_SPEC, CFG), /fold-too-short/u);
   const { metrics } = evaluateCryptoSpec(d, f, DEFAULT_CRYPTO_SEED_SPEC, CFG);
   assert.equal(metrics.folds, 5);
-  assert.equal(metrics.embargoBars, f.maxLookbackBars + 1);
+  assert.equal(f.maxLookbackBars, 1441);
+  assert.equal(metrics.embargoBars, 1442);
   assert.equal(metrics.foldExcessBtcSharpe.length, 5);
   assert.ok(metrics.meanCostBps === 0 || Math.abs(metrics.meanCostBps - 50) < 1e-9);
   for (const [key, v] of Object.entries(metrics)) if (!Array.isArray(v)) assert.ok(Number.isFinite(v), key);

@@ -17,9 +17,11 @@
  *                highest completed close since entry; never high/low, no intrabar lookahead); a hit
  *                schedules an exit at open(t + executionDelayBars) with full cost.
  *  5. signal     every `rebalanceEveryBars` bars, on completed bar t: causal features at t ->
- *                target weights (top-K by z-scored score, eligible pairs only, optional BTC trend
- *                regime filter -> defensive cash); skipped when sum |w_target - w_drifted| is below
- *                `minRebalanceDelta` (turnover band); otherwise an order for open(t + delay).
+ *                target weights (top-K by z-scored score, eligible pairs only, optional BTC trend +
+ *                breadth regime filter -> defensive cash; held pairs kept by rankHysteresis /
+ *                minHoldBars, but stop exits and risk-off ALWAYS override both); skipped when
+ *                sum |w_target - w_drifted| is below `minRebalanceDelta` (turnover band); otherwise
+ *                an order for open(t + delay).
  * Eligibility at t: valid bar at t, >= minHistoryBars grid bars since the pair's first valid bar
  * (listing-date honesty), and every term feature finite. An order still unfilled at the window end
  * pays `untradedEndPenaltyBps` on its pending notional.
@@ -67,14 +69,45 @@ export interface TargetResult {
   riskOff: boolean;
 }
 
-/** Target weights from causal features at completed bar t (pure; reads only index t of features). */
-export function targetWeightsAt(d: CryptoColumnar, f: CryptoFeatureSet, spec: CryptoStrategySpec, t: number): TargetResult {
+/** Portfolio state a routine rebalance may consult (all as of the completed close of bar t). */
+export interface RebalanceContext {
+  /** Drifted weights w_i(t). */
+  drift: readonly number[];
+  /** Bars since each held pair's entry fill (NaN when not held). */
+  ageBars: readonly number[];
+  /** Pairs with an in-flight stop exit: always target 0, never retained or re-entered. */
+  stopped: ReadonlySet<number>;
+}
+
+/** Regime gate at completed bar t: BTC trend >= threshold and, when set, breadth_720h >= breadthThreshold. */
+export function regimeRiskOff(f: CryptoFeatureSet, spec: CryptoStrategySpec, t: number): boolean {
+  if (!spec.regimeFilter.enabled) return false;
+  const reg = f.regime[spec.regimeFilter.feature][t]!;
+  if (!(Number.isFinite(reg) && reg >= spec.regimeFilter.threshold)) return true;
+  const bt = spec.regimeFilter.breadthThreshold;
+  if (bt !== null) {
+    const br = f.breadth_720h[t]!;
+    if (!(Number.isFinite(br) && br >= bt)) return true;
+  }
+  return false;
+}
+
+/**
+ * Target weights from causal features at completed bar t (pure; reads only index t of features).
+ * Without a context this is the fresh top-K target. With one (routine rebalance):
+ *  - regime risk-off -> all cash (overrides minHoldBars and rankHysteresis);
+ *  - stopped pairs -> 0 (overrides minHoldBars and rankHysteresis; never re-entered while in flight);
+ *  - held pairs younger than minHoldBars are kept (protected);
+ *  - held, eligible pairs ranked <= topK + rankHysteresis are kept (hysteresis);
+ *  - remaining slots up to topK go to the best-ranked eligible non-held pairs.
+ * A protected pair with no usable weight input (invalid bar / missing feature) keeps its drifted
+ * weight unchanged; all other selected pairs share the rest. Every target is >= 0 and sums to <= 1.
+ */
+export function targetWeightsAt(d: CryptoColumnar, f: CryptoFeatureSet, spec: CryptoStrategySpec, t: number, ctx?: RebalanceContext): TargetResult {
   const n = d.pairs.length;
   const target = new Array<number>(n).fill(0);
-  if (spec.regimeFilter.enabled) {
-    const reg = f.regime[spec.regimeFilter.feature][t]!;
-    if (!(Number.isFinite(reg) && reg >= spec.regimeFilter.threshold)) return { target, riskOff: true };
-  }
+  if (regimeRiskOff(f, spec, t)) return { target, riskOff: true };
+  const stopped = ctx?.stopped ?? new Set<number>();
   const hist = minHistoryBars(d.granularity);
   const eligible: number[] = [];
   for (let i = 0; i < n; i += 1) {
@@ -84,20 +117,45 @@ export function targetWeightsAt(d: CryptoColumnar, f: CryptoFeatureSet, spec: Cr
     if (spec.weighting === "inverse_vol" && !(f.values.vol_168h[i]![t]! > 0)) continue;
     eligible.push(i);
   }
-  if (eligible.length < 2) return { target, riskOff: false };
   const score = new Map<number, number>(eligible.map((i) => [i, 0]));
-  for (const term of spec.terms) {
-    const xs = eligible.map((i) => f.values[term.feature][i]![t]!);
-    const m = xs.reduce((a, b) => a + b, 0) / xs.length;
-    const sd = Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / Math.max(1, xs.length - 1));
-    eligible.forEach((i, k) => score.set(i, score.get(i)! + term.weight * (sd > 0 ? (xs[k]! - m) / sd : 0)));
+  if (eligible.length >= 2)
+    for (const term of spec.terms) {
+      const xs = eligible.map((i) => f.values[term.feature][i]![t]!);
+      const m = xs.reduce((a, b) => a + b, 0) / xs.length;
+      const sd = Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / Math.max(1, xs.length - 1));
+      eligible.forEach((i, k) => score.set(i, score.get(i)! + term.weight * (sd > 0 ? (xs[k]! - m) / sd : 0)));
+    }
+  const ranked = eligible.length >= 2 ? [...eligible].sort((a, b) => score.get(b)! - score.get(a)! || a - b).filter((i) => !spec.positiveScoreOnly || score.get(i)! > 0) : [];
+  const held = (i: number): boolean => !!ctx && ctx.drift[i]! > 0 && !stopped.has(i);
+  const protectedPairs: number[] = [];
+  const kept: number[] = [];
+  if (ctx) {
+    for (let i = 0; i < n; i += 1) if (held(i) && spec.minHoldBars > 0 && ctx.ageBars[i]! < spec.minHoldBars) protectedPairs.push(i);
+    const band = spec.topK + spec.rankHysteresis;
+    ranked.forEach((i, r) => {
+      if (held(i) && r < band && !protectedPairs.includes(i)) kept.push(i);
+    });
   }
-  const ranked = [...eligible].sort((a, b) => score.get(b)! - score.get(a)! || a - b);
-  const picks = ranked.filter((i) => !spec.positiveScoreOnly || score.get(i)! > 0).slice(0, spec.topK);
+  const picks: number[] = [...protectedPairs];
+  for (const i of kept) if (picks.length < spec.topK) picks.push(i);
+  for (const i of ranked) {
+    if (picks.length >= spec.topK) break;
+    if (!picks.includes(i) && !stopped.has(i)) picks.push(i);
+  }
   if (!picks.length) return { target, riskOff: false };
-  const raw = picks.map((i) => (spec.weighting === "inverse_vol" ? 1 / f.values.vol_168h[i]![t]! : 1));
-  const tot = raw.reduce((a, b) => a + b, 0);
-  picks.forEach((i, k) => (target[i] = Math.min(spec.maxSingleWeight, raw[k]! / tot)));
+  // protected pairs without a usable weight input keep their drifted weight; the rest share the remainder
+  const fixed = picks.filter((i) => !score.has(i));
+  const free = picks.filter((i) => score.has(i));
+  let rest = 1;
+  for (const i of fixed) {
+    target[i] = ctx!.drift[i]!;
+    rest -= target[i]!;
+  }
+  if (free.length && rest > 0) {
+    const raw = free.map((i) => (spec.weighting === "inverse_vol" ? 1 / f.values.vol_168h[i]![t]! : 1));
+    const tot = raw.reduce((a, b) => a + b, 0);
+    free.forEach((i, k) => (target[i] = Math.min(spec.maxSingleWeight, (rest * raw[k]!) / tot)));
+  }
   return { target, riskOff: false };
 }
 
@@ -130,6 +188,7 @@ export function simulateCryptoWindow(
   const mark = new Array<number>(n).fill(Number.NaN);
   const entry = new Array<number>(n).fill(Number.NaN);
   const peak = new Array<number>(n).fill(Number.NaN);
+  const entryBar = new Array<number>(n).fill(Number.NaN);
   let cash = 1;
   let prevV = 1;
   let pend = new Map<number, Pending>();
@@ -176,6 +235,7 @@ export function simulateCryptoWindow(
           h[i] = 0;
           entry[i] = Number.NaN;
           peak[i] = Number.NaN;
+          entryBar[i] = Number.NaN;
         }
         cash += q * (1 - fee);
         costPaid += q * fee;
@@ -192,6 +252,7 @@ export function simulateCryptoWindow(
           if (!(h[i]! > 0)) {
             entry[i] = o;
             peak[i] = o;
+            entryBar[i] = t;
           }
           h[i] = h[i]! + q;
           mark[i] = o;
@@ -229,8 +290,8 @@ export function simulateCryptoWindow(
     }
     // 5. rebalance signal on completed bar t
     if ((t - fromBar) % spec.rebalanceEveryBars === 0 && t + delay <= toBar) {
-      const { target } = targetWeightsAt(d, f, spec, t);
       const drift = h.map((x) => x / V);
+      const { target } = targetWeightsAt(d, f, spec, t, { drift, ageBars: entryBar.map((e) => (Number.isFinite(e) ? t - e : Number.NaN)), stopped: stopPending });
       // Pairs with an in-flight stop exit are not re-targeted (no re-entry, no cancellation); the exit
       // still executes, so their weight is excluded from the rebalance. Other targets keep sum <= 1.
       for (const i of stopPending) target[i] = 0;

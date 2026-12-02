@@ -10,7 +10,12 @@
  *   volz_24h_168h            (mean ln(1+volume) over 24h - mean over 168h) / sd over 168h
  *   rsi_rev_24h              (50 - RSI_24h) / 50  (short-term mean reversion)
  *   rel_btc_{24,168}h        mom_h(pair) - mom_h(BTC-USD)
- * Regime features (benchmark only): btc_trend_{168,336}h = close(t) / SMA_h(close)(t) - 1.
+ *   mom_{720,1440}h          slow (30d / 60d) momentum
+ *   vol_adj_mom_{336,720}h   mom_h / (sd of 1-bar log returns over h x sqrt(h))  (return per unit realized vol)
+ *   trend_sma_720h           close(t) / SMA_720h(close)(t) - 1
+ * Regime features (benchmark only): btc_trend_{168,336,720,1440}h = close(t) / SMA_h(close)(t) - 1.
+ * Breadth (universe): breadth_720h = fraction of pairs with a finite mom_720h at t whose mom_720h > 0
+ *   (NaN below 2 such pairs); reads only bars <= t of every pair.
  */
 import { hoursToBars } from "./config";
 import type { CryptoColumnar } from "./columnar-cache";
@@ -27,17 +32,23 @@ export const CRYPTO_FEATURES = [
   "rsi_rev_24h",
   "rel_btc_24h",
   "rel_btc_168h",
+  "mom_720h",
+  "mom_1440h",
+  "vol_adj_mom_336h",
+  "vol_adj_mom_720h",
+  "trend_sma_720h",
 ] as const;
 export type CryptoFeature = (typeof CRYPTO_FEATURES)[number];
-export const REGIME_FEATURES = ["btc_trend_168h", "btc_trend_336h"] as const;
+export const REGIME_FEATURES = ["btc_trend_168h", "btc_trend_336h", "btc_trend_720h", "btc_trend_1440h"] as const;
 export type RegimeFeature = (typeof REGIME_FEATURES)[number];
-export const MAX_LOOKBACK_HOURS = 336;
+export const MAX_LOOKBACK_HOURS = 1440;
 export const MIN_WINDOW_COVERAGE = 0.8;
 
 export interface CryptoFeatureSet {
   /** values[feature][pairIndex][bar] */
   values: Record<CryptoFeature, Float64Array[]>;
   regime: Record<RegimeFeature, Float64Array>;
+  breadth_720h: Float64Array;
   maxLookbackBars: number;
 }
 
@@ -134,6 +145,29 @@ function rsiReversion(r: Float64Array, valid: Uint8Array, h: number): Float64Arr
   return out;
 }
 
+function volAdjMomentum(mom: Float64Array, vol: Float64Array, h: number): Float64Array {
+  const out = nanArr(mom.length);
+  for (let t = 0; t < mom.length; t += 1) if (Number.isFinite(mom[t]!) && vol[t]! > 0) out[t] = mom[t]! / (vol[t]! * Math.sqrt(h));
+  return out;
+}
+
+/** Fraction of pairs whose (finite) momentum at t is positive; NaN with fewer than 2 such pairs. */
+export function breadthOf(moms: readonly Float64Array[], n: number): Float64Array {
+  const out = nanArr(n);
+  for (let t = 0; t < n; t += 1) {
+    let c = 0;
+    let pos = 0;
+    for (const m of moms) {
+      const x = m[t]!;
+      if (!Number.isFinite(x)) continue;
+      c += 1;
+      if (x > 0) pos += 1;
+    }
+    if (c >= 2) out[t] = pos / c;
+  }
+  return out;
+}
+
 function trend(close: Float64Array, valid: Uint8Array, h: number): Float64Array {
   const c = close.map((x, t) => (valid[t] ? x : Number.NaN));
   const sma = rollingMean(c, h, valid);
@@ -164,10 +198,23 @@ export function computeCryptoFeatures(d: CryptoColumnar): CryptoFeatureSet {
     values.rsi_rev_24h.push(rsiReversion(r, v, b(24)));
     values.rel_btc_24h.push(m24.map((x, t) => x - benchMom24[t]!));
     values.rel_btc_168h.push(m168.map((x, t) => x - benchMom168[t]!));
+    const m336 = values.mom_336h.at(-1)!;
+    const m720 = momentum(close, v, b(720));
+    values.mom_720h.push(m720);
+    values.mom_1440h.push(momentum(close, v, b(1440)));
+    values.vol_adj_mom_336h.push(volAdjMomentum(m336, rollingSd(r, b(336), v), b(336)));
+    values.vol_adj_mom_720h.push(volAdjMomentum(m720, rollingSd(r, b(720), v), b(720)));
+    values.trend_sma_720h.push(trend(close, v, b(720)));
   }
   return {
     values,
-    regime: { btc_trend_168h: trend(bench.close, bench.validMask, b(168)), btc_trend_336h: trend(bench.close, bench.validMask, b(336)) },
+    regime: {
+      btc_trend_168h: trend(bench.close, bench.validMask, b(168)),
+      btc_trend_336h: trend(bench.close, bench.validMask, b(336)),
+      btc_trend_720h: trend(bench.close, bench.validMask, b(720)),
+      btc_trend_1440h: trend(bench.close, bench.validMask, b(1440)),
+    },
+    breadth_720h: breadthOf(values.mom_720h, d.barCount),
     maxLookbackBars: b(MAX_LOOKBACK_HOURS) + 1,
   };
 }

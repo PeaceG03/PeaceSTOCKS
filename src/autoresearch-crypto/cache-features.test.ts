@@ -76,9 +76,9 @@ test("firstValidBarIndex: listing-date honesty; a pair is ineligible until minHi
 });
 
 test("features are strictly causal: rewriting every bar after t never changes any feature at <= t", () => {
-  const a = syntheticColumnar({ pairs: PAIRS, bars: 900, seed: 3 });
-  const b = syntheticColumnar({ pairs: PAIRS, bars: 900, seed: 3 });
-  const t = 600;
+  const a = syntheticColumnar({ pairs: PAIRS, bars: 2400, seed: 3 });
+  const b = syntheticColumnar({ pairs: PAIRS, bars: 2400, seed: 3 });
+  const t = 1900;
   for (const c of b.columns)
     for (let i = t + 1; i < b.barCount; i += 1) {
       c.close[i] = c.close[i]! * 3;
@@ -92,7 +92,20 @@ test("features are strictly causal: rewriting every bar after t never changes an
     for (let k = 0; k < PAIRS.length; k += 1)
       for (let i = 0; i <= t; i += 1) assert.ok(Object.is(fa.values[name][k]![i], fb.values[name][k]![i]), `${name}[${k}][${i}]`);
   for (const name of REGIME_FEATURES) for (let i = 0; i <= t; i += 1) assert.ok(Object.is(fa.regime[name][i], fb.regime[name][i]), `${name}[${i}]`);
-  assert.equal(fa.maxLookbackBars, 337);
+  for (let i = 0; i <= t; i += 1) assert.ok(Object.is(fa.breadth_720h[i], fb.breadth_720h[i]), `breadth_720h[${i}]`);
+  // the slow features are actually populated before t (the causality check is not vacuous)
+  for (const name of ["mom_720h", "mom_1440h", "vol_adj_mom_336h", "vol_adj_mom_720h", "trend_sma_720h"] as const) assert.ok(Number.isFinite(fa.values[name][0]![t]!), name);
+  for (const name of ["btc_trend_720h", "btc_trend_1440h"] as const) assert.ok(Number.isFinite(fa.regime[name][t]!), name);
+  assert.ok(Number.isFinite(fa.breadth_720h[t]!));
+  // exact lookback definitions (valid bars only): 30d / 60d momentum and 30d SMA trend
+  const close = a.columns[0]!.close;
+  assert.ok(Math.abs(fa.values.mom_1440h[0]![t]! - (close[t]! / close[t - 1440]! - 1)) < 1e-12);
+  assert.ok(Math.abs(fa.values.mom_720h[0]![t]! - (close[t]! / close[t - 720]! - 1)) < 1e-12);
+  assert.ok(Number.isNaN(fa.values.mom_1440h[0]![1439]!) && Number.isFinite(fa.values.mom_1440h[0]![1440]!));
+  let sma = 0;
+  for (let i = t - 719; i <= t; i += 1) sma += close[i]! / 720;
+  assert.ok(Math.abs(fa.values.trend_sma_720h[0]![t]! - (close[t]! / sma - 1)) < 1e-9);
+  assert.equal(fa.maxLookbackBars, 1441);
 });
 
 test("features read valid bars only: a window touching a missing bar is NaN (momentum) or needs >= 80% coverage", () => {

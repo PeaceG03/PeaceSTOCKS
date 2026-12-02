@@ -96,7 +96,18 @@ test("spec: exact keys (no cost / delay / granularity in a spec), bounds, canoni
     assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, [k]: 1 }), /CRYPTO_SPEC_INVALID:keys/u, k);
   assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, rebalanceEveryBars: 6 }), /rebalanceEveryBars/u);
   assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, topK: 7 }), /topK/u);
-  assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, minRebalanceDelta: 0.31 }), /minRebalanceDelta/u);
+  assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, minRebalanceDelta: 0.41 }), /minRebalanceDelta/u);
+  assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, rebalanceEveryBars: 12 }), /rebalanceEveryBars/u);
+  for (const v of [-1, 4, 1.5, Number.NaN]) assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, rankHysteresis: v }), /rankHysteresis/u, String(v));
+  for (const v of [-1, 24, 337, 1000]) assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, minHoldBars: v }), /minHoldBars/u, String(v));
+  for (const v of [0.1, 0.9, Number.NaN, "0.5"])
+    assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, regimeFilter: { ...DEFAULT_CRYPTO_SEED_SPEC.regimeFilter, breadthThreshold: v } }), /breadthThreshold/u, String(v));
+  const { breadthThreshold: _omit, ...legacyRegime } = DEFAULT_CRYPTO_SEED_SPEC.regimeFilter;
+  assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, regimeFilter: legacyRegime }), /regimeFilter/u);
+  const { rankHysteresis: _h, ...noHysteresis } = DEFAULT_CRYPTO_SEED_SPEC;
+  assert.throws(() => validateCryptoSpec(noHysteresis), /keys/u);
+  assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, regimeFilter: { ...DEFAULT_CRYPTO_SEED_SPEC.regimeFilter, feature: "breadth_720h" } }), /regimeFilter/u);
+  validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, regimeFilter: { ...DEFAULT_CRYPTO_SEED_SPEC.regimeFilter, feature: "btc_trend_1440h", breadthThreshold: 0.5 } });
   assert.throws(() => validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, stop: { mode: "intrabar", pct: 0.1 } }), /stop/u);
   const shuffled = { ...DEFAULT_CRYPTO_SEED_SPEC, terms: [...DEFAULT_CRYPTO_SEED_SPEC.terms].reverse() };
   assert.equal(hashCryptoSpec(shuffled), hashCryptoSpec(DEFAULT_CRYPTO_SEED_SPEC));
@@ -124,7 +135,7 @@ function loopLedger(maxTrials = 4) {
   const dir = mkdtempSync(join(tmpdir(), "crypto-ledger-"));
   const ledgerDir = join(dir, "autoresearch-crypto-ledger");
   initCryptoLedger(ledgerDir);
-  const data = syntheticColumnar({ bars: 2400, seed: 17 });
+  const data = syntheticColumnar({ bars: 8000, seed: 17 });
   let n = 0;
   const summary = runCryptoLoop({ data, ledgerDir, seed: 1, maxTrials, maxSeconds: 600, evalConfig: {}, runId: "test-run", now: () => `2026-12-01T00:00:0${n++ % 10}Z` });
   return { ledgerDir, summary, data };
@@ -258,13 +269,23 @@ test("A1: cash-hiding structure is invalid (topK x maxSingleWeight >= 1), the mu
   assert.throws(() => simulateCryptoWindow(sim, computeCryptoFeatures(sim), hide, {}, { fromBar: 400, toBar: 599 }), /topK-x-maxSingleWeight/u);
   let parent = DEFAULT_CRYPTO_SEED_SPEC;
   const seen = new Set<string>();
-  for (let s = 0; s < 400; s += 1) {
+  const opsSeen = new Set<string>();
+  for (let s = 0; s < 1500; s += 1) {
     const c = proposeCryptoChild(parent, trialRng(3, s), seen);
     if (!c) continue;
+    opsSeen.add(c.mutationOp);
     assert.ok(c.spec.topK * c.spec.maxSingleWeight >= 1 - 1e-12, `${c.mutationOp}: ${c.spec.topK} x ${c.spec.maxSingleWeight}`);
+    assert.deepEqual(canonicalizeCryptoSpec(c.spec), c.spec);
+    assert.ok(c.spec.minRebalanceDelta >= 0 && c.spec.minRebalanceDelta <= 0.4 + 1e-12, `delta ${c.spec.minRebalanceDelta}`);
+    assert.ok([24, 72, 168, 336, 504, 720].includes(c.spec.rebalanceEveryBars), `rebalance ${c.spec.rebalanceEveryBars}`);
+    assert.ok([0, 1, 2, 3].includes(c.spec.rankHysteresis) && [0, 72, 168, 336].includes(c.spec.minHoldBars));
+    const bt = c.spec.regimeFilter.breadthThreshold;
+    assert.ok(bt === null || (bt >= 0.2 && bt <= 0.8), `breadth ${bt}`);
+    assert.ok(!/cost|delay|granularity|penalty|heldOut/iu.test(JSON.stringify(c.spec)));
     seen.add(hashCryptoSpec(c.spec));
     parent = c.spec;
   }
+  for (const op of ["adjust_rank_hysteresis", "adjust_min_hold", "adjust_breadth_filter", "adjust_rebalance_every", "adjust_min_rebalance_delta"]) assert.ok(opsSeen.has(op), op);
   const low = judge({ meanInvestedWeight: 0.24 });
   assert.equal(low.decision, "EXPLORATORY_REJECT_GATE");
   assert.ok(low.gateFailures.includes("mean-invested-weight-below-25pct"));
