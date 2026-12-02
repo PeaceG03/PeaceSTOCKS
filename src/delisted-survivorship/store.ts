@@ -13,6 +13,8 @@
  *
  * `delistedWriteGuard` wraps the PHYSICAL R2 client: a PUT outside the prefix (or with `..`, `//`, `\`, a leading `/`, or any
  * character outside [A-Za-z0-9._/-]) is refused, an overwrite of any existing object is refused, and a dry run refuses every PUT.
+ * `delistedDeleteGuard` is the ONLY path to an R2 DELETE (opt-in `clean_unsealed_orphans`): it deletes a stored daily / actions page
+ * of a directory WITHOUT a sealed manifest, nothing else (see below).
  * Guard errors start with `R2_` so every writer (including the shared 10-minute range writer) treats them as run-aborting, never
  * as a per-security gap.
  */
@@ -39,6 +41,8 @@ export interface RawStore {
   head(k: string): Promise<unknown>;
   list(p: string): Promise<string[]>;
   put(k: string, b: Uint8Array, m?: Record<string, string>): Promise<unknown>;
+  /** Present on R2ObjectClient / MemoryObjectClient. ONLY `delistedDeleteGuard` ever calls it (opt-in orphan cleanup). */
+  delete?(k: string): Promise<void>;
 }
 
 /** True when `key` is a well-formed physical key strictly inside `delisted-survivorship/`. */
@@ -61,6 +65,70 @@ export function delistedWriteGuard(r2: RawStore, opts: { dry?: boolean; onPut?: 
       if (await r2.head(k)) return guardFail("would-overwrite");
       opts.onPut?.();
       await r2.put(k, b, m as Record<string, string> | undefined);
+    },
+  };
+}
+
+export const DELISTED_DELETE_GUARD = "R2_DELETE_GUARD_DELISTED";
+const deleteFail = (why: string): never => {
+  throw new Error(`${DELISTED_DELETE_GUARD}:${why}`);
+};
+const ORPHAN_PAGE_KEY =
+  /^delisted-survivorship\/(?:(daily)\/(lst_[0-9a-f]{24})|(actions)\/(lst_[0-9a-f]{24})\/(?:splits|dividends))\/page-\d{3,}\.rdust$/u;
+
+/**
+ * The ONLY keys an orphan cleanup may ever delete: a per-listing daily page (`daily/<listingId>/page-NNN.rdust`) or an actions page
+ * (`actions/<listingId>/<splits|dividends>/page-NNN.rdust`), with the key of the sealed manifest that would make the directory sealed
+ * (`daily/<listingId>/manifest.json`, `actions/<listingId>/manifest.json`). Everything else (a manifest, `catalog/`, `tenmin/`, any
+ * other key, any malformed or traversal-looking key) is refused with an `R2_DELETE_GUARD_DELISTED:*` error. 10-minute range pages are
+ * never deleted: they are not read through the per-request page check and an unsealed range resumes from its stored pages.
+ */
+export function delistedOrphanPageInfo(key: unknown): { dir: string; manifestKey: string } {
+  if (typeof key !== "string") return deleteFail("key-type");
+  if (key.startsWith("/")) return deleteFail("leading-slash");
+  if (key.includes("\\")) return deleteFail("backslash");
+  if (key.includes("..")) return deleteFail("traversal");
+  if (key.includes("//")) return deleteFail("double-slash");
+  if (key.includes("%")) return deleteFail("percent-encoding");
+  if (!isDelistedKey(key)) return deleteFail("outside-prefix");
+  if (key.endsWith("/manifest.json")) return deleteFail("manifest");
+  if (key.startsWith(`${DELISTED_PREFIX}/catalog/`)) return deleteFail("catalog");
+  const m = ORPHAN_PAGE_KEY.exec(key);
+  if (!m) return deleteFail("not-a-page");
+  const kind = m[1] ?? m[3]!;
+  const listing = m[2] ?? m[4]!;
+  const dir = `${DELISTED_PREFIX}/${kind}/${listing}`;
+  return { dir, manifestKey: `${dir}/manifest.json` };
+}
+
+export interface DelistedDeleteGuard extends ReplyDustStore {
+  /**
+   * Deletes one orphan page, or returns "sealed" (and deletes nothing) when the directory's manifest exists. The manifest is HEADed
+   * immediately before the DELETE, so a directory sealed after the scan (TOCTOU) is never touched.
+   */
+  deleteOrphanPage(key: string): Promise<"deleted" | "sealed">;
+}
+
+/**
+ * Delete guard on the physical client. Reads pass through; `put` is always refused; `deleteOrphanPage` works ONLY when
+ * `enabled === true` (clean_unsealed_orphans) AND `dry` is false, only for keys `delistedOrphanPageInfo` accepts, and only while
+ * `head(manifestKey)` is absent right before the DELETE.
+ */
+export function delistedDeleteGuard(r2: RawStore, opts: { enabled: boolean; dry: boolean; onDelete?: () => void }): DelistedDeleteGuard {
+  return {
+    get: (k) => r2.get(k),
+    head: (k) => r2.head(k) as never,
+    list: (p) => r2.list(p),
+    put: async () => deleteFail("put-refused"),
+    async deleteOrphanPage(key) {
+      if (opts.dry !== false) return deleteFail("dry-run-delete");
+      if (opts.enabled !== true) return deleteFail("not-enabled");
+      const { manifestKey } = delistedOrphanPageInfo(key);
+      if (typeof r2.delete !== "function") return deleteFail("no-delete");
+      if ((await r2.head(manifestKey)) != null) return "sealed";
+      await r2.delete(key);
+      opts.onDelete?.();
+      return "deleted";
     },
   };
 }

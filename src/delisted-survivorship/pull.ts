@@ -39,6 +39,7 @@ import { assertPinnedZstdForWriting, type ZstdVersionProbe } from "../reply-dust
 import { pickActiveScannerRun, type ScannerRunLike } from "../scan-yield";
 import { easternSessionDate, readTenMinRangeManifest, TENMIN_DELISTED_COVERAGE_MISSING, writeTenMinRangeReplyDust, type TenMinRangePlannedFetch } from "../tenmin-range-reply-dust";
 import { listingsInWindow, mergeCatalogListings, parseCatalogPage, type DelistedListing } from "./catalog";
+import { CLEAN_ORPHANS_ONLY_REQUIRES_CLEAN_UNSEALED_ORPHANS, cleanDelistedOrphans, parseDelistedBoolEnv, type DelistedOrphanReport } from "./orphans";
 import {
   ACTIONS_MANIFEST_SCHEMA,
   CATALOG_MANIFEST_SCHEMA,
@@ -386,6 +387,13 @@ export interface DelistedPullDeps {
   planLookbackYears?: DelistedPlanLookbackYears;
   /** Scoped window inside the dev window (validated by parseDelistedWindow; default the whole dev window). */
   window?: { from: string; to: string };
+  /**
+   * Opt-in (default false): before the catalog phase, delete the stored daily / actions pages of directories WITHOUT a sealed manifest
+   * (orphans of a cancelled run) so STORED_PAGE_REQUEST_MISMATCH cannot block the pull. Dry run: scan and log only, never a delete.
+   */
+  cleanUnsealedOrphans?: boolean;
+  /** Opt-in (default false): ONLY the orphan cleanup, no catalog / daily / actions / 10-minute phase, 0 Massive requests. Needs cleanUnsealedOrphans. */
+  cleanOrphansOnly?: boolean;
 }
 
 export type DelistedPullResult = "complete" | "budget" | "stopped" | "dry" | "fatal";
@@ -402,9 +410,51 @@ export interface DelistedPullReport {
   tenmin: { ranges: number; alreadySealed: number; sealed: number; gaps: number; planned: number; blocked: boolean; beforePlanFloor: number; partialOverlap: number; planWindowGaps: number; notAuthorizedGaps: number };
   plan: { lookbackYears: DelistedPlanLookbackYears; floor: string; verifiedFrom?: string };
   coverage: DelistedCoverageReport;
+  /** Only when cleanUnsealedOrphans was on. */
+  orphans?: DelistedOrphanReport;
 }
 
-export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedPullReport> {
+export interface DelistedOrphansOnlyReport {
+  result: "clean_orphans_only";
+  requests: number;
+  puts: 0;
+  orphans: DelistedOrphanReport;
+}
+
+/** Combination check shared by every entry: clean_orphans_only is meaningless (and refused) without clean_unsealed_orphans. */
+function assertOrphanOptions(deps: Pick<DelistedPullDeps, "cleanUnsealedOrphans" | "cleanOrphansOnly">): void {
+  if (deps.cleanOrphansOnly === true && deps.cleanUnsealedOrphans !== true) throw new Error(CLEAN_ORPHANS_ONLY_REQUIRES_CLEAN_UNSEALED_ORPHANS);
+}
+
+/**
+ * clean_orphans_only: scan (dry run) or clean (real run) unsealed orphan pages and nothing else. No Massive request is possible
+ * (the client's beforeRequest refuses), no zstd probe, no PUT, no catalog / daily / actions / 10-minute phase.
+ */
+async function runDelistedOrphansOnly(deps: DelistedPullDeps): Promise<DelistedOrphansOnlyReport> {
+  assertOrphanOptions(deps);
+  parseDelistedWindow(deps.window?.from, deps.window?.to);
+  const log = deps.log ?? ((s: string) => console.log(`${new Date().toISOString()} ${s}`));
+  const out = deps.out ?? (() => {});
+  const clock = deps.clock ?? Date.now;
+  const t0 = clock();
+  const dry = deps.dry === true;
+  deps.client.beforeRequest = async () => fail("clean-orphans-only-request");
+  const orphans = await cleanDelistedOrphans({ r2: deps.r2, enabled: true, dry, log });
+  deps.client.beforeRequest = undefined;
+  log(`RESULT clean_orphans_only requests=${deps.client.requests} puts=0 deletedObjects=${orphans.deletedObjects} dry=${dry} elapsedMin=${((clock() - t0) / 60_000).toFixed(1)}`);
+  out("result", "clean_orphans_only");
+  out("requests", deps.client.requests);
+  out("puts", 0);
+  out("deleted_objects", orphans.deletedObjects);
+  return { result: "clean_orphans_only", requests: deps.client.requests, puts: 0, orphans };
+}
+
+export async function runDelistedPull(deps: DelistedPullDeps & { cleanOrphansOnly: true }): Promise<DelistedOrphansOnlyReport>;
+export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedPullReport>;
+export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedPullReport | DelistedOrphansOnlyReport> {
+  // an invalid orphan option combination fails closed first: before any request, write, delete or zstd check
+  assertOrphanOptions(deps);
+  if (deps.cleanOrphansOnly === true) return runDelistedOrphansOnly(deps);
   // validate the scoped window first: fail closed before any request, write or zstd check
   const window = parseDelistedWindow(deps.window?.from, deps.window?.to);
   const dailyFrom = delistedDailyFrom(window);
@@ -504,6 +554,13 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
     }
     return "continue";
   };
+
+  // 0. opt-in orphan cleanup (clean_unsealed_orphans): unsealed daily / actions pages of a cancelled run would otherwise stop the
+  // pull with STORED_PAGE_REQUEST_MISMATCH. A dry run only scans and logs; the default (off) scans nothing and deletes nothing.
+  if (deps.cleanUnsealedOrphans === true) {
+    rep.orphans = await cleanDelistedOrphans({ r2: deps.r2, enabled: true, dry, log });
+    out("deleted_objects", rep.orphans.deletedObjects);
+  }
 
   // 1. catalog
   let catalog = await readDelistedManifest<CatalogManifest>(store, catalogManifestKey(), CATALOG_MANIFEST_SCHEMA);
@@ -845,6 +902,13 @@ async function main(): Promise<number> {
   const env = process.env;
   // CLI flags win over WINDOW_FROM / WINDOW_TO; validated before anything else (fail closed)
   const window = parseDelistedWindow(flags.get("window-from") ?? env.WINDOW_FROM, flags.get("window-to") ?? env.WINDOW_TO);
+  // strict opt-in booleans ("true" / "false" / blank = false; anything else refused); an inconsistent pair is refused before any R2 or Massive access
+  const cleanUnsealedOrphans = parseDelistedBoolEnv("clean-unsealed-orphans", env.DELISTED_CLEAN_UNSEALED_ORPHANS);
+  const cleanOrphansOnly = parseDelistedBoolEnv("clean-orphans-only", env.DELISTED_CLEAN_ORPHANS_ONLY);
+  if (cleanOrphansOnly && !cleanUnsealedOrphans) {
+    console.log(`${new Date().toISOString()} RESULT fatal: ${CLEAN_ORPHANS_ONLY_REQUIRES_CLEAN_UNSEALED_ORPHANS}`);
+    return 1;
+  }
   const dry = mode === "dry-run";
   // a real pull only on GitHub Actions (scanner-data environment): never a local live Massive run by accident
   if (!dry && env.GITHUB_ACTIONS !== "true") {
@@ -855,6 +919,12 @@ async function main(): Promise<number> {
     if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `${k}=${v}\n`);
   };
   const r2 = R2ObjectClient.fromEnv(env);
+  if (cleanOrphansOnly) {
+    // no Massive client with a key: every request is refused; MASSIVE_API_KEY is neither read nor needed
+    const refusing = new DelistedMassiveClient({ apiKey: "clean-orphans-only", fetchImpl: async () => fail("clean-orphans-only-request") });
+    const only = await runDelistedPull({ r2: r2 as unknown as RawStore, client: refusing, workDir: tmpdir(), dry, window, cleanUnsealedOrphans: true, cleanOrphansOnly: true, out });
+    return only.requests === 0 && only.puts === 0 ? 0 : 1;
+  }
   const client = dry
     ? new DelistedMassiveClient({ apiKey: "dry-run", fetchImpl: async () => fail("dry-run-request") })
     : new DelistedMassiveClient({ apiKey: env.MASSIVE_API_KEY ?? "" });
@@ -866,6 +936,7 @@ async function main(): Promise<number> {
     budgetMs: parseDelistedBudgetMs(env.DELISTED_BUDGET_MS),
     planLookbackYears: parseDelistedPlanLookbackYears(env.DELISTED_PLAN_LOOKBACK_YEARS),
     window,
+    cleanUnsealedOrphans,
     ...(dry ? {} : { activeRunCheck: createDelistedActiveRunCheck({ env }) }),
     out,
   });

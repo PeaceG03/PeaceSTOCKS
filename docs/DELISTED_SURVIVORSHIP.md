@@ -150,6 +150,29 @@ Proof-of-concept first, bulk later: a run can be scoped to a slice of the dev wi
   `window: <from>..<to> ... (scoped slice of the dev window, never the full window)` and the `coverage_window` output). A scoped
   `VERIFIED_WINDOW` means that slice only; it never claims the full dev window.
 
+### Unsealed orphan cleanup (`clean_unsealed_orphans` / `clean_orphans_only`)
+
+A cancelled run can leave daily / actions pages in a directory that has no sealed manifest. If the next run asks for another span
+(a different window or plan floor), `STORED_PAGE_REQUEST_MISMATCH` stops it (fail closed; this stays the default). Instead of a manual
+R2 deletion, an explicit opt-in removes exactly those orphans:
+
+- Inputs (both boolean, default `false`; env `DELISTED_CLEAN_UNSEALED_ORPHANS` / `DELISTED_CLEAN_ORPHANS_ONLY`, parsed strictly:
+  `true` / `false` / blank, anything else is refused before any R2 or Massive access). `clean_orphans_only` without
+  `clean_unsealed_orphans` fails closed with `CLEAN_ORPHANS_ONLY_REQUIRES_CLEAN_UNSEALED_ORPHANS` (0 deletes, 0 requests).
+- `delistedDeleteGuard` is the only code path that can DELETE. It deletes only `daily/<listingId>/page-NNN.rdust` and
+  `actions/<listingId>/<splits|dividends>/page-NNN.rdust` (the real page layout; there is no `pages/` folder), refuses any other key
+  (a manifest, `catalog/`, `tenmin/`, a key outside `delisted-survivorship/`, `..`, `//`, `\`, a leading `/`, any `%` encoding) and
+  refuses everything in a dry run or unless `clean_unsealed_orphans` is exactly `true`. Immediately before each DELETE it HEADs the
+  directory's `manifest.json`; if it exists (sealed, even if sealed after the scan) the directory is left untouched. 10-minute range
+  pages are never deleted (an unsealed range resumes from its stored pages and has no per-request check).
+- `dry_run=true` never deletes: it only logs `orphans: dirs=N objects=M`. A real run logs `orphans: cleanedDirs=N deletedObjects=M`
+  (counts only, no listing ids / tickers) and, with the default off, scans and deletes nothing.
+- With `clean_unsealed_orphans=true` the cleanup runs first, then the normal pull. With `clean_orphans_only=true` it is the whole
+  run: no catalog / daily / actions / 10-minute phase, 0 Massive requests (no API key use), 0 PUTs,
+  `RESULT clean_orphans_only requests=0 puts=0 deletedObjects=M`.
+- Sequence for a blocked slice: dispatch `dry_run=true` + both flags to see the counts, then `dry_run=false` + both flags to delete,
+  then the normal pull.
+
 ## PIT merger (`pit-merger.ts`)
 
 As of session D a security is listed when a listing has `listedFrom <= D` and `delistedAt >= D` (active names: no delisting date).
@@ -197,5 +220,5 @@ Every report: `proven: false`, `survivorshipDisclosure: true`, aggregate-only co
 a real pull needs `dry_run=false` exactly), `plan_lookback_years` choice `"2"` (default, Massive Basic) / `"5"` (Starter) passed as
 `DELISTED_PLAN_LOOKBACK_YEARS` (anything else fails closed), main only, `scanner-data` environment, top-level `contents: read` + job `actions: read`
 (active-run pause), concurrency `delisted-survivorship-pull`, `timeout-minutes: 330`, pinned zstd 1.5.7, inputs only through `env:`
-(zero `${{ }}` in `run:` bodies). No schedule, chain, dispatch, alerts, artifact or ledger. It was NOT dispatched by the PR that
-added it.
+(zero `${{ }}` in `run:` bodies). `window_from` / `window_to`, `clean_unsealed_orphans` and `clean_orphans_only` are inputs too. No
+schedule, chain, dispatch, alerts, artifact or ledger. It was NOT dispatched by the PR that added it.
