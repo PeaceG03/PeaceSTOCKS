@@ -36,6 +36,13 @@ Code: `src/autoresearch-intraday/` (constants, spec, columnar, evaluator, judge,
   `tenminObjectsMatched`, `tenminObjectsSkipped`, `concurrency`). Every page is verified (byte length,
   file sha256, reply sha256) and decoded with `massiveTenMinuteBarsFromReply` into canonical bar states at
   cache build.
+- **Compact v2 decode and fail-closed build.** Production range manifests are compact v2, whose hydrated
+  `fetch.sessionDates` / `file.sessionDates` are `[]`; the decoder therefore never uses manifest session
+  dates (the first live run built a cache with `barsDecoded=0` that way). It decodes every page of a fetch
+  whose `[fetchFrom, fetchTo]` touches a wanted session and takes the session days from the decoded results
+  (all page checksums and lengths still verified). `buildIntradayColumnar` throws `no-bars-decoded` /
+  `no-valid-bars` instead of producing an empty cache, and the cache version is 2 (`autoresearch-intraday-v2-`
+  key), so the empty v1 cache is never restored.
 - **Point-in-time universe.** Session D's top-500 ranks trailing 20-session daily dollar volume over
   sessions strictly before D (`selectPitTopLiquid` throws on any trailing date >= D). There is no
   "ACTIVE today" filter (that would be survivorship from the master's current state); both sides of a

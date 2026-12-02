@@ -259,8 +259,12 @@ export async function decodeRangeSecurity(
   const sec = manifest.securities.find((s) => s.securityId === securityId);
   if (!sec) return out;
   for (const fetch of sec.fetches) {
-    const days = fetch.sessionDates.filter((d) => wanted.has(d));
-    if (!days.length) continue;
+    // Compact v2 manifests (the production format) hydrate `fetch.sessionDates` as [] and `file.sessionDates`
+    // as [], so session membership can NOT come from the manifest: decode every page of any fetch whose
+    // [fetchFrom, fetchTo] touches a wanted session and take the days from the decoded results themselves.
+    let touches = false;
+    for (const d of wanted) if (d >= fetch.fetchFrom && d <= fetch.fetchTo) touches = true;
+    if (!touches) continue;
     const byDay = new Map<string, Array<Record<string, unknown>>>();
     let requestId: unknown;
     for (const file of [...fetch.files].sort((a, b) => a.page - b.page)) {
@@ -270,6 +274,7 @@ export async function decodeRangeSecurity(
       if (file.fileSha256 && sha256Hex(bytes) !== file.fileSha256) throw new Error(`${INTRADAY_DATA}:page-sha256:p${file.page}`);
       const reply = decodeReplyDust(bytes, backend);
       if (file.replySha256 && sha256Hex(reply) !== file.replySha256) throw new Error(`${INTRADAY_DATA}:reply-sha256:p${file.page}`);
+      if (file.replyByteLength > 0 && reply.length !== file.replyByteLength) throw new Error(`${INTRADAY_DATA}:reply-length:p${file.page}`);
       const parsed = JSON.parse(new TextDecoder().decode(reply)) as Record<string, unknown>;
       if (requestId === undefined) requestId = parsed.request_id;
       for (const raw of Array.isArray(parsed.results) ? parsed.results : []) {
@@ -280,6 +285,7 @@ export async function decodeRangeSecurity(
         list.push(raw as Record<string, unknown>);
       }
     }
+    const days = [...byDay.keys()].filter((d) => wanted.has(d)).sort(byCodeUnit);
     for (const d of days) {
       if (out.has(d)) throw new Error(`${INTRADAY_DATA}:overlapping-fetches`);
       out.set(
@@ -575,6 +581,9 @@ export async function buildIntradayColumnar(options: { daily: IntradayDaily; bar
       if (row && row.open > 0 && row.close > 0) data.spySession[s] = row.close / row.open - 1;
     }
   });
+  // Fail closed: an empty / all-NaN cache must never be produced (the v1 production build silently decoded 0 bars).
+  if (barsDecoded === 0) throw new Error(`${INTRADAY_DATA}:no-bars-decoded`);
+  if (validBars === 0) throw new Error(`${INTRADAY_DATA}:no-valid-bars`);
   data.coverage = {
     sessions: universes.length,
     halfDays: universes.filter((u) => u.barCount === 21).length,

@@ -33,7 +33,7 @@ test("autoresearch-intraday.yml: dispatch-only, contents read, site env, main on
   assert.doesNotMatch(c, /research-r2-sync|MASSIVE|massive/u, "no Massive, no generic sync");
   const cache = step(c, "Restore intraday columnar cache");
   assert.match(cache, /uses: actions\/cache@v4/u);
-  assert.match(cache, /key: autoresearch-intraday-v1-\$\{\{ steps\.intradaykey\.outputs\.manifest_sha256 \}\}-\$\{\{ hashFiles\('src\/\*\*\/\*\.ts', 'pnpm-lock\.yaml'\) \}\}/u);
+  assert.match(cache, /key: autoresearch-intraday-v2-\$\{\{ steps\.intradaykey\.outputs\.manifest_sha256 \}\}-\$\{\{ hashFiles\('src\/\*\*\/\*\.ts', 'pnpm-lock\.yaml'\) \}\}/u);
   assert.match(step(c, "Build intraday columnar cache"), /if: \$\{\{ steps\.intradaycache\.outputs\.cache-hit != 'true' \}\}/u);
   const run = step(c, "Run intraday autoresearch loop");
   assert.match(run, /cp -R autoresearch-intraday-ledger "\$RUNNER_TEMP\/autoresearch-intraday-ledger"/u);
