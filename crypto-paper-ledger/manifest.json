@@ -1,0 +1,17 @@
+{
+  "kind": "crypto-paper-ledger-manifest",
+  "version": 1,
+  "mode": "PAPER_SHADOW_ONLY",
+  "paperOnly": true,
+  "exploratory": true,
+  "proven": false,
+  "liveReady": false,
+  "zeroLiveOrders": true,
+  "delistedCoverage": "MISSING",
+  "survivorshipDisclosure": true,
+  "venue": "COINBASE_EXCHANGE_PUBLIC",
+  "track": "crypto",
+  "genesisHash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "entriesFile": "entries.jsonl",
+  "note": "Append-only, hash-chained, aggregate-only paper ledger of exploratory crypto candidates. Not proven; zero live orders; delisted coverage MISSING."
+}

@@ -8,10 +8,10 @@ import { stableJson } from "../append-only-log";
 import { CRYPTO_FEATURES, REGIME_FEATURES, type CryptoFeature, type RegimeFeature } from "./features";
 
 export const CRYPTO_SPEC_INVALID = "CRYPTO_SPEC_INVALID";
-export const REBALANCE_EVERY_BARS = [24, 72, 168, 336, 504, 720] as const;
+export const REBALANCE_EVERY_BARS = [24, 72, 168, 240, 336, 504, 720] as const;
 /** Turnover-band values the mutator steps through (validation accepts any value in [0, MIN_REBALANCE_DELTA_MAX]). */
 export const MIN_REBALANCE_DELTA_STEPS = [0.05, 0.1, 0.15, 0.2, 0.3, 0.4] as const;
-export const RANK_HYSTERESIS_VALUES = [0, 1, 2, 3] as const;
+export const RANK_HYSTERESIS_VALUES = [0, 1, 2, 3, 4, 6] as const;
 export const MIN_HOLD_BARS_VALUES = [0, 72, 168, 336] as const;
 export const BREADTH_THRESHOLD_MIN = 0.2;
 export const BREADTH_THRESHOLD_MAX = 0.8;
@@ -38,6 +38,9 @@ export const STOP_PCT_MAX = 0.3;
 export const TERM_WEIGHT_MIN = 0.05;
 export const TERM_WEIGHT_MAX = 1;
 export const MAX_TERMS = 4;
+/** BTC core sleeve / partial risk-off BTC weight: optional, in [0, BTC_SLEEVE_MAX]; 0 (= omitted) keeps the original all-sleeve / all-cash behaviour. */
+export const BTC_SLEEVE_MAX = 0.5;
+export const BTC_SLEEVE_STEPS = [0, 0.1, 0.2, 0.3, 0.4, 0.5] as const;
 
 export interface CryptoTerm {
   feature: CryptoFeature;
@@ -60,6 +63,13 @@ export interface CryptoStrategySpec {
   /** Risk-off (all cash) unless BTC trend >= threshold and (breadthThreshold null or breadth_720h >= it). */
   regimeFilter: { enabled: boolean; feature: RegimeFeature; threshold: number; breadthThreshold: number | null };
   stop: { mode: (typeof STOP_MODES)[number]; pct: number };
+  /**
+   * Optional BTC core sleeve (risk-on): this fraction of equity is held in the benchmark pair (when it is valid, past its
+   * listing warm-up and not in a stop exit); the ranked sleeve shares the rest. Omitted / 0 = no core (hash-compatible).
+   */
+  btcCoreWeight?: number;
+  /** Optional partial risk-off: when the regime gate is off, hold this fraction in the benchmark pair instead of all cash. Omitted / 0 = all cash. */
+  riskOffBtcWeight?: number;
 }
 
 /** Low-turnover baseline: 2-week cadence, 20% band, rank hysteresis 2, 1-week minimum hold, 30d BTC regime. */
@@ -80,6 +90,7 @@ export const DEFAULT_CRYPTO_SEED_SPEC: CryptoStrategySpec = {
   regimeFilter: { enabled: true, feature: "btc_trend_720h", threshold: 0, breadthThreshold: null },
   stop: { mode: "trailing", pct: 0.2 },
 };
+const OPTIONAL_SPEC_KEYS = ["btcCoreWeight", "riskOffBtcWeight"];
 const SPEC_KEYS = ["maxSingleWeight", "minHoldBars", "minRebalanceDelta", "positiveScoreOnly", "rankHysteresis", "rebalanceEveryBars", "regimeFilter", "stop", "terms", "topK", "version", "weighting"];
 const exactKeys = (o: unknown, keys: readonly string[]): boolean =>
   !!o && typeof o === "object" && !Array.isArray(o) && JSON.stringify(Object.keys(o).sort()) === JSON.stringify([...keys].sort());
@@ -89,7 +100,9 @@ const bad = (why: string): never => {
 };
 
 export function validateCryptoSpec(input: unknown): CryptoStrategySpec {
-  if (!exactKeys(input, SPEC_KEYS)) bad("keys");
+  if (!input || typeof input !== "object" || Array.isArray(input)) bad("keys");
+  const present = Object.keys(input as object);
+  if (!SPEC_KEYS.every((k) => present.includes(k)) || !present.every((k) => SPEC_KEYS.includes(k) || OPTIONAL_SPEC_KEYS.includes(k))) bad("keys");
   const s = input as CryptoStrategySpec;
   if (s.version !== 1) bad("version");
   if (!Array.isArray(s.terms) || s.terms.length < 1 || s.terms.length > MAX_TERMS) bad("terms");
@@ -119,6 +132,10 @@ export function validateCryptoSpec(input: unknown): CryptoStrategySpec {
   const st = s.stop;
   if (!exactKeys(st, ["mode", "pct"]) || !(STOP_MODES as readonly string[]).includes(st.mode)) bad("stop");
   if (!num(st.pct, STOP_PCT_MIN, STOP_PCT_MAX)) bad("stop-pct");
+  if (s.btcCoreWeight !== undefined && !num(s.btcCoreWeight, 0, BTC_SLEEVE_MAX)) bad("btcCoreWeight");
+  if (s.riskOffBtcWeight !== undefined && !num(s.riskOffBtcWeight, 0, BTC_SLEEVE_MAX)) bad("riskOffBtcWeight");
+  // A partial risk-off weight is inert without the regime gate: refuse it so equivalent strategies never get two hashes.
+  if ((s.riskOffBtcWeight ?? 0) > 0 && !r.enabled) bad("riskOffBtcWeight-needs-regimeFilter");
   return s;
 }
 
@@ -145,6 +162,9 @@ export function canonicalizeCryptoSpec(input: CryptoStrategySpec): CryptoStrateg
       breadthThreshold: s.regimeFilter.breadthThreshold === null ? null : r4(s.regimeFilter.breadthThreshold),
     },
     stop: { mode: s.stop.mode, pct: r4(s.stop.pct) },
+    // Optional BTC sleeve keys are emitted only when > 0, so every pre-existing spec keeps its exact canonical form and hash.
+    ...(r4(s.btcCoreWeight ?? 0) > 0 ? { btcCoreWeight: r4(s.btcCoreWeight!) } : {}),
+    ...(r4(s.riskOffBtcWeight ?? 0) > 0 ? { riskOffBtcWeight: r4(s.riskOffBtcWeight!) } : {}),
   });
 }
 

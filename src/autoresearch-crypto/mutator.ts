@@ -20,6 +20,7 @@ import {
   MAX_SINGLE_WEIGHT_CAP,
   MAX_SINGLE_WEIGHT_MIN,
   BREADTH_THRESHOLD_MAX,
+  BTC_SLEEVE_STEPS,
   BREADTH_THRESHOLD_MIN,
   MAX_TERMS,
   MIN_HOLD_BARS_VALUES,
@@ -60,6 +61,8 @@ export const CRYPTO_MUTATION_OPS = [
   "adjust_rank_hysteresis",
   "adjust_min_hold",
   "adjust_breadth_filter",
+  "adjust_btc_core",
+  "adjust_risk_off_btc",
 ] as const;
 export type CryptoMutationOp = (typeof CRYPTO_MUTATION_OPS)[number];
 export const MAX_PROPOSAL_ATTEMPTS = 64;
@@ -68,7 +71,7 @@ export const CRYPTO_MUTATOR = "CRYPTO_MUTATOR";
 
 /** True when `op` can change a spec in this state (regime-dependent ops are inert while the filter is off). */
 export function isCryptoOpEligible(spec: CryptoStrategySpec, op: CryptoMutationOp): boolean {
-  if (op === "adjust_breadth_filter" || op === "adjust_regime") return spec.regimeFilter.enabled;
+  if (op === "adjust_breadth_filter" || op === "adjust_regime" || op === "adjust_risk_off_btc") return spec.regimeFilter.enabled;
   return true;
 }
 
@@ -85,6 +88,14 @@ export function isValidCryptoMutationOp(op: unknown): boolean {
 const pick = <T>(rng: Rng, xs: readonly T[]): T => xs[Math.floor(rng() * xs.length) % xs.length]!;
 const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
 const step = (rng: Rng, x: number, by: number, lo: number, hi: number): number => clamp(x + (rng() < 0.5 ? -by : by), lo, hi);
+
+/** One step along BTC_SLEEVE_STEPS from the nearest step (0 <-> 0.1 <-> ... <-> 0.5). */
+function stepSleeve(rng: Rng, x: number): number {
+  const steps: readonly number[] = BTC_SLEEVE_STEPS;
+  let at = 0;
+  for (let i = 1; i < steps.length; i += 1) if (Math.abs(steps[i]! - x) < Math.abs(steps[at]! - x)) at = i;
+  return steps[clamp(at + (rng() < 0.5 ? -1 : 1), 0, steps.length - 1)]!;
+}
 
 export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutationOp, rng: Rng): CryptoStrategySpec {
   if (!isCryptoOpEligible(parent, op)) throw new Error(`${CRYPTO_MUTATOR}:ineligible-op:${op}`);
@@ -161,6 +172,12 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
         const [lo, hi] = regimeThresholdRange(s.regimeFilter.feature);
         s.regimeFilter.threshold = step(rng, s.regimeFilter.threshold, 0.02, lo, hi);
       }
+      break;
+    case "adjust_btc_core":
+      s.btcCoreWeight = stepSleeve(rng, s.btcCoreWeight ?? 0);
+      break;
+    case "adjust_risk_off_btc":
+      s.riskOffBtcWeight = stepSleeve(rng, s.riskOffBtcWeight ?? 0);
       break;
     case "adjust_stop":
       if (s.stop.mode === "none" || rng() < 0.3) s.stop.mode = pick(rng, STOP_MODES.filter((m) => m !== s.stop.mode));

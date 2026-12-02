@@ -35,9 +35,9 @@ const DOWN = syntheticColumnar({ bars: 19_608, seed: 31, drift: DRIFT_DOWN });
 const MID = syntheticColumnar({ bars: 8000, seed: 31, drift: DRIFT_DOWN });
 const MID_UP = syntheticColumnar({ bars: 8000, seed: 23 });
 
-test("seed catalog: 11-12 distinct hypotheses, each valid, canonical, mutually distinct; template 0 is the default seed", () => {
+test("seed catalog: 11-14 distinct hypotheses, each valid, canonical, mutually distinct; template 0 is the default seed", () => {
   const T = CRYPTO_SEED_TEMPLATES;
-  assert.ok(T.length >= 11 && T.length <= 12, `${T.length} templates`);
+  assert.ok(T.length >= 11 && T.length <= 14, `${T.length} templates`);
   assert.equal(hashCryptoSpec(T[0]!.spec), hashCryptoSpec(DEFAULT_CRYPTO_SEED_SPEC));
   assert.equal(new Set(T.map((t) => hashCryptoSpec(t.spec))).size, T.length);
   assert.equal(new Set(T.map((t) => t.name)).size, T.length);
@@ -117,7 +117,8 @@ test("mutator: every eligible op yields a valid canonical spec on every seed tem
       if (!isCryptoOpEligible(t.spec, op)) continue;
       for (let s = 0; s < 10; s += 1) {
         const c = applyCryptoMutation(t.spec, op, trialRng(s, 3));
-        assert.deepEqual(Object.keys(c).sort(), Object.keys(t.spec).sort());
+        const sleeve = op === "adjust_btc_core" ? "btcCoreWeight" : op === "adjust_risk_off_btc" ? "riskOffBtcWeight" : "";
+        assert.deepEqual(Object.keys(c).filter((k) => k !== sleeve).sort(), Object.keys(t.spec).filter((k) => k !== sleeve).sort());
         try {
           validateCryptoSpec(c); // a raw op may break a bound (e.g. topK x maxSingleWeight); the proposer then skips it
           canonicalizeCryptoSpec(c);
