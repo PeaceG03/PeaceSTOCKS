@@ -11,7 +11,8 @@ import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { FetchLike } from "../autoresearch-crypto/coinbase-client";
-import { assertOutsideRepoReal, ensurePrivateDir, writeFileAtomicPrivate } from "../autoresearch-intraday/paper-fs";
+import { assertOutsideRepoReal, writeFileAtomicPrivate } from "../autoresearch-intraday/paper-fs";
+import { ensureNewPrivateDir } from "./private-fs";
 import { parseDecimal } from "./cli";
 import { assertHoldoutReport, assertHoldoutRequest, runCryptoHoldout, type HoldoutReport, type HoldoutRequest } from "./holdout";
 import { assertNoLiveOptions, refuse } from "./stamps";
@@ -83,7 +84,8 @@ export async function runHoldoutCli(args: readonly string[], deps: HoldoutCliDep
   };
   assertHoldoutRequest(req); // token + floors, before any filesystem write or network access
   const repoRoot = deps.repoRoot ?? REPO_TOP;
-  void repoRoot;
+  // Refuse an inside-repo --out (including a symlink that resolves into the repo) before any fetch.
+  assertOutsideRepoReal(out, repoRoot);
   const report = await runCryptoHoldout(req, {
     ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
     ...(deps.sleep ? { sleep: deps.sleep, minIntervalMs: 0 } : {}),
@@ -91,10 +93,10 @@ export async function runHoldoutCli(args: readonly string[], deps: HoldoutCliDep
     repoRoot,
     ...(flags.has("cache-dir") ? { cacheDir: flags.get("cache-dir")! } : {}),
   });
-  ensurePrivateDir(dirname(out));
+  // Create only missing ancestor directories at 0700; never chmod an already-existing parent (e.g. /tmp).
+  ensureNewPrivateDir(dirname(out));
   writeFileAtomicPrivate(out, `${JSON.stringify(report, null, 2)}\n`);
   for (const l of reportLines(report)) log(l);
-  void assertOutsideRepoReal;
   return 0;
 }
 

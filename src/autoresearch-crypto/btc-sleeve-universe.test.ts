@@ -131,6 +131,42 @@ test("BTC core sleeve (risk-on) and partial risk-off: BTC carries exactly the co
   assert.ok(minBtc > 0.2, `BTC core held throughout (min ${minBtc})`);
 });
 
+test("BTC core + protected alts cannot sum over 1 (no negative target cash)", () => {
+  const t = 2000;
+  const d = syntheticColumnar({
+    pairs: PAIRS,
+    bars: 2200,
+    seed: 5,
+    missing: { "ETH-USD": [t], "SOL-USD": [t], "XRP-USD": [t], "ADA-USD": [t] },
+  });
+  const f = computeCryptoFeatures(d);
+  const b = d.pairs.indexOf(BENCHMARK_PAIR);
+  const spec: CryptoStrategySpec = {
+    ...SEQ364,
+    topK: 4,
+    maxSingleWeight: 0.4,
+    minHoldBars: 72,
+    regimeFilter: { ...SEQ364.regimeFilter, enabled: false },
+    btcCoreWeight: 0.5,
+  };
+  const n = d.pairs.length;
+  const drift = new Array<number>(n).fill(0);
+  const ageBars = new Array<number>(n).fill(Number.NaN);
+  for (let i = 0; i < n; i += 1) if (i !== b) {
+    drift[i] = 0.25;
+    ageBars[i] = 10;
+  }
+  assert.equal(drift.filter((x) => x === 0.25).length, 4);
+  const { target, riskOff } = targetWeightsAt(d, f, spec, t, { drift, ageBars, stopped: new Set() });
+  assert.equal(riskOff, false);
+  const sum = target.reduce((a, x) => a + x, 0);
+  assert.ok(sum <= 1 + 1e-12, `sum ${sum}`);
+  const cash = 1 - sum;
+  assert.ok(cash >= -1e-12, `target cash ${cash}`);
+  assert.ok(target[b]! <= 1e-12, `BTC core must be capped to fit, got ${target[b]}`);
+  for (let i = 0; i < n; i += 1) if (i !== b) assert.ok(Math.abs(target[i]! - 0.25) < 1e-12, `${d.pairs[i]} ${target[i]}`);
+});
+
 test("point-in-time listing eligibility: a pair listed mid-window is never ranked or held before listing + warm-up; no forward fill", () => {
   const LIST = 1200;
   const d = syntheticColumnar({ pairs: PAIRS, bars: 2400, seed: 9, listedAt: { "SOL-USD": LIST }, missing: { "XRP-USD": [1900, 1901] } });

@@ -183,16 +183,34 @@ export function targetWeightsAt(d: CryptoColumnar, f: CryptoFeatureSet, spec: Cr
     if (picks.length >= spec.topK) break;
     if (!picks.includes(i) && !stopped.has(i)) picks.push(i);
   }
-  if (core > 0) target[b] = core;
-  if (!picks.length) return { target, riskOff: false };
-  // protected pairs without a usable weight input keep their drifted (sleeve) weight; the rest share the remainder
+  // Protected pairs without a usable weight input keep their drifted (sleeve) weight; the rest share the remainder.
+  // When a BTC core is reserved, assign protected non-BTC weights first and cap the core so targets cannot exceed 1
+  // (core 0.5 + four protected alts at 0.25 would otherwise be 1.5, under-filling the core and implying negative cash).
+  // If drifted protected weights still overflow, scale the assigned targets so they sum to 1. With no core or no
+  // protected weights this is bit-identical to the original rule.
   const fixed = picks.filter((i) => !score.has(i));
   const free = picks.filter((i) => score.has(i));
-  let rest = 1 - core;
+  let effectiveCore = 0;
+  if (core > 0) {
+    let sumProtectedNonBtc = 0;
+    for (const i of fixed) if (i !== b) sumProtectedNonBtc += sleeveDrift(i);
+    effectiveCore = Math.min(core, Math.max(0, 1 - sumProtectedNonBtc));
+    if (effectiveCore > 0) target[b] = effectiveCore;
+  }
+  if (!picks.length) return { target, riskOff: false };
+  let rest = 1 - effectiveCore;
   for (const i of fixed) {
     const w = sleeveDrift(i);
     target[i] = target[i]! + w;
     rest -= w;
+  }
+  if (core > 0) {
+    const assigned = target.reduce((a, x) => a + x, 0);
+    if (assigned > 1 + 1e-12) {
+      const s = 1 / assigned;
+      for (let i = 0; i < n; i += 1) target[i] = target[i]! * s;
+      rest = 0;
+    } else rest = Math.max(0, 1 - assigned);
   }
   if (free.length && rest > 0) {
     const raw = free.map((i) => (spec.weighting === "inverse_vol" ? 1 / f.values.vol_168h[i]![t]! : 1));

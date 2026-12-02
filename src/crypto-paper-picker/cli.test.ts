@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -115,4 +115,28 @@ test("holdout CLI: a wrong token is refused before any fetch or file write; chec
   assert.match(checked[0]!, /aggregate-only: ok/u);
   writeFileSync(out, readFileSync(out, "utf8").replace('"proven": false', '"proven": true'));
   await assert.rejects(runHoldoutCli(["check", "--file", out]), /holdout-report:stamps/u);
+});
+
+test("holdout CLI: --out must be outside the repo (including a symlink into the repo) and must not chmod an existing parent", async () => {
+  const TOKEN = "UNSEAL-CRYPTO-08AD3CE7";
+  const nowMs = Date.parse("2026-12-02T00:30:00Z");
+  const base = tmp();
+  const fake = fakeCoinbase();
+  const deps = { fetchImpl: fake.fetchImpl, sleep: fake.sleep, nowMs, repoRoot: REPO };
+  await assert.rejects(runHoldoutCli(["run", "--out", join(REPO, "holdout-report.json"), "--confirm-unseal", TOKEN], deps), /inside-repo/u);
+  assert.equal(fake.calls.length, 0, "inside-repo --out is refused before any fetch");
+  assert.ok(!existsSync(join(REPO, "holdout-report.json")));
+  const intoRepo = join(base, "into-repo");
+  symlinkSync(REPO, intoRepo);
+  await assert.rejects(runHoldoutCli(["run", "--out", join(intoRepo, "holdout-report.json"), "--confirm-unseal", TOKEN], deps), /inside-repo/u);
+  assert.equal(fake.calls.length, 0, "symlink into the repo is refused before any fetch");
+  const parent = join(base, "existing-parent");
+  mkdirSync(parent, { mode: 0o755 });
+  chmodSync(parent, 0o755);
+  assert.equal(statSync(parent).mode & 0o777, 0o755);
+  const out = join(parent, "holdout-report.json");
+  await runHoldoutCli(["run", "--out", out, "--confirm-unseal", TOKEN], { ...deps, log: () => undefined });
+  assert.equal(statSync(parent).mode & 0o777, 0o755, "existing parent directory keeps its mode");
+  assert.ok(existsSync(out));
+  assert.equal(statSync(out).mode & 0o777, 0o600);
 });

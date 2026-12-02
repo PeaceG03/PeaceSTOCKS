@@ -37,6 +37,7 @@ holdout report; it is never a default and never a headline result. Fills are del
   (`targetWeightsAt`, stops, regime, `minHoldBars`, `rankHysteresis`, `minRebalanceDelta`, risk-off bypass). Orders are paper fills at `open(asOf + 1)`.
   Reasons: `TOP_K_ENTRY`, `REBALANCE`, `STOP_EXIT`, `REGIME_RISK_OFF`, `HYSTERESIS_HOLD`, `MIN_HOLD_LOCK`, `BELOW_REBALANCE_BAND`, plus `NOT_REBALANCE_BAR`,
   `IN_TARGET`, `BTC_CORE`, `RISK_OFF_BTC`, `CARRIED_ORDER`.
+  Paper warm-up for a post-holdout as-of date (for example 2026-12-02) reads candles from inside the sealed holdout window (`2026-08-27..2026-11-20`) strictly as feature input only; paper evaluation starts at `2026-11-21` or later and never reports holdout-period performance.
 * **Outputs**: the **private** `pick-sheet-<asOf>.md/.json` (pair names, reference closes, estimated quantity, stop level) and an **aggregate** `summary-<asOf>.json`
   (no pair names or prices). The private folder must be outside the repo (real-path check, 0700, files 0600). Stdout prints only the aggregate summary.
 * **Ledger** (`ledger.ts`, template `crypto-paper-ledger/`): append-only `entries.jsonl` + fixed `manifest.json`. `entryHash = sha256(stableJson(entry))`, chained by

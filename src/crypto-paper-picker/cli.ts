@@ -18,7 +18,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { FetchLike } from "../autoresearch-crypto/coinbase-client";
 import { computeCryptoFeatures } from "../autoresearch-crypto/features";
 import { resolveUniverse } from "../autoresearch-crypto/universe";
-import { assertOutsideRepoReal, ensurePrivateDir, writeFileAtomicPrivate } from "../autoresearch-intraday/paper-fs";
+import { assertOutsideRepoReal, writeFileAtomicPrivate } from "../autoresearch-intraday/paper-fs";
+import { ensureNewPrivateDir } from "./private-fs";
 import { resolveCandidate } from "./candidates";
 import { appendEntry, checkpointsFor, entryCoreFromSummary, initLedger, readLedger } from "./ledger";
 import { assertPaperSummary, DEFAULT_NOTIONAL_USD, renderPickSheetMarkdown, runCryptoPaperPicker, type PaperSummary } from "./picker";
@@ -148,7 +149,7 @@ export async function runCli(args: readonly string[], deps: CliDeps = {}): Promi
     checkpoints: checkpointsFor(ledgerEntries, candidate.strategyHash, new Date(inceptionMs).toISOString().replace(".000Z", "Z"), candidate.universe),
     dryRun,
   });
-  ensurePrivateDir(outDir);
+  ensureNewPrivateDir(outDir);
   const stamp = run.sheet.asOfBarUtc.replace(/[-:]/gu, "");
   writeFileAtomicPrivate(join(outDir, `pick-sheet-${stamp}.json`), `${JSON.stringify(run.sheet, null, 2)}\n`);
   writeFileAtomicPrivate(join(outDir, `pick-sheet-${stamp}.md`), renderPickSheetMarkdown(run.sheet));
