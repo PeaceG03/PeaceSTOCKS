@@ -22,7 +22,7 @@ test("delisted-survivorship-pull.yml: manual only, dry_run defaults to true, mai
   assertDispatchOnly(FILE, yml);
   assert.doesNotMatch(code, /\bschedule:|\bcron:|pull_request|\n {2}push:|workflow_run|repository_dispatch/u);
   const on = workflowTriggers(yml);
-  assert.deepEqual([...on.matchAll(/^ {6}([a-z0-9_]+):/gmu)].map((m) => m[1]), ["dry_run", "plan_lookback_years", "window_from", "window_to"]);
+  assert.deepEqual([...on.matchAll(/^ {6}([a-z0-9_]+):/gmu)].map((m) => m[1]), ["dry_run", "plan_lookback_years", "window_from", "window_to", "clean_unsealed_orphans", "clean_orphans_only"]);
   assert.match(on, /\n {6}window_from:\n {8}description: [^\n]+\n {8}required: false\n {8}default: "2024-11-25"\n {8}type: string\n/u, "default: the whole dev window start");
   assert.match(on, /\n {6}window_to:\n {8}description: [^\n]+\n {8}required: false\n {8}default: "2025-12-31"\n {8}type: string\n/u, "default: the whole dev window end");
   assert.match(on, /\n {6}plan_lookback_years:\n {8}description: [^\n]+\n {8}required: false\n {8}default: "2"\n {8}type: choice\n {8}options:\n {10}- "2"\n {10}- "5"\n/u, "Basic by default; only 2 or 5");
@@ -56,8 +56,13 @@ test("delisted-survivorship-pull.yml: zero ${{ }} in run: bodies; dry run unless
   assert.match(pull, /DELISTED_PLAN_LOOKBACK_YEARS: \$\{\{ inputs\.plan_lookback_years \}\}/u);
   assert.match(pull, /WINDOW_FROM: \$\{\{ inputs\.window_from \}\}/u);
   assert.match(pull, /WINDOW_TO: \$\{\{ inputs\.window_to \}\}/u);
-  assert.equal([...code.matchAll(/\$\{\{ inputs\./gu)].length, 4);
-  assert.doesNotMatch(code, /gh workflow run|git push|git commit|wrangler|scanner\.yml|ledger|NET_RERUN_DISPATCH_TOKEN|upload-artifact|permanent\/|intraday-holdout-top500|holdout-cli|tenmin-history|gap-refill|--live|--alerts|--publish|UNSEAL/u, "no chain, no dispatch, no other writer, no holdout");
+  const inputs = workflowTriggers(yml);
+  assert.match(inputs, /\n {6}clean_unsealed_orphans:\n {8}description: [^\n]+\n {8}required: false\n {8}default: false\n {8}type: boolean\n/u, "orphan cleanup is opt-in");
+  assert.match(inputs, /\n {6}clean_orphans_only:\n {8}description: [^\n]+\n {8}required: false\n {8}default: false\n {8}type: boolean\n/u, "orphans-only is opt-in");
+  assert.match(pull, /DELISTED_CLEAN_UNSEALED_ORPHANS: \$\{\{ inputs\.clean_unsealed_orphans \}\}/u);
+  assert.match(pull, /DELISTED_CLEAN_ORPHANS_ONLY: \$\{\{ inputs\.clean_orphans_only \}\}/u);
+  assert.equal([...code.matchAll(/\$\{\{ inputs\./gu)].length, 6);
+  assert.doesNotMatch(code, /gh workflow run|git push|git commit|wrangler|scanner\.yml|ledger|NET_RERUN_DISPATCH_TOKEN|upload-artifact|permanent\/|intraday-holdout-top500|holdout-cli|tenmin-history|gap-refill|--live|--alerts|--publish|\bUNSEAL\b/u, "no chain, no dispatch, no other writer, no holdout");
 });
 
 test("protected workflows never call the delisted pull", () => {

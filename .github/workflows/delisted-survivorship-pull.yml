@@ -14,6 +14,11 @@ name: Delisted survivorship pull (manual, dry run by default)
 # window_from / window_to: an optional scoped slice of the dev window (default the whole dev window 2024-11-25..2025-12-31). Strict
 # YYYY-MM-DD with 2024-11-25 <= from <= to <= 2025-12-31 (refused before any request or write otherwise); daily warmup from - 45 d;
 # only the 10-minute ranges inside the slice are sealed; coverage is evaluated and logged for exactly that slice.
+# clean_unsealed_orphans (default false): opt-in delete of the stored daily / actions pages of directories WITHOUT a sealed manifest
+# (orphans of a cancelled run that would stop the pull with STORED_PAGE_REQUEST_MISMATCH). Never a manifest, never catalog/ or
+# tenmin/, never a sealed directory (manifest HEAD right before each delete), never in a dry run (dry_run=true only logs counts).
+# clean_orphans_only (default false, needs clean_unsealed_orphans=true): ONLY that cleanup - no catalog / daily / actions / 10-minute
+# phase, zero Massive requests (the API key is not used). Off by default: STORED_PAGE_REQUEST_MISMATCH stays fail-closed.
 # No schedule, no chain, no dispatch, no alerts, no ledger, aggregate-only logs (no tickers, security ids, prices or URLs).
 on:
   workflow_dispatch:
@@ -41,6 +46,16 @@ on:
         required: false
         default: "2025-12-31"
         type: string
+      clean_unsealed_orphans:
+        description: "Delete unsealed orphan daily/actions pages (no manifest) left by cancelled runs. Needs dry_run=false to delete; dry_run=true only counts. Default off."
+        required: false
+        default: false
+        type: boolean
+      clean_orphans_only:
+        description: "Only clean the orphans (needs clean_unsealed_orphans=true): no Massive requests, no pull. Default off."
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 concurrency:
@@ -95,6 +110,8 @@ jobs:
           DELISTED_PLAN_LOOKBACK_YEARS: ${{ inputs.plan_lookback_years }}
           WINDOW_FROM: ${{ inputs.window_from }}
           WINDOW_TO: ${{ inputs.window_to }}
+          DELISTED_CLEAN_UNSEALED_ORPHANS: ${{ inputs.clean_unsealed_orphans }}
+          DELISTED_CLEAN_ORPHANS_ONLY: ${{ inputs.clean_orphans_only }}
           MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
           PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
           PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
