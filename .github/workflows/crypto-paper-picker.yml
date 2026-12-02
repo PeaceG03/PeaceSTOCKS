@@ -18,6 +18,7 @@ on:
           - crypto_seq364
           - crypto_seq100
           - crypto_seq387
+          - crypto_v2_seq390
       notional_usd:
         description: "Paper notional in USD (100..10000000)"
         required: false
@@ -57,7 +58,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          case "$CANDIDATE" in crypto_seq364|crypto_seq100|crypto_seq387) ;; *) echo "::error::unknown candidate"; exit 1 ;; esac
+          case "$CANDIDATE" in crypto_seq364|crypto_seq100|crypto_seq387|crypto_v2_seq390) ;; *) echo "::error::unknown candidate"; exit 1 ;; esac
           for v in "$NOTIONAL_USD" "$COST_BPS"; do
             if ! [[ "$v" =~ ^[0-9]{1,8}$ ]]; then echo "::error::inputs must be plain integers"; exit 1; fi
           done

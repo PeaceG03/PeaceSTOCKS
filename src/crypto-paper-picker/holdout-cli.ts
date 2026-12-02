@@ -1,7 +1,7 @@
 /**
  * One-shot crypto holdout CLI (docs/CRYPTO_PAPER_PICKER.md). PAPER / RESEARCH ONLY.
  *
- *   run   --out <holdout-report.json> --confirm-unseal <UNSEAL-CRYPTO-XXXXXXXX> [--candidate crypto_seq364|crypto_seq100]
+ *   run   --out <holdout-report.json> --confirm-unseal <UNSEAL-CRYPTO-XXXXXXXX> [--candidate crypto_seq364|crypto_seq100|crypto_seq387|crypto_v2_seq390]
  *         [--cost-bps 50] [--cost-sensitivity-only] [--execution-delay-bars 1] [--universe v1|v2] [--cache-dir <dir>]
  *   check --file <holdout-report.json>
  *

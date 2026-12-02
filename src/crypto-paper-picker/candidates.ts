@@ -1,10 +1,11 @@
 /**
  * Frozen crypto paper candidates. The specs are copied VERBATIM from the dev-ledger artifacts of the crypto autoresearch
- * runs (trialSeq 364: run 46812960974; trialSeq 100: run 46801470339; trialSeq 387: run 46986859000), and their strategy
- * hashes are re-verified with `hashCryptoSpec` at module load: any drift fails closed. All were EXPLORATORY_REJECT_GATE in dev
- * (they did not clear the DSR / Holm gates); they are tracked on paper as exploratory hypotheses only. Not proven; delisted
- * coverage MISSING. `crypto_seq387` (hash e29c602a...) adds the BTC risk-off sleeve (`riskOffBtcWeight` 0.5) and defaults to the v1
- * universe (`defaultUniverse`), with the opt-in `--universe v2` still allowed.
+ * runs (trialSeq 364: run 46812960974; trialSeq 100: run 46801470339; trialSeq 387: run 46986859000; trialSeq 390: v2 run
+ * 46990942110), and their strategy hashes are re-verified with `hashCryptoSpec` at module load: any drift fails closed. All were
+ * EXPLORATORY_REJECT_GATE in dev (they did not clear the DSR / Holm gates); they are tracked on paper as exploratory hypotheses
+ * only. Not proven; delisted coverage MISSING. `crypto_seq387` (hash e29c602a...) defaults to the v1 universe. `crypto_v2_seq390`
+ * (hash ae471fa3..., `riskOffBtcWeight` 0.5) was researched on the 26-pair v2 universe and defaults to `defaultUniverse: "v2"`.
+ * `--universe` may still override the default.
  */
 import { readFileSync } from "node:fs";
 import { DEFAULT_COST_BPS_PER_SIDE, DELISTED_COVERAGE, SURVIVORSHIP_DISCLOSURE, VENUE } from "../autoresearch-crypto/config";
@@ -12,7 +13,7 @@ import { canonicalizeCryptoSpec, hashCryptoSpec, validateCryptoSpec, type Crypto
 import { UNIVERSE_IDS, type UniverseId } from "../autoresearch-crypto/universe";
 import { refuse } from "./stamps";
 
-export const CANDIDATE_IDS = ["crypto_seq364", "crypto_seq100", "crypto_seq387"] as const;
+export const CANDIDATE_IDS = ["crypto_seq364", "crypto_seq100", "crypto_seq387", "crypto_v2_seq390"] as const;
 export type CandidateId = (typeof CANDIDATE_IDS)[number];
 export const DEFAULT_CANDIDATE: CandidateId = "crypto_seq364";
 
@@ -24,7 +25,7 @@ export interface FrozenCandidate {
   spec: CryptoStrategySpec;
   /** The universe the candidate was researched on (v1 = the 12-pair dev universe). */
   universe: UniverseId;
-  /** The universe a run uses unless `--universe` says otherwise (always "v1"; v2 is opt-in only). */
+  /** The universe a run uses unless `--universe` says otherwise (v1 candidates: "v1"; `crypto_v2_seq390`: "v2"). */
   defaultUniverse: UniverseId;
   devEvalConfig: { granularity: 3600; costBpsPerSide: number; executionDelayBars: number; untradedEndPenaltyBps: number };
   devDecision: "EXPLORATORY_REJECT_GATE";
@@ -127,6 +128,37 @@ const RAW: readonly FrozenCandidate[] = [
     devDecision: "EXPLORATORY_REJECT_GATE",
     ...STAMPS,
   },
+  {
+    id: "crypto_v2_seq390",
+    trialSeq: 390,
+    sourceRunId: "46990942110",
+    strategyHash: "ae471fa37eea7f5d9a773dad9e17fa51fef4067cfbdcb5f951ee5b7e812415e4",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "dvol_surge_24h_168h", weight: -0.25 },
+        { feature: "trend_sma_720h", weight: 0.75 },
+        { feature: "vol_168h", weight: 1 },
+        { feature: "vol_adj_mom_336h", weight: 0.5 },
+      ],
+      topK: 3,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 240,
+      minRebalanceDelta: 0.3,
+      rankHysteresis: 6,
+      minHoldBars: 336,
+      regimeFilter: { enabled: true, feature: "btc_trend_168h", threshold: 0.02, breadthThreshold: null },
+      stop: { mode: "none", pct: 0.29 },
+      riskOffBtcWeight: 0.5,
+    },
+    universe: "v2",
+    defaultUniverse: "v2",
+    devEvalConfig: DEV_CFG,
+    devDecision: "EXPLORATORY_REJECT_GATE",
+    ...STAMPS,
+  },
 ];
 
 /** Every frozen spec must already be canonical and hash to its recorded hash (fails closed at load). */
@@ -135,7 +167,7 @@ export function assertFrozenCandidates(list: readonly FrozenCandidate[]): void {
     const canon = canonicalizeCryptoSpec(validateCryptoSpec(JSON.parse(JSON.stringify(c.spec))));
     if (JSON.stringify(canon) !== JSON.stringify(c.spec)) refuse(`candidate:${c.id}:not-canonical`);
     if (hashCryptoSpec(c.spec) !== c.strategyHash) refuse(`candidate:${c.id}:hash-mismatch`);
-    if (c.defaultUniverse !== "v1" || c.universe !== c.defaultUniverse) refuse(`candidate:${c.id}:default-universe`);
+    if (!(UNIVERSE_IDS as readonly string[]).includes(c.defaultUniverse) || c.universe !== c.defaultUniverse) refuse(`candidate:${c.id}:default-universe`);
     if (c.exploratory !== true || c.proven !== false || c.delistedCoverage !== "MISSING" || c.survivorshipDisclosure !== true) refuse(`candidate:${c.id}:stamps`);
   }
 }
@@ -158,8 +190,8 @@ export function frozenCandidate(id: unknown): FrozenCandidate {
 
 /**
  * The strategy for a run: a frozen candidate by id (default `crypto_seq364`), or a spec JSON file that validates AND
- * hashes to the caller's `expectedHash` (fails closed otherwise). `universe` overrides the candidate's research universe
- * (v2 is exploratory and opt-in only).
+ * hashes to the caller's `expectedHash` (fails closed otherwise). `universe` overrides the candidate's `defaultUniverse`
+ * (v1 candidates default to the 12-pair universe; `crypto_v2_seq390` defaults to the 26-pair v2 universe).
  */
 export function resolveCandidate(input: { candidate?: string; specFile?: string; expectedHash?: string; universe?: string } = {}): ResolvedCandidate {
   if (input.universe !== undefined && !(UNIVERSE_IDS as readonly string[]).includes(input.universe)) refuse("universe");
@@ -175,11 +207,11 @@ export function resolveCandidate(input: { candidate?: string; specFile?: string;
     const strategyHash = hashCryptoSpec(spec);
     if (strategyHash !== input.expectedHash) refuse("spec-file-hash-mismatch");
     const frozen = FROZEN_CANDIDATES.find((c) => c.strategyHash === strategyHash);
-    return { candidateId: frozen ? frozen.id : `custom_${strategyHash.slice(0, 12)}`, strategyHash, spec, universe: (input.universe as UniverseId | undefined) ?? "v1", frozen: !!frozen };
+    return { candidateId: frozen ? frozen.id : `custom_${strategyHash.slice(0, 12)}`, strategyHash, spec, universe: (input.universe as UniverseId | undefined) ?? (frozen ? frozen.defaultUniverse : "v1"), frozen: !!frozen };
   }
   const c = frozenCandidate(input.candidate ?? DEFAULT_CANDIDATE);
   if (input.expectedHash !== undefined && input.expectedHash !== c.strategyHash) refuse("expected-hash-mismatch");
-  return { candidateId: c.id, strategyHash: c.strategyHash, spec: JSON.parse(JSON.stringify(c.spec)) as CryptoStrategySpec, universe: (input.universe as UniverseId | undefined) ?? c.universe, frozen: true };
+  return { candidateId: c.id, strategyHash: c.strategyHash, spec: JSON.parse(JSON.stringify(c.spec)) as CryptoStrategySpec, universe: (input.universe as UniverseId | undefined) ?? c.defaultUniverse, frozen: true };
 }
 
 /** One-shot holdout unseal token for a strategy: `UNSEAL-CRYPTO-<first 8 hex of the hash, upper case>`. */

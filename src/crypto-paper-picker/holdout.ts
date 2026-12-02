@@ -125,7 +125,7 @@ function daily(startMs: number, fromBar: number, r: Float64Array): { days: numbe
 export async function runCryptoHoldout(req: HoldoutRequest, scan: ScanOptions = {}): Promise<HoldoutReport> {
   const { candidateId, strategyHash } = assertHoldoutRequest(req); // refused before any fetch
   const c = frozenCandidate(candidateId);
-  const universeId = (req.universe ?? c.universe) as "v1" | "v2";
+  const universeId = (req.universe ?? c.defaultUniverse) as "v1" | "v2";
   const pairs = resolveUniverse(universeId);
   const cost = resolveCost(req.costBpsPerSide, req.costSensitivityOnly === true);
   const engine = resolveEngine(cost, req.executionDelayBars ?? 1);
