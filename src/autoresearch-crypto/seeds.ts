@@ -11,7 +11,7 @@ export interface CryptoSeedTemplate {
   spec: CryptoStrategySpec;
 }
 
-const regime = (feature: CryptoStrategySpec["regimeFilter"]["feature"], breadthThreshold: number | null = null): CryptoStrategySpec["regimeFilter"] => ({ enabled: true, feature, threshold: 0, breadthThreshold });
+const regime = (feature: CryptoStrategySpec["regimeFilter"]["feature"], breadthThreshold: number | null = null, threshold = 0): CryptoStrategySpec["regimeFilter"] => ({ enabled: true, feature, threshold, breadthThreshold });
 
 const RAW_TEMPLATES: readonly CryptoSeedTemplate[] = [
   { name: "voladj_mom_30d_60d", hypothesis: "30d vol-adjusted + 60d momentum, inverse-vol, 30d BTC regime, 20% trailing stop (the v2 default)", spec: DEFAULT_CRYPTO_SEED_SPEC },
@@ -156,6 +156,90 @@ const RAW_TEMPLATES: readonly CryptoSeedTemplate[] = [
       rankHysteresis: 2,
       minHoldBars: 168,
       regimeFilter: regime("btc_trend_720h"),
+      stop: { mode: "trailing", pct: 0.2 },
+    },
+  },
+  {
+    name: "residual_mom_vs_btc",
+    hypothesis: "BTC-beta-neutral momentum: 30d + 7d residual returns (pair minus beta x BTC) under the 30d BTC trend regime, 3-name inverse-vol basket",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "resid_mom_720h", weight: 1 },
+        { feature: "resid_mom_168h", weight: 0.5 },
+      ],
+      topK: 3,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.5,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 336,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 2,
+      minHoldBars: 168,
+      regimeFilter: regime("btc_trend_720h"),
+      stop: { mode: "trailing", pct: 0.25 },
+    },
+  },
+  {
+    name: "atr_pullback_uptrend",
+    hypothesis: "buy 3d pullbacks (measured in ATRs) with 24h RSI reversion, only while BTC is >= 2% above its 60d mean (builds on the best Run 3 cluster)",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "atr_pullback_72h", weight: 1 },
+        { feature: "rsi_rev_24h", weight: 0.5 },
+      ],
+      topK: 4,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: false,
+      rebalanceEveryBars: 72,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 3,
+      minHoldBars: 72,
+      regimeFilter: regime("btc_trend_1440h", null, 0.02),
+      stop: { mode: "trailing", pct: 0.2 },
+    },
+  },
+  {
+    name: "breakout_dvol_trend",
+    hypothesis: "14d range breakouts confirmed by a dollar-volume surge, risk-off when BTC is more than 15% below its 30d high",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "breakout_336h", weight: 1 },
+        { feature: "dvol_surge_24h_168h", weight: 0.5 },
+      ],
+      topK: 3,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.5,
+      positiveScoreOnly: false,
+      rebalanceEveryBars: 168,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 2,
+      minHoldBars: 168,
+      regimeFilter: regime("btc_dd_720h", null, -0.15),
+      stop: { mode: "trailing", pct: 0.25 },
+    },
+  },
+  {
+    name: "vol_compress_breakout",
+    hypothesis: "volatility compression (24h vs 14d) plus 30d vol-adjusted momentum, risk-off when BTC is more than 15% below its 30d high",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "vol_compress_24h_336h", weight: 1 },
+        { feature: "vol_adj_mom_720h", weight: 0.5 },
+      ],
+      topK: 4,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: false,
+      rebalanceEveryBars: 336,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 2,
+      minHoldBars: 168,
+      regimeFilter: regime("btc_dd_720h", null, -0.15),
       stop: { mode: "trailing", pct: 0.2 },
     },
   },

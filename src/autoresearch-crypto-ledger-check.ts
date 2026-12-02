@@ -1,6 +1,7 @@
 /**
  * CI check for autoresearch-crypto-ledger/: manifest stamps, hash chain, monotonic trialSeq and
  * cumulativeSearchTrials, EXPLORATORY_* statuses only (never PROVEN), heldOutEvaluated false,
+ * `seed` only at trialSeq 0 and `seed_restart` only at trialSeq > 0,
  * delistedCoverage "MISSING", survivorshipDisclosure true, cost >= 35 bps/side, delay >= 1 bar
  * (>= 2 below 1h), untraded-end penalty >= 50 bps, strict ISO-8601 timestamps inside the dev window,
  * aggregate-only lines (no pair symbols / prices / per-pair PnL), empty promoted.jsonl, and append-only

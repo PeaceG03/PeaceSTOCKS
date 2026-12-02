@@ -22,7 +22,17 @@ export const TOP_K_MAX = 6;
 export const MAX_SINGLE_WEIGHT_MIN = 0.2;
 export const MAX_SINGLE_WEIGHT_CAP = 1;
 export const MIN_REBALANCE_DELTA_MAX = 0.4;
+/** btc_trend_* thresholds are in [-0.1, 0.1]. */
 export const REGIME_THRESHOLD_ABS_MAX = 0.1;
+/** btc_dd_720h (a drawdown in [-1, 0]) thresholds are negative: in [-0.30, -0.02]. */
+export const DD_REGIME_THRESHOLD_MIN = -0.3;
+export const DD_REGIME_THRESHOLD_MAX = -0.02;
+export const DD_REGIME_THRESHOLD_STEPS = [-0.25, -0.15, -0.1, -0.05] as const;
+export const DD_REGIME_DEFAULT_THRESHOLD = -0.15;
+export const isDrawdownRegimeFeature = (feature: string): boolean => feature === "btc_dd_720h";
+/** Valid [lo, hi] threshold range for a regime feature. */
+export const regimeThresholdRange = (feature: string): readonly [number, number] =>
+  isDrawdownRegimeFeature(feature) ? [DD_REGIME_THRESHOLD_MIN, DD_REGIME_THRESHOLD_MAX] : [-REGIME_THRESHOLD_ABS_MAX, REGIME_THRESHOLD_ABS_MAX];
 export const STOP_PCT_MIN = 0.03;
 export const STOP_PCT_MAX = 0.3;
 export const TERM_WEIGHT_MIN = 0.05;
@@ -104,7 +114,8 @@ export function validateCryptoSpec(input: unknown): CryptoStrategySpec {
   if (!exactKeys(r, ["breadthThreshold", "enabled", "feature", "threshold"]) || typeof r.enabled !== "boolean") bad("regimeFilter");
   if (r.breadthThreshold !== null && !num(r.breadthThreshold, BREADTH_THRESHOLD_MIN, BREADTH_THRESHOLD_MAX)) bad("regimeFilter-breadthThreshold");
   if (!(REGIME_FEATURES as readonly string[]).includes(r.feature)) bad("regimeFilter-feature");
-  if (!num(r.threshold, -REGIME_THRESHOLD_ABS_MAX, REGIME_THRESHOLD_ABS_MAX)) bad("regimeFilter-threshold");
+  const [thLo, thHi] = regimeThresholdRange(r.feature);
+  if (!num(r.threshold, thLo, thHi)) bad("regimeFilter-threshold");
   const st = s.stop;
   if (!exactKeys(st, ["mode", "pct"]) || !(STOP_MODES as readonly string[]).includes(st.mode)) bad("stop");
   if (!num(st.pct, STOP_PCT_MIN, STOP_PCT_MAX)) bad("stop-pct");
