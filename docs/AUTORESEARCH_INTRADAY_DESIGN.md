@@ -318,3 +318,66 @@ environment, main only, no schedule, no `restore-keys`), uses the exact same 25-
 `autoresearch-intraday.yml` (a warm cache restores in seconds), takes `specs_b64` (base64 JSON; empty = the 12 seeds),
 `costs` and `delays`, never touches a ledger and uploads only the aggregate-only `autoresearch-intraday-stress-report`
 artifact after the aggregate-only check.
+
+### 8.9 One-shot sealed holdout of ONE frozen candidate (`md-holdout.ts`, `md-holdout-data.ts`, `holdout-cli.ts`, `autoresearch-intraday-holdout.yml`)
+
+A single, manual, **one-shot** evaluation of exactly one frozen multi-day candidate on the sealed holdout window
+**2026-08-27 .. 2026-11-20**: dev run `46825599515` trial **seq 876**, family `low_vol_defensive`, strategy hash
+`69e1950f3174b8964645c98bbdae341addd862191e0c3d26c417258ca905ba15`. Peace approved this single evaluation only. It is a
+hypothesis check for prospective forward paper-tracking: it is **not proof**, no status is upgraded, and nothing is ever
+`PROVEN` (`proven: false`).
+
+- **Frozen, fail closed.** The exact `MdStrategySpec` of seq 876 (`mom_5d` +0.48, `atr_pullback_1d` +1, `vol_compress_1d_10d`
+  -0.63; `topK 22`, `rankHysteresis 5`; equal weight cap 0.06; decision bar 18, rebalance every 10 sessions, min hold 10,
+  min delta 0.1; regime off; trailing stop 15%) and `FROZEN_HOLDOUT_STRATEGY_HASH` are hard-pinned in `md-holdout.ts`. At
+  module load and again at the start of every evaluation `validateMdSpec` must pass and `hashMdSpec` must equal the pinned
+  hash, otherwise the run is refused. There is no spec input of any kind: the CLI refuses `--specs`, `--seed`, costs,
+  delays, trial lists, grids and every other flag it does not list, and the workflow has exactly one input
+  (`confirm_unseal`). 1 frozen spec, 1 shot, no loop, no tuning.
+- **Confirmation token.** `--confirm-unseal UNSEAL-SEQ876-69E1950F` (workflow input `confirm_unseal`, validated in bash
+  against the exact string before checkout or any R2 read, passed to steps only through `env:`). Anything else is refused
+  before any file or network access. One-shot is enforced by the single frozen spec plus the token and the operational
+  rule that the workflow is dispatched once; the repository cannot write a ledger or a lock (all four ledgers stay at zero
+  diff), so a second dispatch is prevented by process, not by code.
+- **Same real engine, no duplicate simulator.** The evaluation calls the real `computeMdFeatures` (`md-features.ts`) and
+  `simulateMdWindow` (`md-simulator.ts`) with the dev settings hard-pinned: `costBpsPerSide = 15`, `executionDelayBars = 3`,
+  `untradedClosePenaltyBps = 50`; they cannot be lowered. The dev cache files (`data.ts`, `columnar.ts`, `constants.ts` and
+  the rest of the 25-file cache key) are **zero diff**: their dev firewall (`assertIntradayDevDate` refuses anything after
+  2026-08-26) stays intact. `md-holdout-data.ts` builds the holdout columnar from the same exported helpers
+  (`selectPitTopLiquid`, `pitRangeNeeds`, `decodeRangeSecurity`, `volumeZ`, `volumeSplitDivisor`, ...) with the date guard
+  injected (`assertHoldoutEraDate`: strictly after 2025-12-31 and not after 2026-11-20); a test pins that the
+  guard-injected builder is byte-identical to `buildIntradayColumnar` on a dev window. The holdout cache is stamped
+  `zone: "holdout"`, built in memory from a read-only sync into `$RUNNER_TEMP`, never saved to or read from the dev cache, and
+  reaches the unchanged engine only through one adapter after the full structural check.
+- **Warmup, embargo, no lookahead.** The cache holds warmup sessions from **2026-07-01** (strictly after the dev end
+  2025-12-31, so zero dev overlap; the daily lookback starts 2026-05-17) and the holdout sessions. At least **396 =
+  391 + 3 + 2** warmup bars must precede 2026-08-27 (the maximum 391-bar lookback plus the delay and a safety margin), so
+  every feature, filter and the benchmark is warm on the first scored day. Features use only bars up to each decision bar;
+  a test rewrites every bar after a cut session and proves the evaluated window before it is bit-identical, and another
+  proves that warmup sessions outside the lookback cannot change any scored metric. Scored sessions are strictly inside
+  2026-08-27 .. 2026-11-20 (a later session in the cache is refused), no warmup PnL is scored, positions start flat in cash
+  at the first holdout session and are liquidated at the open of the last bar of the last holdout session. The judge gates
+  are not re-applied: a ~60-session window cannot meaningfully carry the dev `totalTrades >= 100` gate, so the report
+  lists the metrics and nothing else (`judge.ts` unchanged).
+- **Aggregate-only report** (`autoresearch-intraday-holdout-seq876` artifact, `holdout-seq876.json`). Stamps:
+  `heldOutEvaluated: true` (it is the holdout), `oneShot: true`, `delistedCoverage: "MISSING"`,
+  `survivorshipDisclosure: true`, `exploratoryOnly: true`, `proven: false`, `costBpsPerSide: 15`, `executionDelayBars: 3`,
+  `untradedClosePenaltyBps: 50`, `embargoBars: 396`, the frozen hash, the holdout and warmup windows, scored-session
+  count and first / last dates, plus the dev reference numbers for side-by-side reading. Metrics: net and EW-benchmark
+  total return, excess `excessEwSharpe` / mean bps / t / skew / kurtosis, `sharpeNet`, max drawdown (strategy,
+  benchmark, ratio), invested weight, active-session fraction, trades, stop / universe / untraded-close exits, annualised
+  turnover, mean cost and gross bps, overnight carries and rebalance counts. Sections: **monthly** (`YYYY-MM`) and
+  **outlier sensitivity** (drop the top 1 / 3 / 5 days, upper-tail winsorization at 1% / 2%, top-1 / 3 / 5 day shares,
+  `null` when total excess is <= 0), reusing the `md-stress.ts` helpers. No symbols, security identifiers, prices or
+  trade lists; arrays <= 64. The shared `assertAutoresearchArtifactAggregateOnly` plus a holdout structure check
+  (`assertHoldoutReportHonest`) run on the report and again on the file actually written (and in a workflow step before
+  the success-only upload). `autoresearch-artifact-check.ts` cannot be used because it correctly rejects
+  `heldOutEvaluated !== false`.
+- **Run it.** Locally, `pnpm autoresearch:intraday-holdout sync --data-dir <dir-outside-repo> --confirm-unseal
+  UNSEAL-SEQ876-69E1950F` then `run --data-dir <dir> --out <report.json> --confirm-unseal ...` (and `check --file`).
+  In CI `autoresearch-intraday-holdout.yml` is `workflow_dispatch` only (no schedule), `contents: read`, `site`
+  environment, main only; it syncs only the warmup + holdout objects read-only (the allow-list refuses every other key,
+  including later daily months), builds the holdout columnar in memory, runs the CLI once, checks, and uploads only the
+  report. It was NOT dispatched by the PR that added it. Honest limitations: delisted coverage is MISSING and the universe
+  is survivorship-biased, the window is only ~60 sessions (one regime), and one holdout pass on one candidate is a single
+  draw: a good number would still only justify forward paper-tracking, never a PROVEN status.

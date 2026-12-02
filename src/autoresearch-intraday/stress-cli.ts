@@ -67,7 +67,8 @@ export function candidatesFromTrialsJsonl(text: string, seqs: readonly number[])
     if (!r) throw new Error(`${STRESS_REFUSED}:trial-not-found:${q}`);
     if (!isMdSpec(r.spec)) throw new Error(`${STRESS_REFUSED}:trial-not-v2:${q}`);
     const spec = validateMdSpec(r.spec);
-    if (typeof r.strategyHash === "string" && hashMdSpec(spec) !== r.strategyHash) throw new Error(`${STRESS_REFUSED}:trial-hash-mismatch:${q}`);
+    if (typeof r.strategyHash !== "string" || !r.strategyHash) throw new Error(`${STRESS_REFUSED}:trial-hash-missing:${q}`);
+    if (hashMdSpec(spec) !== r.strategyHash) throw new Error(`${STRESS_REFUSED}:trial-hash-mismatch:${q}`);
     return { label: `trial-${q}`, spec };
   });
 }

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { assertReadOnlyResearchWorkflow } from "./autoresearch-workflow-policy";
+import { assertDispatchOnly, assertReadOnlyResearchWorkflow, workflowJobs, workflowTriggers } from "./autoresearch-workflow-policy";
 import { INTRADAY_CACHE_VERSION } from "./autoresearch-intraday/constants";
 
 /** The exact files hashed into the cache key (the code that shapes the cached OHLCV bytes). Keep in sync with the workflow. */
@@ -297,4 +297,65 @@ test("autoresearch-intraday-stress.yml: dispatch-only, contents read, site env, 
   assert.doesNotMatch(c, /2026-(?:0[89]|1[0-2])-\d\d/u, "no held-out dates");
   // autoresearch-intraday.yml itself is still dispatch-only and unchanged in shape
   assertReadOnlyResearchWorkflow("autoresearch-intraday.yml", read("autoresearch-intraday.yml"));
+});
+
+test("autoresearch-intraday-holdout.yml: ONE-SHOT, dispatch-only, contents read, site env, main only, exact confirm token, holdout+warmup sync only, no dev cache, no ledger, aggregate-only", () => {
+  const file = "autoresearch-intraday-holdout.yml";
+  const yml = read(file);
+  const c = code(yml);
+  // dispatch only (assertReadOnlyResearchWorkflow bans the word "unseal", which this workflow necessarily uses, so its structural checks are repeated here)
+  assertDispatchOnly(file, yml);
+  assert.doesNotMatch(c, /\bschedule:|\bcron:|pull_request|\n {2}push:|workflow_run|repository_dispatch/u, "manual only, no schedule");
+  assert.match(yml, /\npermissions:\n {2}contents: read\nconcurrency:/u, "top-level contents: read only");
+  assert.doesNotMatch(c, /: write\b/u, "no write permission anywhere");
+  const jobs = workflowJobs(yml);
+  assert.equal(jobs.length, 1);
+  assert.match(jobs[0]!.text, /^ {4}environment: site$/mu);
+  assert.match(jobs[0]!.text, /^ {4}if: \$\{\{ github\.ref == 'refs\/heads\/main' \}\}$/mu, "main only");
+  assert.match(c, /\nconcurrency:\n {2}group: autoresearch-intraday-holdout\n {2}cancel-in-progress: false\n/u);
+  const on = workflowTriggers(yml);
+  assert.deepEqual([...on.matchAll(/^ {2}([a-z_]+):/gmu)].map((m) => m[1]), ["workflow_dispatch"]);
+  assert.deepEqual([...on.matchAll(/^ {6}([a-z0-9_]+):/gmu)].map((m) => m[1]), ["confirm_unseal"], "exactly one input; the spec / window / costs cannot be overridden");
+  assert.match(on, /\n {6}confirm_unseal:\n(?: {8}.*\n)*? {8}default: ""\n/u);
+  // exact token validated in bash BEFORE checkout / install / any R2 read; the input only reaches bash through env:
+  const validate = step(c, "Validate the exact unseal confirmation token");
+  assert.match(validate, /CONFIRM_UNSEAL: \$\{\{ inputs\.confirm_unseal \}\}/u);
+  assert.match(validate, /if \[ "\$CONFIRM_UNSEAL" != "UNSEAL-SEQ876-69E1950F" \]; then .*exit 1; fi/u);
+  assert.ok(c.indexOf("Validate the exact unseal confirmation token") < c.indexOf("uses: actions/checkout@v4"), "token validated before anything else");
+  assert.ok(c.indexOf("Validate the exact unseal confirmation token") < c.indexOf("Sync ONLY the holdout"), "token validated before any R2 read");
+  for (const line of c.split("\n")) if (/^\s+run: .*\$\{\{/u.test(line)) assert.fail(`expression inside run: ${line}`);
+  for (const line of yml.split("\n")) if (/\$\{\{/u.test(line)) assert.match(line, /^\s+(?:[A-Za-z0-9_-]+|if): .*\$\{\{ [^}]+ \}\}/u, line);
+  assert.equal([...c.matchAll(/\$\{\{ inputs\./gu)].length, 3, "only the confirm token input is ever read (validate + sync + run env)");
+  // read-only keys only, nothing that writes, pushes, dispatches or deploys
+  assert.doesNotMatch(c, /PEACESTOCKS_R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b/u, "read keys only");
+  assert.doesNotMatch(c, /MASSIVE_API_KEY|CLOUDFLARE_API_TOKEN|NET_RERUN_DISPATCH_TOKEN|PEACESTOCKS_SITE_ALLOWED_EMAIL/u);
+  assert.doesNotMatch(c, /git push|git commit|gh workflow run|gh issue|gh pr|wrangler|scanner\.yml|--live|--alerts|--publish/u);
+  assert.doesNotMatch(c, /ledger|--cost-bps|--run-id|research-r2-sync|MASSIVE|massive/u, "touches no ledger, no generic sync");
+  // never the dev cache: no cache restore/save of the intraday columnar, no cache-key, no build-cache
+  assert.doesNotMatch(c, /intraday-cache|build-cache|cache-key|autoresearch-intraday-v\d|intradaycache|restore-keys|hashFiles/u, "never touches the dev columnar cache");
+  assert.deepEqual([...c.matchAll(/uses: actions\/cache@v4/gu)].length, 1, "only the pinned-zstd tool cache");
+  // holdout + warmup sync only, then ONE evaluation through the frozen-candidate CLI (no spec flag, no loop)
+  const sync = step(c, "Sync ONLY the holdout and warmup data from R2");
+  assert.match(sync, /node scripts\/trim-step-env\.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \\\n\s+pnpm -s exec tsx src\/autoresearch-intraday\/holdout-cli\.ts sync --data-dir "\$RUNNER_TEMP\/intraday-holdout-data" --confirm-unseal "\$CONFIRM_UNSEAL"/u);
+  assert.doesNotMatch(c, /autoresearch-intraday-cli\.ts/u, "does not use the dev sync");
+  const run = step(c, "Run the ONE-SHOT sealed holdout evaluation");
+  assert.equal([...c.matchAll(/holdout-cli\.ts run/gu)].length, 1, "one run step");
+  assert.match(run, /holdout-cli\.ts run \\\n\s+--data-dir "\$RUNNER_TEMP\/intraday-holdout-data" \\\n\s+--out autoresearch-intraday-holdout-report\/holdout-seq876\.json \\\n\s+--confirm-unseal "\$CONFIRM_UNSEAL"/u);
+  assert.doesNotMatch(run, /--spec|--seed|--cost|--delay|--trial|--candidate|--manifest/u, "no spec / engine override on the command line");
+  assert.doesNotMatch(sync + run, /for \w+ in|while |seq /u, "no loop around the sync or the evaluation");
+  // aggregate-only + honesty check before the success-only upload of ONLY the report
+  const check = step(c, "Aggregate-only + honesty-stamp artifact check");
+  assert.match(check, /holdout-cli\.ts check --file autoresearch-intraday-holdout-report\/holdout-seq876\.json/u);
+  const upload = step(c, "Upload aggregate holdout report");
+  assert.ok(c.indexOf("holdout-cli.ts check") < c.indexOf("uses: actions/upload-artifact@v4"));
+  assert.match(upload, /if: \$\{\{ success\(\) \}\}\n {8}uses: actions\/upload-artifact@v4/u);
+  assert.match(upload, /name: autoresearch-intraday-holdout-seq876\n/u);
+  assert.match(upload, /path: autoresearch-intraday-holdout-report\/\n/u);
+  assert.doesNotMatch(upload, /intraday-holdout-data|RUNNER_TEMP/u, "never uploads bars");
+  assert.doesNotMatch(c, /continue-on-error: true\n(?:.*\n){0,3}.*holdout-cli/u, "the evaluation never continues on error");
+  // the dev workflows are untouched: neither mentions the holdout workflow, its CLI or its token
+  for (const dev of ["autoresearch-intraday.yml", "autoresearch-intraday-stress.yml"]) {
+    assertReadOnlyResearchWorkflow(dev, read(dev));
+    assert.doesNotMatch(read(dev), /UNSEAL-SEQ876|intraday-holdout|holdout-cli/iu, dev);
+  }
 });
