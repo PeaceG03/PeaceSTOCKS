@@ -28,7 +28,7 @@ import { applyTickerDateCollisionExclusions, excludedTickerDateKeys } from "../p
 import { resolveSpyBenchmarkId } from "../scanner";
 import { splitEventsBySecurity } from "../split-adjust";
 import { pairRangeForDate } from "../tenmin-history";
-import { readTenMinRangeManifest, tenMinRangePrefix, type TenMinRangeManifest } from "../tenmin-range-reply-dust";
+import { readTenMinRangeManifest, tenMinRangeManifestKey, tenMinRangePrefix, type TenMinRangeManifest } from "../tenmin-range-reply-dust";
 import { allocateIntradayColumnar, assertIntradayColumnar, cell, type IntradayColumnar } from "./columnar";
 import { HOLDOUT_END, HOLDOUT_START, INTRADAY_DEV_TO, LIQUIDITY_LOOKBACK_SESSIONS, MAX_BARS, UNIVERSE_SIZE, VOL_Z_LOOKBACK_SESSIONS, isRealDate } from "./constants";
 import {
@@ -89,13 +89,93 @@ export function holdoutRanges(): Array<{ calendarFrom: string; calendarTo: strin
   return out;
 }
 
-/** Sync allow-list: master, split records, daily-bar months [loadMonth .. holdout end month], and only the holdout ranges' objects. */
-export function allowedHoldoutSyncKey(key: string): boolean {
+/** Sync allow-list: master, split records, daily-bar months [loadMonth .. holdout end month], and only the holdout ranges' objects of the chosen 10-minute source. */
+export function allowedHoldoutSyncKey(key: string, source: HoldoutTenMinSource = "full"): boolean {
   if (key.includes("..") || key.includes("\\") || key.startsWith("/")) return false;
   if (key === SECURITY_MASTER_KEY || key === CORPORATE_ACTIONS_KEY) return true;
   const m = DAILY_BAR_KEY.exec(key);
   if (m) return m[1]! >= HOLDOUT_DAILY_FROM.slice(0, 7) && m[1]! <= HOLDOUT_END.slice(0, 7);
-  return holdoutRanges().some((r) => key.startsWith(`${tenMinRangePrefix(r.calendarFrom, r.calendarTo)}/`));
+  return holdoutRanges().some((r) => key.startsWith(`${holdoutRangePhysicalPrefix(r, assertHoldoutTenMinSource(source))}/`));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 10-minute source: the full-market Reply Dust ranges, or the targeted PIT top-500 pull under its own prefix
+// ---------------------------------------------------------------------------------------------------------------
+
+/** Separate, non-polluting R2 prefix of the targeted holdout pull (holdout-top500-pull.ts writes ONLY here). */
+export const HOLDOUT_TOP500_PREFIX = "intraday-holdout-top500";
+export const HOLDOUT_TENMIN_SOURCES = ["full", "top500"] as const;
+export type HoldoutTenMinSource = (typeof HOLDOUT_TENMIN_SOURCES)[number];
+
+export function assertHoldoutTenMinSource(source: unknown): HoldoutTenMinSource {
+  if (source !== "full" && source !== "top500") return refuse(`tenmin-source:${String(source).slice(0, 20)}`);
+  return source;
+}
+
+/** Physical folder of one holdout range: `permanent/tenmin-reply-dust/<from>_<to>` (full) or `intraday-holdout-top500/ranges/<from>_<to>` (top500). */
+export function holdoutRangePhysicalPrefix(r: { calendarFrom: string; calendarTo: string }, source: HoldoutTenMinSource): string {
+  return source === "full" ? tenMinRangePrefix(r.calendarFrom, r.calendarTo) : `${HOLDOUT_TOP500_PREFIX}/ranges/${r.calendarFrom}_${r.calendarTo}`;
+}
+
+/**
+ * Canonical (logical) range key -> physical key. The Reply Dust helpers always speak canonical keys
+ * (`permanent/tenmin-reply-dust/<from>_<to>/...`, also inside manifests); for `top500` exactly the three holdout range folders are
+ * re-rooted under `intraday-holdout-top500/ranges/<from>_<to>/`, and any other key is refused (fail closed).
+ */
+export function holdoutPhysicalKey(key: string, source: HoldoutTenMinSource): string {
+  if (source === "full") return key;
+  for (const r of holdoutRanges()) {
+    const logical = `${tenMinRangePrefix(r.calendarFrom, r.calendarTo)}/`;
+    if (key.startsWith(logical) && key.length > logical.length && !key.includes("..")) return `${holdoutRangePhysicalPrefix(r, source)}/${key.slice(logical.length)}`;
+  }
+  return refuse("top500-key-outside-holdout-ranges");
+}
+
+/** Physical key -> canonical key (inverse of holdoutPhysicalKey; used for listings). */
+export function holdoutLogicalKey(physical: string, source: HoldoutTenMinSource): string {
+  if (source === "full") return physical;
+  for (const r of holdoutRanges()) {
+    const p = `${holdoutRangePhysicalPrefix(r, source)}/`;
+    if (physical.startsWith(p)) return `${tenMinRangePrefix(r.calendarFrom, r.calendarTo)}/${physical.slice(p.length)}`;
+  }
+  return refuse("top500-listing-outside-prefix");
+}
+
+/** A Reply Dust store that speaks canonical keys over the chosen physical source (identity for `full`). */
+export function holdoutSourceStore(inner: ReplyDustStore, source: HoldoutTenMinSource): ReplyDustStore {
+  const s = assertHoldoutTenMinSource(source);
+  if (s === "full") return inner;
+  return {
+    get: async (key) => inner.get(holdoutPhysicalKey(key, s)),
+    head: async (key) => inner.head(holdoutPhysicalKey(key, s)),
+    put: async (key, body, metadata) => inner.put(holdoutPhysicalKey(key, s), body, metadata),
+    list: async (prefix) => {
+      const physicalPrefix = holdoutPhysicalKey(prefix.endsWith("/") ? `${prefix}x` : `${prefix}/x`, s).slice(0, -1);
+      return (await inner.list(physicalPrefix)).map((k) => holdoutLogicalKey(k, s));
+    },
+  };
+}
+
+/** The canonical manifest key of a holdout range, or undefined for any other key. */
+function holdoutManifestRange(key: string): { calendarFrom: string; calendarTo: string } | undefined {
+  return holdoutRanges().find((r) => key === tenMinRangeManifestKey(r.calendarFrom, r.calendarTo));
+}
+
+/**
+ * The exact per-range security sets the holdout cache needs (PIT top-n universes of every warmup + holdout session, including the
+ * vol-z prior sessions, via `pitRangeNeeds`) plus the SPY benchmark id. Shared by the read-only sync and the targeted top-500 pull,
+ * so both ask for exactly the same names (zero lookahead: every universe uses only daily sessions strictly before its date).
+ */
+export function holdoutRangeNeeds(daily: IntradayDaily, n = UNIVERSE_SIZE): { ranges: Array<{ calendarFrom: string; calendarTo: string }>; universes: WindowUniverse[]; needs: string[][]; universeNames: number } {
+  const ranges = holdoutRanges();
+  const universes = holdoutUniverses(daily, n);
+  if (!universes.length) return refuse("no-sessions");
+  const needs = pitRangeNeeds(universes, daily.sessions, ranges).map((set) => {
+    const want = new Set(set);
+    if (daily.spyId) want.add(daily.spyId);
+    return [...want].sort(byCodeUnit);
+  });
+  return { ranges, universes, needs, universeNames: new Set(universes.flatMap((u) => u.ids)).size };
 }
 
 /** Loads synced daily bars (HOLDOUT_DAILY_FROM..HOLDOUT_END only), the master and the split records (effective <= HOLDOUT_END). */
@@ -370,8 +450,8 @@ export async function buildHoldoutColumnar(options: { daily: IntradayDaily; bars
 }
 
 /** Reply Dust bars of the holdout ranges from a local synced mirror (same decoder as the dev source). */
-export function holdoutBarsSource(root: string): BarsSource {
-  const store = new LocalReplyDustStore(root);
+export function holdoutBarsSource(root: string, source: HoldoutTenMinSource = "full"): BarsSource {
+  const store = holdoutSourceStore(new LocalReplyDustStore(root), source);
   const ranges = holdoutRanges();
   return async (ri, ids, wanted) => {
     const r = ranges[ri]!;
@@ -387,52 +467,76 @@ export function holdoutBarsSource(root: string): BarsSource {
 }
 
 /** Loads a synced local data root and builds the holdout columnar (warmup + holdout sessions). */
-export async function loadHoldoutColumnar(root: string, n?: number): Promise<HoldoutColumnar> {
+export async function loadHoldoutColumnar(root: string, n?: number, source: HoldoutTenMinSource = "full"): Promise<HoldoutColumnar> {
   const daily = await loadHoldoutDaily(root);
-  return buildHoldoutColumnar({ daily, bars: holdoutBarsSource(root), ...(n === undefined ? {} : { n }) });
+  return buildHoldoutColumnar({ daily, bars: holdoutBarsSource(root, assertHoldoutTenMinSource(source)), ...(n === undefined ? {} : { n }) });
 }
 
 /**
- * Read-only sync of exactly the holdout inputs to a local folder OUTSIDE the repo (GET / LIST only through the injected reader):
- *  1. security master, split records, daily-bar months [HOLDOUT_DAILY_FROM month .. 2026-11];
- *  2. from those local files the exact PIT universes of the warmup + holdout sessions decide which sealed-range pages are needed;
- *  3. only those pages (and the range manifests) download. Any other key is refused. Counts are aggregate only.
+ * Phase 1 of the holdout sync (also the input of the targeted top-500 pull): security master, split records and daily-bar months
+ * [HOLDOUT_DAILY_FROM month .. 2026-11] to a local folder outside the repo, read-only (GET / LIST only).
  */
-export async function syncHoldoutData(options: { reader: IntradaySyncReader; dest: string; n?: number; concurrency?: number; repoRoot?: string; log?: (s: string) => void }): Promise<Record<string, number>> {
+export async function syncHoldoutDailyInputs(options: { reader: IntradaySyncReader; dest: string; concurrency?: number; repoRoot?: string }): Promise<{ objects: number; bytes: number; dailyMonths: number }> {
   const requested = options.concurrency ?? INTRADAY_SYNC_CONCURRENCY_DEFAULT;
   if (!Number.isInteger(requested) || requested < 1) return refuse("sync-concurrency");
   const concurrency = Math.min(requested, INTRADAY_SYNC_CONCURRENCY_MAX);
   assertOutsideRepo(options.dest, options.repoRoot);
-  const counts: Record<string, number> = { objects: 0, bytes: 0, dailyMonths: 0, ranges: 0, rangePages: 0, universeNames: 0, tenminObjectsMatched: 0, tenminObjectsSkipped: 0, concurrency };
-  const fetchKey = async (key: string): Promise<Uint8Array> => {
-    if (!allowedHoldoutSyncKey(key)) return refuse("sync-key-refused");
-    const body = await options.reader.get(key);
-    if (!body) return refuse("missing-object");
-    const p = join(options.dest, key);
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, body);
-    counts.objects! += 1;
-    counts.bytes! += body.byteLength;
-    return body;
-  };
+  const counts = { objects: 0, bytes: 0, dailyMonths: 0 };
   const loadMonth = HOLDOUT_DAILY_FROM.slice(0, 7);
   const dailyKeys = (await options.reader.list(DAILY_BARS_PREFIX)).sort().filter((key) => {
     const m = DAILY_BAR_KEY.exec(key);
     return !!m && m[1]! >= loadMonth && allowedHoldoutSyncKey(key);
   });
   await runBounded([SECURITY_MASTER_KEY, CORPORATE_ACTIONS_KEY, ...dailyKeys], concurrency, async (key) => {
-    await fetchKey(key);
+    if (!allowedHoldoutSyncKey(key)) return refuse("sync-key-refused");
+    const body = await options.reader.get(key);
+    if (!body) return refuse("missing-object");
+    const p = join(options.dest, key);
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, body);
+    counts.objects += 1;
+    counts.bytes += body.byteLength;
   });
   counts.dailyMonths = dailyKeys.length;
-  options.log?.(`holdout sync: phase 1 objects=${counts.objects} dailyMonths=${counts.dailyMonths}; aggregate only`);
+  return counts;
+}
+
+/**
+ * Read-only sync of exactly the holdout inputs to a local folder OUTSIDE the repo (GET / LIST only through the injected reader):
+ *  1. security master, split records, daily-bar months [HOLDOUT_DAILY_FROM month .. 2026-11];
+ *  2. from those local files the exact PIT universes of the warmup + holdout sessions decide which sealed-range pages are needed;
+ *  3. only those pages (and the range manifests) download, from the chosen 10-minute source (`full` = the full-market Reply Dust ranges,
+ *     `top500` = the targeted pull under `intraday-holdout-top500/`). Any other key is refused. Counts are aggregate only.
+ * An absent range manifest yields `INTRADAY_DATA:range-manifest-missing:<from>_<to>`; any other absent object (a page, the entries
+ * object) still fails closed.
+ */
+export async function syncHoldoutData(options: { reader: IntradaySyncReader; dest: string; n?: number; concurrency?: number; repoRoot?: string; log?: (s: string) => void; source?: HoldoutTenMinSource }): Promise<Record<string, number>> {
+  const source = assertHoldoutTenMinSource(options.source ?? "full");
+  const requested = options.concurrency ?? INTRADAY_SYNC_CONCURRENCY_DEFAULT;
+  if (!Number.isInteger(requested) || requested < 1) return refuse("sync-concurrency");
+  const concurrency = Math.min(requested, INTRADAY_SYNC_CONCURRENCY_MAX);
+  assertOutsideRepo(options.dest, options.repoRoot);
+  const phase1 = await syncHoldoutDailyInputs({ reader: options.reader, dest: options.dest, concurrency, ...(options.repoRoot ? { repoRoot: options.repoRoot } : {}) });
+  const counts: Record<string, number> = { objects: phase1.objects, bytes: phase1.bytes, dailyMonths: phase1.dailyMonths, ranges: 0, rangePages: 0, universeNames: 0, tenminObjectsMatched: 0, tenminObjectsSkipped: 0, concurrency };
+  options.log?.(`holdout sync: phase 1 objects=${counts.objects} dailyMonths=${counts.dailyMonths} source=${source}; aggregate only`);
+  /** GET one PHYSICAL key into the local mirror (same physical path), allow-listed for the source. */
+  const fetchPhysical = async (physical: string, optional: boolean): Promise<Uint8Array | undefined> => {
+    if (!allowedHoldoutSyncKey(physical, source)) return refuse("sync-key-refused");
+    const body = await options.reader.get(physical);
+    if (!body) return optional ? undefined : refuse("missing-object");
+    const p = join(options.dest, physical);
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, body);
+    counts.objects! += 1;
+    counts.bytes! += body.byteLength;
+    return body;
+  };
   const daily = await loadHoldoutDaily(options.dest);
-  const ranges = holdoutRanges();
-  const universes = holdoutUniverses(daily, options.n ?? UNIVERSE_SIZE);
-  if (!universes.length) return refuse("no-sessions");
-  const needs = pitRangeNeeds(universes, daily.sessions, ranges);
-  counts.universeNames = new Set(universes.flatMap((u) => u.ids)).size;
+  const { ranges, needs, universeNames } = holdoutRangeNeeds(daily, options.n ?? UNIVERSE_SIZE);
+  counts.universeNames = universeNames;
+  // Canonical keys in, physical keys out. Only a range MANIFEST may be absent (-> undefined -> range-manifest-missing below).
   const mirror: ReplyDustStore = {
-    get: async (key) => fetchKey(key),
+    get: async (key) => fetchPhysical(holdoutPhysicalKey(key, source), holdoutManifestRange(key) !== undefined),
     put: async () => {
       throw new Error(`${INTRADAY_DATA}:read-only`);
     },
@@ -453,12 +557,11 @@ export async function syncHoldoutData(options: { reader: IntradaySyncReader; des
   let manifestPages = 0;
   ranges.forEach((r, ri) => {
     const want = new Set(needs[ri]);
-    if (daily.spyId) want.add(daily.spyId);
     for (const sec of manifests[ri]!.securities)
       for (const f of sec.fetches)
         for (const file of f.files) {
           manifestPages += 1;
-          if (want.has(sec.securityId)) pageKeys.add(`${tenMinRangePrefix(r.calendarFrom, r.calendarTo)}/${file.relativePath}`);
+          if (want.has(sec.securityId)) pageKeys.add(holdoutPhysicalKey(`${tenMinRangePrefix(r.calendarFrom, r.calendarTo)}/${file.relativePath}`, source));
         }
   });
   const keys = [...pageKeys].sort(byCodeUnit);
@@ -467,7 +570,7 @@ export async function syncHoldoutData(options: { reader: IntradaySyncReader; des
   counts.rangePages = keys.length;
   let done = 0;
   await runBounded(keys, concurrency, async (key) => {
-    await fetchKey(key);
+    await fetchPhysical(key, false);
     done += 1;
     if (done % 1000 === 0) options.log?.(`holdout sync: pages ${done}/${keys.length}; aggregate only`);
   });
