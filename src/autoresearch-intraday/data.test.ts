@@ -9,7 +9,7 @@ import { intradaySessionSpec } from "../intraday";
 import { MemoryObjectClient } from "../object-store";
 import { sealTenMinRangeCompactV2 } from "../tenmin-range-entries";
 import { buildTenMinRangeManifest, readTenMinRangeManifest, tenMinRangeFileKey, writeTenMinRangeFetch, writeTenMinRangeManifest, type TenMinRangeTickerFetch } from "../tenmin-range-reply-dust";
-import { cell, saveIntradayColumnar } from "./columnar";
+import { assertIntradayColumnar, cell, saveIntradayColumnar } from "./columnar";
 import {
   buildIntradayColumnar,
   CORPORATE_ACTIONS_KEY,
@@ -602,5 +602,57 @@ test("fail closed: an empty, no-valid-bar, missing-page or corrupt-page build th
     assert.ok((await build(replyDustBarsSource(dest, W2))).coverage!.validBars! > 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("cache v3 links: prevSlot follows the SAME name across sessions, prevPriceFactor carries the split product, no IDs are stored", async () => {
+  const daily = dailyFixture();
+  const D = "2025-02-03";
+  daily.splits.set("SYN0001", [{ effectiveDate: D, factor: 0.5 }] as never);
+  // SYN0011 is the most liquid name for one session only: it enters the universe mid-window and pushes everyone down one slot
+  const boostDay = "2025-02-10";
+  const boosted = daily.bySession.get(boostDay)!.map((r) => (r.securityId === "SYN0011" ? { ...r, volume: 1e12 } : r));
+  daily.bySession.set(boostDay, boosted);
+  const data = await buildIntradayColumnar({ daily, bars: source(() => 1000), window: W, n: 10, ranges: [RANGE] });
+  assertIntradayColumnar(data);
+  const N = 10;
+  const sD = data.dates.indexOf(D);
+  assert.ok(sD === 0, "the window starts at D");
+  for (let k = 0; k < N; k += 1) assert.equal(data.prevSlot[k], -1, "the first cached session has no previous session");
+  const s1 = 1;
+  assert.equal(data.prevSlot[s1 * N + 0], 0, "same rank, same name");
+  assert.equal(data.prevPriceFactor[s1 * N + 0], 1, "no split between the two sessions");
+  // a split effective in (prev, D] shows up on the link of D's successor only when it falls inside that interval
+  daily.splits.set("SYN0001", [{ effectiveDate: data.dates[s1]!, factor: 0.5 }] as never);
+  const split = await buildIntradayColumnar({ daily, bars: source(() => 1000), window: W, n: 10, ranges: [RANGE] });
+  assert.equal(split.prevPriceFactor[s1 * N + 0], 0.5, "a 2-for-1 effective on D: old prices x 0.5");
+  assert.equal(split.prevPriceFactor[2 * N + 0], 1, "and only on that link");
+  // universe churn: the new top name has no link; the old names shift one slot down; the dropped name has no successor
+  const sB = data.dates.indexOf("2025-02-11");
+  assert.ok(sB > 1, "the boosted name enters the day after the boost session");
+  assert.equal(data.prevSlot[sB * N + 0], -1, "a name that was not in the previous universe is unlinked");
+  assert.equal(data.prevSlot[sB * N + 1], 0, "the former #1 is now slot 1 and links back to slot 0");
+  assert.equal(data.prevSlot[sB * N + 9], 8);
+  const linked = Array.from(data.prevSlot).filter((p) => p >= 0).length;
+  assert.equal(data.coverage!.linkedSlots, linked);
+  assert.equal(data.coverage!.brokenSplitLinks, 0);
+  // zero IDs: links are integers < slots; metadata carries no symbols
+  assert.ok(Array.from(data.prevSlot).every((p) => Number.isInteger(p) && p >= -1 && p < N));
+  const meta = JSON.stringify({ ...data, open: 0, high: 0, low: 0, close: 0, vwap: 0, volume: 0, valid: 0, volZ: 0, barCount: 0, slotFilled: 0, spySession: 0, prevSlot: 0, prevPriceFactor: 0 });
+  assert.doesNotMatch(meta, /SYN|SYM/u);
+});
+
+test("cache v3 links: an unusable split record (NaN / 0 / negative) BREAKS the link instead of carrying a mis-scaled price", async () => {
+  for (const factor of [Number.NaN, 0, -2]) {
+    const daily = dailyFixture();
+    daily.splits.set("SYN0001", [{ effectiveDate: "2025-02-04", factor }] as never);
+    const data = await buildIntradayColumnar({ daily, bars: source(() => 1000), window: W, n: 10, ranges: [RANGE] });
+    assertIntradayColumnar(data);
+    const s = data.dates.indexOf("2025-02-04");
+    assert.ok(s > 0);
+    assert.equal(data.prevSlot[s * 10 + 0], -1, `factor ${factor}: link broken`);
+    assert.equal(data.prevSlot[s * 10 + 1], 1, "other names keep their links");
+    assert.ok(data.coverage!.brokenSplitLinks! >= 1);
+    assert.ok(Number.isNaN(data.prevPriceFactor[s * 10 + 0]));
   }
 });

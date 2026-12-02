@@ -9,7 +9,11 @@
  * ALL runs); status EXPLORATORY_* only (PROVEN refused anywhere); heldOutEvaluated === false;
  * delistedCoverage === "MISSING"; survivorshipDisclosure === true; zone "dev"; dev window real dates
  * <= 2026-08-26; strict ISO timestamp; evalConfig floors (delay >= 3 bars, cost >= 10 bps/side,
- * untraded-close penalty >= 50 bps); strategyHash = hashIntradaySpec(spec) and unique; aggregate-only.
+ * untraded-close penalty >= 50 bps); strategyHash = hash of the validated spec (v1: hashIntradaySpec; v2 multi-day:
+ * hashMdSpec, dispatched on spec.version) and unique; aggregate-only. Lineage pins: mutationOp is a seed marker,
+ * a known op of the spec's version, or a genuine `compound:<opA>+<opB>` (v2); parentStrategyHash is null iff
+ * the op is a seed marker; `seed` only at trialSeq 0 and `seed_restart` only at trialSeq > 0; a parent must be
+ * an EARLIER trial of the same spec version.
  *
  * promoted.jsonl (reserved for a future intraday Zone 2 tracker): hash-chained the same way; each line
  * points at an EXPLORATORY_KEEP trial (sourceTrialSeq + sourceTrialHash), strict ISO `promotedAt`
@@ -23,7 +27,24 @@ import { assertAutoresearchArtifactAggregateOnly, finiteJson, GENESIS_HASH, isSt
 import { DELISTED_COVERAGE, DEV_LAST_DATE, HOLDOUT_END, MIN_COST_BPS_PER_SIDE, MIN_EXECUTION_DELAY_BARS, MIN_UNTRADED_CLOSE_PENALTY_BPS, type IntradayEvalConfig } from "./constants";
 import type { IntradayMetrics } from "./evaluator";
 import { isTrialStatus, type TrialStatus } from "./judge";
+import { isValidMdMutationOp } from "./md-mutator";
+import { hashMdSpec, isMdSpec, validateMdSpec, type MdStrategySpec } from "./md-spec";
+import { INTRADAY_MUTATION_OPS } from "./mutator";
 import { hashIntradaySpec, validateIntradaySpec, type IntradayStrategySpec } from "./spec";
+
+/** A v1 (flat-by-close) or v2 (multi-day) intraday spec. */
+export type IntradayAnySpec = IntradayStrategySpec | MdStrategySpec;
+
+/** Validates by version and returns the strategy hash (throws on an invalid spec). */
+export function hashIntradayAnySpec(spec: unknown): string {
+  return isMdSpec(spec) ? hashMdSpec(validateMdSpec(spec)) : hashIntradaySpec(validateIntradaySpec(spec));
+}
+
+/** mutationOp allowed for a spec of this version (seed markers, one op, or a v2 compound). */
+export function isValidIntradayMutationOp(op: unknown, spec: unknown): boolean {
+  if (isMdSpec(spec)) return isValidMdMutationOp(op);
+  return typeof op === "string" && (op === "seed" || op === "seed_restart" || (INTRADAY_MUTATION_OPS as readonly string[]).includes(op));
+}
 
 export { GENESIS_HASH };
 export const TRIALS_FILE = "trials.jsonl";
@@ -41,7 +62,7 @@ export interface IntradayTrialBody {
   parentStrategyHash: string | null;
   mutationOp: string;
   strategyHash: string;
-  spec: IntradayStrategySpec;
+  spec: IntradayAnySpec;
   evalConfig: IntradayEvalConfig;
   devWindow: { from: string; to: string };
   devMetrics: IntradayMetrics;
@@ -71,7 +92,7 @@ export interface IntradayPromotedRecord {
   hash: string;
   track: typeof TRACK;
   strategyHash: string;
-  spec: IntradayStrategySpec;
+  spec: IntradayAnySpec;
   sourceTrialSeq: number;
   sourceTrialHash: string;
   promotedAt: string;
@@ -115,10 +136,13 @@ export function intradayTrialLineProblems(r: Partial<IntradayTrialRecord>, at: s
   if (!c || !(typeof c.untradedClosePenaltyBps === "number" && Number.isFinite(c.untradedClosePenaltyBps) && c.untradedClosePenaltyBps >= MIN_UNTRADED_CLOSE_PENALTY_BPS)) out.push(`${at}:penalty-floor`);
   if (!r.devWindow || !devDate(r.devWindow.from) || !devDate(r.devWindow.to) || r.devWindow.from > r.devWindow.to) out.push(`${at}:dev-window`);
   try {
-    if (hashIntradaySpec(validateIntradaySpec(r.spec)) !== r.strategyHash) out.push(`${at}:strategyHash`);
+    if (hashIntradayAnySpec(r.spec) !== r.strategyHash) out.push(`${at}:strategyHash`);
   } catch {
     out.push(`${at}:spec-invalid`);
   }
+  if (!isValidIntradayMutationOp(r.mutationOp, r.spec)) out.push(`${at}:mutationOp:${String(r.mutationOp)}`);
+  const seedMarker = r.mutationOp === "seed" || r.mutationOp === "seed_restart";
+  if (seedMarker !== (r.parentStrategyHash === null)) out.push(`${at}:parent-iff-not-seed`);
   try {
     assertAutoresearchArtifactAggregateOnly(r, at);
   } catch (e) {
@@ -133,6 +157,8 @@ export function verifyIntradayTrialsText(text: string): { records: IntradayTrial
   const rows = splitLines(text, "trials", problems) as IntradayTrialRecord[];
   let prev = GENESIS_HASH;
   const seen = new Set<string>();
+  const versionOf = new Map<string, number>();
+  const versionOfSpec = (spec: unknown): number => (isMdSpec(spec) ? 2 : 1);
   for (const [k, r] of rows.entries()) {
     const at = `trials:line-${k}`;
     if (!r || typeof r !== "object" || Array.isArray(r)) {
@@ -144,8 +170,16 @@ export function verifyIntradayTrialsText(text: string): { records: IntradayTrial
     if (r.hash !== recordHash(r as unknown as Record<string, unknown>)) problems.push(`${at}:hash`);
     if (r.cumulativeSearchTrials !== k + 1) problems.push(`${at}:cumulativeSearchTrials`);
     problems.push(...intradayTrialLineProblems(r, at));
+    if (r.mutationOp === "seed" && k !== 0) problems.push(`${at}:seed-marker-not-at-trialSeq-0`);
+    if (r.mutationOp === "seed_restart" && k === 0) problems.push(`${at}:seed_restart-at-trialSeq-0`);
+    if (typeof r.parentStrategyHash === "string") {
+      const parentVersion = versionOf.get(r.parentStrategyHash);
+      if (parentVersion === undefined) problems.push(`${at}:parent-not-an-earlier-trial`);
+      else if (parentVersion !== versionOfSpec(r.spec)) problems.push(`${at}:parent-version-mismatch`);
+    }
     if (seen.has(r.strategyHash)) problems.push(`${at}:duplicate-strategyHash`);
     seen.add(r.strategyHash);
+    versionOf.set(r.strategyHash, versionOfSpec(r.spec));
     prev = typeof r.hash === "string" ? r.hash : prev;
   }
   return { records: rows, problems };
@@ -166,7 +200,7 @@ export function intradayPromotedEntryProblems(r: Partial<IntradayPromotedRecord>
   if (r.delistedCoverage !== DELISTED_COVERAGE) out.push("delistedCoverage");
   if (r.survivorshipDisclosure !== true) out.push("survivorshipDisclosure");
   try {
-    if (hashIntradaySpec(validateIntradaySpec(r.spec)) !== r.strategyHash) out.push("spec-hash-mismatch");
+    if (hashIntradayAnySpec(r.spec) !== r.strategyHash) out.push("spec-hash-mismatch");
   } catch {
     out.push("spec-invalid");
   }

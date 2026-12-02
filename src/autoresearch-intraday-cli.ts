@@ -8,6 +8,9 @@
  *   build-cache --data <data-dir> --out <cache-dir> [--manifest-sha256 <sha>]           (offline)
  *   run         --cache <cache-dir> --ledger-dir <dir> --out <report.json> [--seed 1] [--max-trials 20]
  *               [--max-seconds 600] [--cost-bps 15] [--execution-delay-bars 3] [--run-id local] [--manifest-sha256 <sha>]
+ *               [--engine multi-day-v2|flat-v1]   default multi-day-v2 (12-seed catalog, anti-lock-in search,
+ *                                                 overnight holds, embargoed folds); flat-v1 = the original
+ *                                                 single-seed flat-by-close engine (kept for backward compatibility)
  *
  * Refuses --cost-bps < 10, --execution-delay-bars < 3, any date argument > 2026-08-26, holdout / unseal /
  * live / alert / publish arguments, a ledger inside research-ledger/ or autoresearch-ledger/, and any
@@ -23,6 +26,9 @@ import { loadIntradayColumnar, saveIntradayColumnar } from "./autoresearch-intra
 import { buildIntradayColumnar, DEFAULT_INTRADAY_WINDOW, INTRADAY_SYNC_CONCURRENCY_DEFAULT, intradayDataManifestSha256, loadIntradayDaily, replyDustBarsSource, syncIntradayData, type IntradaySyncReader } from "./autoresearch-intraday/data";
 import { assertIntradayLedgerDir } from "./autoresearch-intraday/ledger";
 import { runIntradayLoop, type IntradayLoopSummary } from "./autoresearch-intraday/loop";
+import { runIntradayMdLoop } from "./autoresearch-intraday/md-loop";
+
+export const INTRADAY_ENGINES = ["multi-day-v2", "flat-v1"] as const;
 import { assertDevSealed } from "./research-baseline-artifact";
 import { ReadOnlyR2Client } from "./r2-read-client";
 
@@ -113,7 +119,10 @@ export async function autoresearchIntradayMain(args: string[], deps: IntradayCli
     const runId = arg(args, "run-id", `local-seed-${seed}`);
     const manifest = args.includes("--manifest-sha256") ? arg(args, "manifest-sha256") : undefined;
     const data = loadIntradayColumnar(cacheDir, manifest ? { expectedManifestSha256: manifest } : {});
-    const summary = runIntradayLoop({ data, ledgerDir: resolve(ledgerDir), seed, maxTrials, maxSeconds, runId, evalConfig: { costBpsPerSide, executionDelayBars, untradedClosePenaltyBps: DEFAULT_UNTRADED_CLOSE_PENALTY_BPS } });
+    const engine = arg(args, "engine", "multi-day-v2");
+    if (!(INTRADAY_ENGINES as readonly string[]).includes(engine)) throw new Error(`${INTRADAY_ARG}:engine`);
+    const loopOptions = { data, ledgerDir: resolve(ledgerDir), seed, maxTrials, maxSeconds, runId, evalConfig: { costBpsPerSide, executionDelayBars, untradedClosePenaltyBps: DEFAULT_UNTRADED_CLOSE_PENALTY_BPS } };
+    const summary: IntradayLoopSummary & { engine: string } = engine === "flat-v1" ? { ...runIntradayLoop(loopOptions), engine: "flat-v1" } : runIntradayMdLoop(loopOptions);
     const report: IntradayReport = {
       kind: "autoresearch-intraday-report",
       zone: "ZONE_1_IN_LOOP_DEV_SEARCH",

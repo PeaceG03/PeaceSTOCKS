@@ -163,7 +163,7 @@ test("CLI: refuses delay < 3, cost < 10, holdout / unseal / live args, held-out 
   try {
     const cache = join(dir, "cache");
     saveIntradayColumnar(cache, data);
-    const base = ["run", "--cache", cache, "--ledger-dir", join(dir, "ld"), "--out", join(dir, "r.json"), "--max-trials", "3"];
+    const base = ["run", "--cache", cache, "--ledger-dir", join(dir, "ld"), "--out", join(dir, "r.json"), "--max-trials", "3", "--engine", "flat-v1"];
     await assert.rejects(autoresearchIntradayMain([...base, "--execution-delay-bars", "2"], { log: () => {} }), /INTRADAY_EXECUTION_DELAY_FLOOR/u);
     await assert.rejects(autoresearchIntradayMain([...base, "--cost-bps", "9.5"], { log: () => {} }), /AUTORESEARCH_COST_FLOOR/u);
     for (const bad of ["unseal", "--holdout", "--live", "--heldout-from", "holdout-eval-cli"]) await assert.rejects(autoresearchIntradayMain([...base, bad], { log: () => {} }), /refused|INTRADAY/u);

@@ -98,3 +98,85 @@ export function randomColumnar(opts: { sessions?: number; slots?: number; seed?:
   }
   return data;
 }
+
+/** Links every filled slot to the same slot index in the previous session (identity universe, factor 1). */
+export function linkAll(data: IntradayColumnar): IntradayColumnar {
+  const N = data.slots;
+  for (let s = 1; s < data.sessionCount; s += 1)
+    for (let k = 0; k < N; k += 1)
+      if (data.slotFilled[s * N + k] && data.slotFilled[(s - 1) * N + k]) {
+        data.prevSlot[s * N + k] = k;
+        data.prevPriceFactor[s * N + k] = 1;
+      }
+  return data;
+}
+
+/** flatColumnar with every slot linked across sessions (prices continue: close(s-1, last) == open(s, 0)). */
+export function linkedFlatColumnar(opts: { sessions?: number; slots?: number; price?: number; barCounts?: number[]; start?: string } = {}): IntradayColumnar {
+  return linkAll(flatColumnar(opts));
+}
+
+/**
+ * Random-walk data with PROPER cross-session links and continuous prices (an overnight gap step between
+ * close(s-1, last) and open(s, 0)), per-slot persistent drift (plantable multi-day momentum), occasional
+ * untraded bars and half days.
+ */
+export function linkedRandomColumnar(opts: { sessions?: number; slots?: number; seed?: number; halfDayEvery?: number; untradedRate?: number; start?: string; driftScale?: number } = {}): IntradayColumnar {
+  const S = opts.sessions ?? 80;
+  const N = opts.slots ?? 30;
+  const rng = mulberry32(opts.seed ?? 11);
+  const normal = (): number => {
+    const u = Math.max(1e-12, rng());
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * rng());
+  };
+  const data = allocateIntradayColumnar(weekdays(opts.start ?? "2025-01-06", S), N);
+  const price = Array.from({ length: N }, () => 20 + 80 * rng());
+  const drift = Array.from({ length: N }, () => (opts.driftScale ?? 0.00015) * normal());
+  for (let s = 0; s < S; s += 1) {
+    const B = opts.halfDayEvery && s % opts.halfDayEvery === opts.halfDayEvery - 1 ? 21 : MAX_BARS;
+    data.barCount[s] = B;
+    data.spySession[s] = 0.002 * normal();
+    const market = new Float64Array(B).map(() => 0.0006 * normal());
+    for (let k = 0; k < N; k += 1) {
+      data.slotFilled[s * N + k] = 1;
+      if (s > 0) {
+        data.prevSlot[s * N + k] = k;
+        data.prevPriceFactor[s * N + k] = 1;
+      }
+      for (let b = 0; b < B; b += 1) {
+        const o = price[k]! * (1 + (b === 0 ? 0.004 : 0.0005) * normal());
+        const c = o * (1 + market[b]! + drift[k]! + 0.003 * normal());
+        price[k] = c;
+        if (rng() < (opts.untradedRate ?? 0.01)) {
+          untrade(data, s, b, k);
+          continue;
+        }
+        const i = cell(N, s, b, k);
+        setBar(data, s, b, k, o, c, { high: Math.max(o, c) * (1 + 0.002 * rng()), low: Math.min(o, c) * (1 - 0.002 * rng()), volume: Math.round(500 + 2000 * rng()) });
+        data.volZ[i] = normal();
+      }
+    }
+  }
+  return data;
+}
+
+/** Deep copy of every array (for mutate-the-future causality tests). */
+export function cloneColumnar(d: IntradayColumnar): IntradayColumnar {
+  return {
+    ...d,
+    dates: [...d.dates],
+    barCount: d.barCount.slice(),
+    slotFilled: d.slotFilled.slice(),
+    open: d.open.slice(),
+    high: d.high.slice(),
+    low: d.low.slice(),
+    close: d.close.slice(),
+    vwap: d.vwap.slice(),
+    volume: d.volume.slice(),
+    valid: d.valid.slice(),
+    volZ: d.volZ.slice(),
+    spySession: d.spySession.slice(),
+    prevSlot: d.prevSlot.slice(),
+    prevPriceFactor: d.prevPriceFactor.slice(),
+  };
+}

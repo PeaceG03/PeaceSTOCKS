@@ -581,6 +581,27 @@ export async function buildIntradayColumnar(options: { daily: IntradayDaily; bar
       if (row && row.open > 0 && row.close > 0) data.spySession[s] = row.close / row.open - 1;
     }
   });
+  // Anonymous cross-session link (cache v3): the slot of the same name in the previous cached session and the
+  // split factor product effective in (prev, D] (prices x factor -> D's share basis). An unusable split record
+  // (NaN / <= 0) breaks the link, so the multi-day engine exits instead of carrying a mis-scaled position.
+  let linkedSlots = 0;
+  let brokenSplitLinks = 0;
+  universes.forEach((u, s) => {
+    if (s === 0) return;
+    const prev = universes[s - 1]!.sessionDate;
+    u.ids.forEach((id, k) => {
+      const p = slotOf.get(`${s - 1}|${id}`);
+      if (p === undefined) return;
+      const factor = volumeSplitDivisor(daily.splits.get(id), prev, u.sessionDate);
+      if (!(Number.isFinite(factor) && factor > 0)) {
+        brokenSplitLinks += 1;
+        return;
+      }
+      data.prevSlot[s * n + k] = p;
+      data.prevPriceFactor[s * n + k] = factor;
+      linkedSlots += 1;
+    });
+  });
   // Fail closed: an empty / all-NaN cache must never be produced (the v1 production build silently decoded 0 bars).
   if (barsDecoded === 0) throw new Error(`${INTRADAY_DATA}:no-bars-decoded`);
   if (validBars === 0) throw new Error(`${INTRADAY_DATA}:no-valid-bars`);
@@ -591,6 +612,8 @@ export async function buildIntradayColumnar(options: { daily: IntradayDaily; bar
     slotsFilled: universes.reduce((a, u) => a + u.ids.length, 0),
     barsDecoded,
     validBars,
+    linkedSlots,
+    brokenSplitLinks,
     collidingTickerDates: daily.collidingTickerDates,
     excludedDailyBars: daily.excludedBars,
   };

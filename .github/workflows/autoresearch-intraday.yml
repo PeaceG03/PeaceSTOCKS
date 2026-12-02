@@ -125,7 +125,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/intraday-cache
-          key: autoresearch-intraday-v2-${{ steps.intradaykey.outputs.manifest_sha256 }}-${{ hashFiles('src/**/*.ts', 'pnpm-lock.yaml') }}
+          key: autoresearch-intraday-v3-${{ steps.intradaykey.outputs.manifest_sha256 }}-${{ hashFiles('src/append-only-log.ts', 'src/autoresearch/constants.ts', 'src/autoresearch-intraday/columnar.ts', 'src/autoresearch-intraday/constants.ts', 'src/autoresearch-intraday/data.ts', 'src/dust.ts', 'src/et-time.ts', 'src/intraday-reply-dust.ts', 'src/intraday.ts', 'src/massive-provider.ts', 'src/pit-universe.ts', 'src/reply-dust-dictionary.ts', 'src/reply-dust-pin.ts', 'src/reply-dust.ts', 'src/scan-yield.ts', 'src/scanner.ts', 'src/split-adjust.ts', 'src/tenmin-history.ts', 'src/tenmin-range-reply-dust.ts', 'src/us-calendar.ts') }}
       - name: Build intraday columnar cache
         if: ${{ steps.intradaycache.outputs.cache-hit != 'true' }}
         env:

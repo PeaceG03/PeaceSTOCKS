@@ -44,8 +44,9 @@ export interface IntradayLoopSummary {
   devWindow: { from: string; to: string };
 }
 
+/** Latest EXPLORATORY_KEEP of the v1 (flat-by-close) engine; multi-day (v2) trials are ignored here. */
 export function intradayChampionOf(records: readonly IntradayTrialRecord[]): IntradayTrialRecord | undefined {
-  return [...records].reverse().find((r) => r.decision === "EXPLORATORY_KEEP");
+  return [...records].reverse().find((r) => r.decision === "EXPLORATORY_KEEP" && (r.spec as { version?: unknown }).version === 1);
 }
 
 export function runIntradayLoop(options: IntradayLoopOptions): IntradayLoopSummary {
@@ -82,10 +83,10 @@ export function runIntradayLoop(options: IntradayLoopOptions): IntradayLoopSumma
     let parentStrategyHash: string | null;
     if (!seen.has(seedHash)) {
       spec = seedSpec;
-      mutationOp = "seed";
+      mutationOp = trialSeq === 0 ? "seed" : "seed_restart";
       parentStrategyHash = null;
     } else {
-      const parent = champion ? champion.spec : seedSpec;
+      const parent = champion ? (champion.spec as IntradayStrategySpec) : seedSpec;
       const proposal = proposeIntradayChild(parent, trialRng(options.seed, trialSeq), seen);
       if (!proposal) {
         stopReason = "mutation-space-exhausted";
