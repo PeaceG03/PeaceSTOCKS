@@ -27,12 +27,20 @@ import {
   runPaperPicker,
   truncateColumnar,
   verifyPaperLedgerText,
+  nextTradingSession,
   type PaperDataset,
   type PaperLedgerRowCore,
 } from "./paper-md";
 import { PAPER_DAILY_FROM, paperGuard, paperRanges } from "./paper-md-data";
 import { paperMain, parsePaperArgs } from "./paper-picker-cli";
-import { cloneColumnar, linkedRandomColumnar, weekdays } from "./test-fixtures";
+import { cloneColumnar, linkedRandomColumnar } from "./test-fixtures";
+
+/** `count` consecutive NYSE sessions starting at `start` (us-calendar rules). */
+function tradingSessions(start: string, count: number): string[] {
+  const out = [start];
+  while (out.length < count) out.push(nextTradingSession(out.at(-1)!));
+  return out;
+}
 
 const SESSIONS = 40;
 const SLOTS = 30;
@@ -43,7 +51,7 @@ const cfg = HOLDOUT_EVAL_CONFIG;
 function dataset(engine?: IntradayColumnar): PaperDataset {
   const e = engine ?? linkedRandomColumnar({ sessions: SESSIONS, slots: SLOTS, seed: 876, driftScale: 0.0004 });
   return {
-    dates: weekdays("2026-11-23", e.sessionCount),
+    dates: tradingSessions("2026-11-23", e.sessionCount),
     engine: e,
     slotIds: Array.from({ length: e.sessionCount }, () => Array.from({ length: SLOTS }, (_, k) => `PSEC${String(k).padStart(3, "0")}`)),
     symbols: new Map(Array.from({ length: SLOTS }, (_, k) => [`PSEC${String(k).padStart(3, "0")}`, `ZQ${String.fromCharCode(65 + (k % 26))}${Math.floor(k / 26)}X`] as const)),
@@ -204,12 +212,13 @@ test("(c) rebalance day S0+10: SELL / BUY / HOLD semantics and the engine's own 
   for (const p of r.sheet.picks) {
     if (p.action === "BUY") assert.ok(p.currentWeight === 0 && p.targetWeight > 0);
     if (p.action === "SELL") assert.ok(p.currentWeight > 0 && p.targetWeight === 0 && p.targetShares === 0);
-    if (p.action === "HOLD") assert.ok(p.currentWeight > 0 && p.targetWeight > 0);
+    if (p.action === "HOLD") assert.ok(p.currentWeight > 0 && p.targetWeight > 0 && p.targetShares === p.currentShares);
+    if (p.action === "REBALANCE") assert.ok(p.currentWeight > 0 && p.targetWeight > 0 && p.targetShares !== p.currentShares);
     assert.ok(p.targetWeight <= spec.weighting.maxSingleWeight + 1e-12);
   }
   const off = run(S0 + 5);
   assert.equal(off.sheet.rebalanceDay, false);
-  for (const p of off.sheet.picks) assert.ok(p.action === "HOLD" || p.action === "STOP_EXIT");
+  for (const p of off.sheet.picks) assert.ok(p.action === "HOLD" || p.action === "STOP_EXIT", p.action);
 });
 
 // ---------------------------------------------------------------------------------------------------------------- (d)
@@ -267,7 +276,7 @@ test("(e) guardrails: honesty stamps everywhere; live / broker / proven flags an
   assert.equal(ok.sheet.picks.length, 10);
   // Date guards: no dev / holdout session, enough warmup, D must be a cached session.
   assert.throws(() => assertPaperDate("2026-11-20", "x"), /holdout-end/u);
-  assert.throws(() => runPaperPicker({ dataset: { ...DS, dates: weekdays("2026-11-02", SESSIONS) }, date: "2026-12-01", inceptionDate: "2026-11-23" }), /holdout-end/u);
+  assert.throws(() => runPaperPicker({ dataset: { ...DS, dates: tradingSessions("2026-11-02", SESSIONS) }, date: "2026-12-01", inceptionDate: "2026-11-23" }), /holdout-end/u);
   assert.throws(() => runPaperPicker({ dataset: DS, date: dateOf(20), inceptionDate: dateOf(5) }), /insufficient-warmup/u);
   assert.throws(() => runPaperPicker({ dataset: DS, date: "2026-11-28", inceptionDate: dateOf(S0) }), /not-a-cached-session/u);
   assert.throws(() => runPaperPicker({ dataset: DS, date: dateOf(S0), inceptionDate: dateOf(S0 + 1) }), /inception-after-target/u);
@@ -326,15 +335,11 @@ test("(e) aggregate-only: summary / ledger / stdout carry zero tickers, ids or p
 });
 
 // ---------------------------------------------------------------------------------------------------------------- (f)
-test("(f) workflow policy: no workflow runs the paper picker; the picker has no network, broker or R2 write path", () => {
-  const dir = ".github/workflows";
-  for (const f of readdirSync(dir)) {
-    const text = readFileSync(join(dir, f), "utf8");
-    assert.ok(!/paper-picker|paper-md|intraday-paper-picker/u.test(text), `${f} must not run the paper picker`);
-  }
-  for (const f of ["paper-md.ts", "paper-md-data.ts", "paper-picker-cli.ts"]) {
+test("(f) paper modules: no network write, broker or subprocess path; only the CLI's sync uses the READ-only R2 client", () => {
+  for (const f of ["paper-md.ts", "paper-md-data.ts", "paper-fs.ts", "paper-picker-cli.ts"]) {
     const src = readFileSync(join("src/autoresearch-intraday", f), "utf8");
-    assert.ok(!/\bfetch\(|https?:\/\/|R2Client|r2-read-client|r2-write|PutObject|putObject|process\.env|child_process|\.put\(/u.test(src), `${f}: no network / R2 / env / subprocess`);
+    assert.ok(!/\bfetch\(|https?:\/\/|r2-write|R2WriteClient|PutObject|putObject|child_process|\.put\(/u.test(src), `${f}: no network write / subprocess`);
+    if (f !== "paper-picker-cli.ts") assert.ok(!/process\.env|r2-read-client|ReadOnlyR2Client/u.test(src), `${f}: no env / R2 client`);
   }
   const pkg = JSON.parse(readFileSync("package.json", "utf8")) as { scripts: Record<string, string> };
   assert.equal(pkg.scripts["autoresearch:intraday-paper-picker"], "tsx src/autoresearch-intraday/paper-picker-cli.ts");

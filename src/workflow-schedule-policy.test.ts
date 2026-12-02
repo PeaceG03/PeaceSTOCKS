@@ -40,6 +40,7 @@ test("only Health check (not scanner, backfill, fallback, or paper) keeps a sche
     "autoresearch-intraday-stress.yml",
     "autoresearch-intraday-holdout.yml",
     "intraday-holdout-top500-pull.yml",
+    "intraday-paper-picker.yml",
   ]) {
     const on = yamlTopBlock(readFileSync(new URL(name, dir), "utf8"), "on");
     assert.doesNotMatch(on, /^  schedule:/m, name);
