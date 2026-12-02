@@ -8,14 +8,20 @@ import { stableJson } from "../append-only-log";
 import { CRYPTO_FEATURES, REGIME_FEATURES, type CryptoFeature, type RegimeFeature } from "./features";
 
 export const CRYPTO_SPEC_INVALID = "CRYPTO_SPEC_INVALID";
-export const REBALANCE_EVERY_BARS = [12, 24, 48, 72, 168] as const;
+export const REBALANCE_EVERY_BARS = [24, 72, 168, 336, 504, 720] as const;
+/** Turnover-band values the mutator steps through (validation accepts any value in [0, MIN_REBALANCE_DELTA_MAX]). */
+export const MIN_REBALANCE_DELTA_STEPS = [0.05, 0.1, 0.15, 0.2, 0.3, 0.4] as const;
+export const RANK_HYSTERESIS_VALUES = [0, 1, 2, 3] as const;
+export const MIN_HOLD_BARS_VALUES = [0, 72, 168, 336] as const;
+export const BREADTH_THRESHOLD_MIN = 0.2;
+export const BREADTH_THRESHOLD_MAX = 0.8;
 export const WEIGHTING_MODES = ["equal", "inverse_vol"] as const;
 export const STOP_MODES = ["none", "fixed", "trailing"] as const;
 export const TOP_K_MIN = 1;
 export const TOP_K_MAX = 6;
 export const MAX_SINGLE_WEIGHT_MIN = 0.2;
 export const MAX_SINGLE_WEIGHT_CAP = 1;
-export const MIN_REBALANCE_DELTA_MAX = 0.3;
+export const MIN_REBALANCE_DELTA_MAX = 0.4;
 export const REGIME_THRESHOLD_ABS_MAX = 0.1;
 export const STOP_PCT_MIN = 0.03;
 export const STOP_PCT_MAX = 0.3;
@@ -37,27 +43,34 @@ export interface CryptoStrategySpec {
   positiveScoreOnly: boolean;
   rebalanceEveryBars: (typeof REBALANCE_EVERY_BARS)[number];
   minRebalanceDelta: number;
-  regimeFilter: { enabled: boolean; feature: RegimeFeature; threshold: number };
+  /** Routine rebalances keep a held pair while its rank is <= topK + rankHysteresis. */
+  rankHysteresis: (typeof RANK_HYSTERESIS_VALUES)[number];
+  /** Routine rebalances never rotate out a pair held for fewer than minHoldBars bars. */
+  minHoldBars: (typeof MIN_HOLD_BARS_VALUES)[number];
+  /** Risk-off (all cash) unless BTC trend >= threshold and (breadthThreshold null or breadth_720h >= it). */
+  regimeFilter: { enabled: boolean; feature: RegimeFeature; threshold: number; breadthThreshold: number | null };
   stop: { mode: (typeof STOP_MODES)[number]; pct: number };
 }
 
+/** Low-turnover baseline: 2-week cadence, 20% band, rank hysteresis 2, 1-week minimum hold, 30d BTC regime. */
 export const DEFAULT_CRYPTO_SEED_SPEC: CryptoStrategySpec = {
   version: 1,
   terms: [
-    { feature: "mom_168h", weight: 1 },
-    { feature: "mom_24h", weight: 0.5 },
+    { feature: "vol_adj_mom_720h", weight: 1 },
+    { feature: "mom_1440h", weight: 0.5 },
   ],
   topK: 3,
   weighting: "inverse_vol",
   maxSingleWeight: 0.5,
   positiveScoreOnly: true,
-  rebalanceEveryBars: 24,
-  minRebalanceDelta: 0.1,
-  regimeFilter: { enabled: true, feature: "btc_trend_168h", threshold: 0 },
-  stop: { mode: "trailing", pct: 0.15 },
+  rebalanceEveryBars: 336,
+  minRebalanceDelta: 0.2,
+  rankHysteresis: 2,
+  minHoldBars: 168,
+  regimeFilter: { enabled: true, feature: "btc_trend_720h", threshold: 0, breadthThreshold: null },
+  stop: { mode: "trailing", pct: 0.2 },
 };
-
-const SPEC_KEYS = ["maxSingleWeight", "minRebalanceDelta", "positiveScoreOnly", "rebalanceEveryBars", "regimeFilter", "stop", "terms", "topK", "version", "weighting"];
+const SPEC_KEYS = ["maxSingleWeight", "minHoldBars", "minRebalanceDelta", "positiveScoreOnly", "rankHysteresis", "rebalanceEveryBars", "regimeFilter", "stop", "terms", "topK", "version", "weighting"];
 const exactKeys = (o: unknown, keys: readonly string[]): boolean =>
   !!o && typeof o === "object" && !Array.isArray(o) && JSON.stringify(Object.keys(o).sort()) === JSON.stringify([...keys].sort());
 const num = (x: unknown, lo: number, hi: number): boolean => typeof x === "number" && Number.isFinite(x) && x >= lo && x <= hi;
@@ -85,8 +98,11 @@ export function validateCryptoSpec(input: unknown): CryptoStrategySpec {
   if (typeof s.positiveScoreOnly !== "boolean") bad("positiveScoreOnly");
   if (!(REBALANCE_EVERY_BARS as readonly number[]).includes(s.rebalanceEveryBars)) bad("rebalanceEveryBars");
   if (!num(s.minRebalanceDelta, 0, MIN_REBALANCE_DELTA_MAX)) bad("minRebalanceDelta");
+  if (!(RANK_HYSTERESIS_VALUES as readonly number[]).includes(s.rankHysteresis)) bad("rankHysteresis");
+  if (!(MIN_HOLD_BARS_VALUES as readonly number[]).includes(s.minHoldBars)) bad("minHoldBars");
   const r = s.regimeFilter;
-  if (!exactKeys(r, ["enabled", "feature", "threshold"]) || typeof r.enabled !== "boolean") bad("regimeFilter");
+  if (!exactKeys(r, ["breadthThreshold", "enabled", "feature", "threshold"]) || typeof r.enabled !== "boolean") bad("regimeFilter");
+  if (r.breadthThreshold !== null && !num(r.breadthThreshold, BREADTH_THRESHOLD_MIN, BREADTH_THRESHOLD_MAX)) bad("regimeFilter-breadthThreshold");
   if (!(REGIME_FEATURES as readonly string[]).includes(r.feature)) bad("regimeFilter-feature");
   if (!num(r.threshold, -REGIME_THRESHOLD_ABS_MAX, REGIME_THRESHOLD_ABS_MAX)) bad("regimeFilter-threshold");
   const st = s.stop;
@@ -109,7 +125,14 @@ export function canonicalizeCryptoSpec(input: CryptoStrategySpec): CryptoStrateg
     positiveScoreOnly: s.positiveScoreOnly,
     rebalanceEveryBars: s.rebalanceEveryBars,
     minRebalanceDelta: r4(s.minRebalanceDelta),
-    regimeFilter: { enabled: s.regimeFilter.enabled, feature: s.regimeFilter.feature, threshold: r4(s.regimeFilter.threshold) },
+    rankHysteresis: s.rankHysteresis,
+    minHoldBars: s.minHoldBars,
+    regimeFilter: {
+      enabled: s.regimeFilter.enabled,
+      feature: s.regimeFilter.feature,
+      threshold: r4(s.regimeFilter.threshold),
+      breadthThreshold: s.regimeFilter.breadthThreshold === null ? null : r4(s.regimeFilter.breadthThreshold),
+    },
     stop: { mode: s.stop.mode, pct: r4(s.stop.pct) },
   });
 }

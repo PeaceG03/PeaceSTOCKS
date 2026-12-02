@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
+import { CRYPTO_CACHE_VERSION } from "./autoresearch-crypto/config";
 import { assertReadOnlyResearchWorkflow, workflowCode, workflowTriggers } from "./autoresearch-workflow-policy";
 
 const DIR = new URL("../.github/workflows/", import.meta.url);
@@ -32,7 +33,11 @@ test("autoresearch-crypto.yml: dispatch-only, contents read, no secrets, floors,
   assert.match(validate, /\^\[0-9\]\{1,6\}\$/u);
   const cache = step(yml, "Restore crypto columnar cache");
   assert.match(cache, /uses: actions\/cache@v4/u);
-  assert.match(cache, /key: autoresearch-crypto-v1-\$\{\{ hashFiles\('src\/autoresearch-crypto\/\*\*'\) \}\}$/u);
+  // OHLCV-only cache: keyed by CRYPTO_CACHE_VERSION and exactly the files that determine the cached bytes
+  assert.equal(CRYPTO_CACHE_VERSION, 1, "bump the key prefix together with CRYPTO_CACHE_VERSION");
+  const ohlcvFiles = ["config.ts", "coinbase-client.ts", "columnar-cache.ts", "sync-cli.ts"].map((f) => `'src/autoresearch-crypto/${f}'`).join(", ");
+  const keyLine = cache.split("\n").find((l) => l.trim().startsWith("key:"))!.trim();
+  assert.equal(keyLine, `key: autoresearch-crypto-v${CRYPTO_CACHE_VERSION}-\${{ hashFiles(${ohlcvFiles}) }}`);
   assert.doesNotMatch(c, /restore-keys/u, "no restore-keys (no stale or partial cache)");
   assert.match(step(yml, "Sync Coinbase public candles"), /if: \$\{\{ steps\.cryptocache\.outputs\.cache-hit != 'true' \}\}/u);
   assert.match(step(yml, "Sync Coinbase public candles"), /tsx src\/autoresearch-crypto\/sync-cli\.ts --out "\$RUNNER_TEMP\/crypto-cache"$/u);

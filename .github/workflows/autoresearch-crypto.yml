@@ -70,12 +70,15 @@ jobs:
           if [ "$MAX_TRIALS" -gt 500 ] || [ "$MAX_SECONDS" -gt 10800 ]; then echo "::error::budget above the per-run cap"; exit 1; fi
       - name: Committed crypto ledger is valid
         run: pnpm -s exec tsx src/autoresearch-crypto-ledger-check.ts HEAD
+      # The cache holds raw OHLCV columns only, so its key covers exactly the files that decide those bytes (universe /
+      # window / grid, fetch + parse, columnar build + manifest, sync); feature / simulator / spec changes reuse it.
+      # The reader re-verifies version, SHA-256, dev window and stamps and fails closed on any mismatch.
       - name: Restore crypto columnar cache
         id: cryptocache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/crypto-cache
-          key: autoresearch-crypto-v1-${{ hashFiles('src/autoresearch-crypto/**') }}
+          key: autoresearch-crypto-v1-${{ hashFiles('src/autoresearch-crypto/config.ts', 'src/autoresearch-crypto/coinbase-client.ts', 'src/autoresearch-crypto/columnar-cache.ts', 'src/autoresearch-crypto/sync-cli.ts') }}
       - name: Sync Coinbase public candles (dev window only, read-only)
         if: ${{ steps.cryptocache.outputs.cache-hit != 'true' }}
         run: |

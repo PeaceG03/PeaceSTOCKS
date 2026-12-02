@@ -56,24 +56,41 @@ the CLI and workflow refuse values below the floors, and the judge and ledger ch
 - Spot long-only + USD cash: `sum(w_i) + cashWeight = 1`, `w_i >= 0`, `cashWeight >= 0`; no leverage, no shorting.
   Holdings drift honestly between rebalances (`w_i(t) = w_i(t-1)(1 + r_i(t)) / (1 + R_p(t))`). There is **no forced daily
   flat-by-close**; positions are held across days until the next rebalance or a stop.
-- Rebalance cadence `rebalanceEveryBars` in `{12, 24, 48, 72, 168}`; a `minRebalanceDelta` turnover band skips rebalances
-  whose `sum |w_target - w_drifted|` would not justify the fee; an optional BTC trend regime filter
-  (`btc_trend_168h` / `btc_trend_336h` vs a threshold) moves the target to defensive cash.
+- Rebalance cadence `rebalanceEveryBars` in `{24, 72, 168, 336, 504, 720}`; a `minRebalanceDelta` turnover band
+  (`0..0.40`; the mutator steps through `{0.05, 0.10, 0.15, 0.20, 0.30, 0.40}`) skips rebalances whose
+  `sum |w_target - w_drifted|` would not justify the fee; an optional regime filter (`btc_trend_{168,336,720,1440}h`
+  vs a threshold, plus an optional `breadthThreshold` on `breadth_720h` in `[0.2, 0.8]` or `null`) moves the target to
+  defensive cash (a NaN regime or breadth value is risk-off, fail closed).
+- Low-turnover mechanics, applied only on routine rebalances:
+  - `rankHysteresis` in `{0, 1, 2, 3}`: a held pair stays selected while its rank is `<= topK + rankHysteresis`
+    (still subject to `positiveScoreOnly`); free slots go to the best-ranked pairs.
+  - `minHoldBars` in `{0, 72, 168, 336}`: a routine rebalance never rotates out a pair whose entry fill is fewer than
+    `minHoldBars` bars old (entry bar tracked per position; reset on a full exit).
+  - **Overrides:** a stop exit (in-flight `stopPending`) and a regime risk-off exit always win over both
+    `minHoldBars` and `rankHysteresis`; a stopped pair is never retained or re-entered while its exit is pending.
+- Default seed (low-turnover baseline): `vol_adj_mom_720h` x 1 + `mom_1440h` x 0.5, `topK` 3, inverse-vol,
+  `maxSingleWeight` 0.5, positive scores only, rebalance every 336 bars (14d), `minRebalanceDelta` 0.20,
+  `rankHysteresis` 2, `minHoldBars` 168, regime `btc_trend_720h >= 0` (no breadth gate), trailing stop 20%. On a
+  full-size synthetic dry run (12 pairs x 19,608 1h bars, 5 folds) it turns over ~14x/yr vs ~169x/yr for the v1 seed
+  (the live v1 run measured ~173x/yr).
 - Orders computed on completed bar `t` fill at `open(t + executionDelayBars)`; every traded USD pays `costBpsPerSide` on
   the actual notional (sells first, buys scaled so cash never goes negative).
 - Fixed or trailing stops are checked only on completed closes (never high/low) and executed at `open(t + delay)`
   with full cost. A pending stop exit can never be cancelled or overwritten by a rebalance (and the stopped pair is not re-entered while it is in flight); `stopExits` counts executed stop exits. A pair with an invalid bar cannot trade; its order carries to its next valid bar.
 - Benchmarks on the exact same grid and window: BTC-USD buy-and-hold and the equal-weight buy-and-hold of the pairs
   eligible at the window start (each pays one entry side of cost).
-- Features (`features.ts`) are strictly causal (`<= t`, valid bars only): momentum 12/24/72/168/336h, realized volatility
-  24/168h, volume z-score (24h vs 168h), RSI-24h mean reversion, BTC-relative strength 24/168h, BTC trend regime 168/336h.
+- Features (`features.ts`) are strictly causal (`<= t`, valid bars only): momentum 12/24/72/168/336/720/1440h, realized
+  volatility 24/168h, volume z-score (24h vs 168h), RSI-24h mean reversion, BTC-relative strength 24/168h,
+  volatility-adjusted momentum 336/720h (`mom_h / (sd(1-bar log returns over h) x sqrt(h))`), 30d SMA trend
+  (`close / SMA_720h - 1`), BTC trend regime 168/336/720/1440h, and universe breadth `breadth_720h` (fraction of pairs
+  with a finite 30d return at `t` whose 30d return is positive; NaN below 2 such pairs). Max lookback 1440h.
 
 `topK x maxSingleWeight >= 1` is required by the spec validator (no permanent structural cash cap); defensive cash comes only from the signal and regime filter. `fetchCandles` itself refuses times outside the dev window and sends every request with `redirect: "error"`.
 
 ## Evaluation and judge
 
 5 chronological folds; each fold starts flat in cash after a purge/embargo of `maxLookbackBars + executionDelayBars`
-(338 bars at 1h). Daily (UTC) series are compounded from the bar returns. Objective = annualized Sharpe of daily
+(1441 + 1 = 1442 bars at 1h; on the 19,608-bar 1h dev grid each fold still trades ~2,479 bars). Daily (UTC) series are compounded from the bar returns. Objective = annualized Sharpe of daily
 (net - BTC buy-and-hold) + 0.01 x foldsPositive; KEEP requires the champion's score + 0.02.
 
 Hard gates (any failure -> `EXPLORATORY_REJECT_GATE`): cost / delay / penalty floors; `maxDrawdown <= 0.35` and
@@ -94,6 +111,17 @@ summaries, and artifacts must be aggregate-only: no pair symbols, prices, candle
 - Local (no network needed): `pnpm test` (all crypto tests use deterministic synthetic data and mocked `fetch`).
 - Workflow: Actions -> "Crypto autoresearch loop" -> Run workflow on `main` (inputs `max_trials` 20, `max_seconds` 600,
   `seed` 1, `cost_bps` 50, `execution_delay_bars` 1). It needs no secrets: it restores the cache keyed
-  `autoresearch-crypto-v1-${hashFiles('src/autoresearch-crypto/**')}` (no `restore-keys`) or syncs the public candles, runs
+  `autoresearch-crypto-v1-${hashFiles(config.ts, coinbase-client.ts, columnar-cache.ts, sync-cli.ts)}` (no `restore-keys`) or syncs the public candles, runs
   the bounded loop on a temp ledger copy, verifies it, checks the report is aggregate-only, and uploads
   `summary.json` + `new-trials.jsonl`. Nothing is pushed.
+
+## Cache hygiene
+
+The cache is raw OHLCV + `validMask` only (layout unchanged since v1, so `CRYPTO_CACHE_VERSION` stays `1`). Its workflow key
+is `autoresearch-crypto-v${CRYPTO_CACHE_VERSION}-` + `hashFiles` of exactly the four files that decide the cached bytes:
+`config.ts` (universe, dev window, grid, version), `coinbase-client.ts` (fetch + parse), `columnar-cache.ts` (layout,
+manifest, SHA-256), and `sync-cli.ts`. Feature, spec, simulator, judge, and mutator changes therefore reuse the cache
+instead of re-fetching ~800 public requests. This stays fail-closed: any change to those four files is a new key (no
+`restore-keys`, so no stale or partial fallback), and `readCryptoCache` re-verifies the version, SHA-256, dev window, and
+stamps on every read and refuses a mismatch. A layout change must bump `CRYPTO_CACHE_VERSION` (the workflow test pins
+the key prefix to it).

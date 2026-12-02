@@ -13,8 +13,12 @@ import {
   hashCryptoSpec,
   MAX_SINGLE_WEIGHT_CAP,
   MAX_SINGLE_WEIGHT_MIN,
+  BREADTH_THRESHOLD_MAX,
+  BREADTH_THRESHOLD_MIN,
   MAX_TERMS,
-  MIN_REBALANCE_DELTA_MAX,
+  MIN_HOLD_BARS_VALUES,
+  MIN_REBALANCE_DELTA_STEPS,
+  RANK_HYSTERESIS_VALUES,
   REBALANCE_EVERY_BARS,
   REGIME_THRESHOLD_ABS_MAX,
   STOP_MODES,
@@ -44,6 +48,9 @@ export const CRYPTO_MUTATION_OPS = [
   "toggle_regime_filter",
   "adjust_regime",
   "adjust_stop",
+  "adjust_rank_hysteresis",
+  "adjust_min_hold",
+  "adjust_breadth_filter",
 ] as const;
 export type CryptoMutationOp = (typeof CRYPTO_MUTATION_OPS)[number];
 export const MAX_PROPOSAL_ATTEMPTS = 64;
@@ -89,14 +96,29 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
       s.rebalanceEveryBars = REBALANCE_EVERY_BARS[clamp(k + (rng() < 0.5 ? -1 : 1), 0, REBALANCE_EVERY_BARS.length - 1)]!;
       break;
     }
-    case "adjust_min_rebalance_delta":
-      s.minRebalanceDelta = step(rng, s.minRebalanceDelta, 0.05, 0, MIN_REBALANCE_DELTA_MAX);
+    case "adjust_min_rebalance_delta": {
+      const steps: readonly number[] = MIN_REBALANCE_DELTA_STEPS;
+      const k = steps.findIndex((x) => x >= s.minRebalanceDelta - 1e-9);
+      const at = k < 0 ? steps.length - 1 : k;
+      s.minRebalanceDelta = steps[clamp(at + (rng() < 0.5 ? -1 : 1), 0, steps.length - 1)]!;
+      break;
+    }
+    case "adjust_rank_hysteresis":
+      s.rankHysteresis = pick(rng, RANK_HYSTERESIS_VALUES.filter((x) => x !== s.rankHysteresis));
+      break;
+    case "adjust_min_hold":
+      s.minHoldBars = pick(rng, MIN_HOLD_BARS_VALUES.filter((x) => x !== s.minHoldBars));
+      break;
+    case "adjust_breadth_filter":
+      if (s.regimeFilter.breadthThreshold === null) s.regimeFilter.breadthThreshold = 0.5;
+      else if (rng() < 0.3) s.regimeFilter.breadthThreshold = null;
+      else s.regimeFilter.breadthThreshold = step(rng, s.regimeFilter.breadthThreshold, 0.1, BREADTH_THRESHOLD_MIN, BREADTH_THRESHOLD_MAX);
       break;
     case "toggle_regime_filter":
       s.regimeFilter.enabled = !s.regimeFilter.enabled;
       break;
     case "adjust_regime":
-      if (rng() < 0.3) s.regimeFilter.feature = REGIME_FEATURES.find((f) => f !== s.regimeFilter.feature)!;
+      if (rng() < 0.3) s.regimeFilter.feature = pick(rng, REGIME_FEATURES.filter((f) => f !== s.regimeFilter.feature));
       else s.regimeFilter.threshold = step(rng, s.regimeFilter.threshold, 0.02, -REGIME_THRESHOLD_ABS_MAX, REGIME_THRESHOLD_ABS_MAX);
       break;
     case "adjust_stop":
