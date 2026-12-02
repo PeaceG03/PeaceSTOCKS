@@ -10,12 +10,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { MemoryObjectClient } from "../object-store";
-import { evaluateDelistedCoverage, type DelistedCoverageState } from "./coverage";
+import { evaluateDelistedCoverage, evaluateDelistedCoverageVerified, loadDelistedCoverageState, type DelistedCoverageState } from "./coverage";
 import { listingIdOf, type DelistedListing } from "./catalog";
 import { fakeMassive, FAKE_BASE } from "./fixture.test-helper";
 import { classifyMassive403, DelistedMassiveClient, massive403Of, massiveRequestIdOf, sanitizeRequestId } from "./massive-delisted";
 import {
   DELISTED_FLAGGED_STOPS,
+  DELISTED_NOT_AUTHORIZED_STREAK,
   DELISTED_PLAN_WINDOW_STREAK,
   delistedErrorKind,
   delistedPlanFloor,
@@ -24,8 +25,10 @@ import {
   errorClass,
   parseDelistedPlanLookbackYears,
   planDelistedDaily,
+  NOT_AUTHORIZED_CONSECUTIVE,
   PLAN_WINDOW_CONSECUTIVE,
   runDelistedPull,
+  STORED_PAGE_REQUEST_MISMATCH,
   type DelistedPullReport,
 } from "./pull";
 
@@ -34,6 +37,20 @@ const PLAN_BODY = '{"status":"NOT_AUTHORIZED","request_id":"body-req-9","message
 const ENTITLE_BODY = '{"status":"NOT_AUTHORIZED","request_id":"x","message":"You are not authorized for this ticker SYNSECRET."}';
 const KEY_BODY = '{"status":"ERROR","request_id":"k1","message":"Unknown API Key"}';
 const r403 = (body: string, headers: Record<string, string> = {}) => new Response(body, { status: 403, headers });
+
+/** Fails (once) the first daily manifest PUT after the armed flag is set, like an R2 outage between a page PUT and its manifest PUT. */
+class ManifestPutFailStore extends MemoryObjectClient {
+  armed = false;
+  failed = 0;
+  override async put(key: string, body: Uint8Array, metadata?: Record<string, string>): Promise<void> {
+    if (this.armed && /\/daily\/[^/]+\/manifest\.json$/u.test(key)) {
+      this.armed = false;
+      this.failed += 1;
+      throw new Error("R2_PUT_500");
+    }
+    return super.put(key, body, metadata);
+  }
+}
 
 class CountingStore extends MemoryObjectClient {
   gets: string[] = [];
@@ -358,4 +375,109 @@ test("10-minute phase 403s: PLAN_WINDOW aborts the range unsealed and stops (fla
   assert.ok(b.rep.coverage.reasons.includes("tenmin-gaps"), "a range with other members is sealed with the refused one as a recorded gap");
   assert.ok(b.rep.coverage.reasons.includes("tenmin-range-missing"));
   safeLogs(b.logs);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 5. stored-page request match (Auditor: a clamped page-00001 must never seed an unclamped Starter manifest)
+// ---------------------------------------------------------------------------------------------------------------
+
+test("Auditor sequence: Basic run clamps SYNDLB, writes page-00001, manifest PUT fails (R2_PUT_500); a Starter run fails closed with STORED_PAGE_REQUEST_MISMATCH and never seals an unclamped manifest", async () => {
+  const NOW = "2027-01-20T09:00:00.000Z"; // 2-year floor 2025-01-22: SYNDLB (2024-10-11..2025-03-07) is clamped
+  const store = new ManifestPutFailStore();
+  const basic = await pull(store, {
+    now: NOW,
+    years: 2,
+    override: (u) => {
+      if (dailyOf("SYNDLB")(u)) store.armed = true; // the next daily manifest PUT is SYNDLB's own
+      return undefined;
+    },
+  });
+  assert.equal(store.failed, 1);
+  assert.equal(basic.rep.result, "fatal");
+  assert.equal(basic.rep.stopReason, "R2_PUT_500");
+  const keys = await store.list("delisted-survivorship/daily/");
+  const pageKeys = keys.filter((k) => /page-0*1\.rdust$/u.test(k));
+  const dirs = new Set(keys.map((k) => k.split("/")[2]!));
+  const orphanDirs = [...dirs].filter((d) => !keys.includes(`delisted-survivorship/daily/${d}/manifest.json`));
+  assert.equal(orphanDirs.length, 1, "exactly one stored page without a manifest: the clamped SYNDLB page");
+  assert.ok(pageKeys.some((k) => k.includes(`/${orphanDirs[0]}/`)));
+  // the Starter run (plan_lookback_years: 5, same day) must NOT reuse that page
+  const starter = await pull(store, { now: NOW, years: 5 });
+  assert.equal(starter.rep.result, "fatal");
+  assert.equal(starter.rep.stopReason, STORED_PAGE_REQUEST_MISMATCH);
+  assert.ok(starter.logs.includes(`abort: ${STORED_PAGE_REQUEST_MISMATCH}`));
+  assert.ok(!starter.requests.some((r) => r.path.includes("SYNDLB") && r.path.includes("/range/1/day/")), "the mismatching listing is not re-requested or resealed");
+  const after = await store.list("delisted-survivorship/daily/");
+  assert.ok(!after.includes(`delisted-survivorship/daily/${orphanDirs[0]}/manifest.json`), "no manifest (clamped or unclamped) was sealed from the stored page");
+  assert.notEqual(starter.rep.coverage.status, "VERIFIED_WINDOW");
+  assert.equal(starter.rep.daily.pending > 0, true);
+  safeLogs(starter.logs);
+  assert.doesNotMatch(starter.logs.join("\n"), /2024-10-11|2025-01-22|range\/1\/day/u, "no URL or span in logs");
+  // the evaluator over the store as it stands: PARTIAL, never VERIFIED_WINDOW
+  const ranges = delistedTenMinRanges();
+  const st = await loadDelistedCoverageState(store, { from: "2024-11-25", to: "2025-12-31" }, ranges, { planFloor: "2021-12-04" });
+  const ev = await evaluateDelistedCoverageVerified(store, { from: "2024-11-25", to: "2025-12-31" }, st, ranges);
+  assert.equal(ev.status, "PARTIAL");
+  assert.ok(ev.reasons.includes("daily-missing"));
+  // runbook: deleting the listing's stored pages (it has no manifest) lets the Starter run fetch the unclamped span and verify
+  for (const k of after.filter((k) => k.includes(`/${orphanDirs[0]}/`))) await store.delete(k);
+  const healed = await pull(store, { now: NOW, years: 5 });
+  assert.equal(healed.rep.result, "complete");
+  assert.ok(healed.requests.some((r) => r.path.includes("SYNDLB") && r.path.includes("/range/1/day/2024-10-11/2025-03-07")), "unclamped span requested from the ideal start");
+  assert.equal(healed.rep.coverage.status, "VERIFIED_WINDOW");
+});
+
+test("stored-page request match: page 1 and linked pages are reused only when their recorded request equals the expected one", async () => {
+  // a clean store resumes (0 requests); a store whose stored daily page 1 belongs to another span aborts on every phase kind
+  const ok = new MemoryObjectClient();
+  assert.equal((await pull(ok)).rep.coverage.status, "VERIFIED_WINDOW");
+  assert.equal((await pull(ok)).requests.length, 0);
+  // catalog page recorded under a different first request is refused too (a different ticker-list query must not seal a catalog)
+  const store = new MemoryObjectClient();
+  await pull(store);
+  const catKey = (await store.list("delisted-survivorship/catalog/v1/pages/"))[0]!;
+  const manifestKey = "delisted-survivorship/catalog/v1/manifest.json";
+  await store.delete(manifestKey);
+  const meta = (await store.head(catKey))!.metadata;
+  const bytes = (await store.get(catKey))!;
+  await store.delete(catKey);
+  await store.put(catKey, bytes, { ...meta, "ds-request": "/v3/reference/tickers?market=stocks&locale=us&active=true" });
+  const again = await pull(store);
+  assert.equal(again.rep.result, "fatal");
+  assert.equal(again.rep.stopReason, STORED_PAGE_REQUEST_MISMATCH);
+  assert.equal(again.requests.length, 0, "nothing is requested or sealed from the mismatching page");
+});
+
+test(`${DELISTED_NOT_AUTHORIZED_STREAK} consecutive NOT_AUTHORIZED 403s in a phase stop the run (NOT_AUTHORIZED_CONSECUTIVE, flagged exit 1), sealed progress kept; any other outcome resets the streak`, async () => {
+  assert.ok(DELISTED_FLAGGED_STOPS.has(NOT_AUTHORIZED_CONSECUTIVE), "main() exits 1");
+  const store = new MemoryObjectClient();
+  const big = bigCatalog(40);
+  let n = 0;
+  const a = await pull(store, { override: (u) => big(u) ?? (u.pathname.includes("/range/1/day/") && (n += 1) > 3 ? r403(ENTITLE_BODY, { "x-request-id": "na-1" }) : undefined) });
+  assert.equal(a.rep.result, "stopped");
+  assert.equal(a.rep.stopReason, NOT_AUTHORIZED_CONSECUTIVE);
+  assert.equal(a.requests.filter((r) => r.path.includes("/range/1/day/")).length, 3 + DELISTED_NOT_AUTHORIZED_STREAK, "the next listing is never requested");
+  assert.equal(a.rep.daily.sealed, 3, "sealed progress is preserved");
+  assert.equal(a.rep.daily.notAuthorizedGaps, DELISTED_NOT_AUTHORIZED_STREAK);
+  assert.equal(a.rep.daily.gaps, DELISTED_NOT_AUTHORIZED_STREAK);
+  assert.equal(a.rep.daily.pending, 40 - 3 - DELISTED_NOT_AUTHORIZED_STREAK);
+  assert.equal(a.requests.filter((r) => r.path.startsWith("/stocks/")).length, 0, "no later phase");
+  assert.equal((await store.list("delisted-survivorship/daily/")).filter((k) => k.endsWith("/manifest.json")).length, 3);
+  assert.ok(a.logs.some((l) => l.startsWith(`stop: ${DELISTED_NOT_AUTHORIZED_STREAK} consecutive NOT_AUTHORIZED 403s`)));
+  assert.equal(a.rep.coverage.status, "PARTIAL");
+  safeLogs(a.logs);
+  // 24 refused, one success, 24 refused: never 25 in a row
+  const alt = new MemoryObjectClient();
+  const big49 = bigCatalog(49);
+  let k = 0;
+  const b = await pull(alt, { override: (u) => big49(u) ?? (u.pathname.includes("/range/1/day/") && (k += 1) !== 25 ? r403(ENTITLE_BODY) : undefined) });
+  assert.notEqual(b.rep.stopReason, NOT_AUTHORIZED_CONSECUTIVE);
+  assert.equal(b.rep.daily.notAuthorizedGaps, 48);
+  assert.equal(b.rep.daily.sealed, 1);
+  // a PLAN_WINDOW 403 or a 404 between refusals also resets it
+  const mix = new MemoryObjectClient();
+  const big30 = bigCatalog(30);
+  let m = 0;
+  const c = await pull(mix, { override: (u) => big30(u) ?? (u.pathname.includes("/range/1/day/") ? ((m += 1) % 13 === 0 ? (m % 26 === 0 ? new Response("{}", { status: 404 }) : r403(PLAN_BODY)) : r403(ENTITLE_BODY)) : undefined) });
+  assert.notEqual(c.rep.stopReason, NOT_AUTHORIZED_CONSECUTIVE);
 });

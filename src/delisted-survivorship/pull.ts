@@ -51,7 +51,7 @@ import {
   type DailyManifest,
   type DelistedCoverageReport,
 } from "./coverage";
-import { DELISTED_CATALOG_PAGE_CAP, DELISTED_PAGE_CAP, DelistedMassiveClient, massive403Of, nextFromStoredBody, type DelistedReply } from "./massive-delisted";
+import { DELISTED_CATALOG_PAGE_CAP, DELISTED_PAGE_CAP, DelistedMassiveClient, delistedRequestString, massive403Of, nextFromStoredBody, type DelistedReply } from "./massive-delisted";
 import {
   actionPageKey,
   actionsManifestKey,
@@ -89,8 +89,13 @@ export const DELISTED_DEFAULT_PLAN_LOOKBACK_YEARS: DelistedPlanLookbackYears = 2
 /** Consecutive PLAN_WINDOW 403s in one phase that stop the run (a systemic plan-floor mismatch, not a per-listing gap). */
 export const DELISTED_PLAN_WINDOW_STREAK = 10;
 export const PLAN_WINDOW_CONSECUTIVE = "PLAN_WINDOW_CONSECUTIVE";
+/** Consecutive NOT_AUTHORIZED 403s in one phase that stop the run (a systemic entitlement problem, not per-ticker gaps). */
+export const DELISTED_NOT_AUTHORIZED_STREAK = 25;
+export const NOT_AUTHORIZED_CONSECUTIVE = "NOT_AUTHORIZED_CONSECUTIVE";
+/** A stored page whose recorded request is not the request this pull would make: never reused (fail closed, abort). */
+export const STORED_PAGE_REQUEST_MISMATCH = "STORED_PAGE_REQUEST_MISMATCH";
 /** Stop reasons that exit 1 (visibly flagged) although they are clean, resumable stops. */
-export const DELISTED_FLAGGED_STOPS: ReadonlySet<string> = new Set([PLAN_WINDOW_CONSECUTIVE, "PLAN_WINDOW"]);
+export const DELISTED_FLAGGED_STOPS: ReadonlySet<string> = new Set([PLAN_WINDOW_CONSECUTIVE, NOT_AUTHORIZED_CONSECUTIVE, "PLAN_WINDOW"]);
 
 /** DELISTED_PLAN_LOOKBACK_YEARS / workflow plan_lookback_years: unset / blank -> 2; otherwise exactly "2" or "5". Fail closed. */
 export function parseDelistedPlanLookbackYears(input: string | undefined): DelistedPlanLookbackYears {
@@ -141,6 +146,7 @@ export function delistedErrorKind(e: unknown): DelistedErrorKind {
     m.startsWith("MASSIVE_API_KEY") ||
     /^MASSIVE_HTTP_(401|403|429)\b/u.test(m) ||
     m.startsWith("MASSIVE_UNTRUSTED_NEXT_URL") ||
+    m.startsWith(STORED_PAGE_REQUEST_MISMATCH) ||
     m.startsWith("DELISTED_MASSIVE_ENDPOINT_REFUSED") ||
     m.startsWith("R2_") ||
     m.startsWith("OBJECT_") ||
@@ -276,7 +282,12 @@ export interface DelistedClientLike {
   getTenMinuteRangeReplies(security: { securityId: string; symbol: string }, from: string, to: string): Promise<TenMinuteRangeReply[]>;
 }
 
-/** Fetches every page of one request chain, reusing (verified) stored pages and fetching only the missing tail. */
+/**
+ * Fetches every page of one request chain, reusing (verified) stored pages and fetching only the missing tail. A stored page is
+ * reused ONLY when its recorded request equals the request this pull would make now (page 1: the first request; later pages: the
+ * link taken from the previous page), otherwise `STORED_PAGE_REQUEST_MISMATCH` (no URL, ticker or key in the message): e.g. a page
+ * stored by a run with a different plan floor (clamped start) is never sealed under a different span.
+ */
 export async function pagedResumable(o: { store: ReplyDustStore; keyFor: (page: number) => string; first: { path: string; params: Record<string, string> }; cap: number; client: DelistedClientLike; backend?: ReplyDustBackend }): Promise<{ pages: DelistedPageRef[]; bodies: Uint8Array[]; fetched: number; resumed: number }> {
   const pages: DelistedPageRef[] = [];
   const bodies: Uint8Array[] = [];
@@ -289,6 +300,8 @@ export async function pagedResumable(o: { store: ReplyDustStore; keyFor: (page: 
     const stored = await readDelistedPage(o.store, key, page, o.backend);
     let nextUrl: string | undefined;
     if (stored) {
+      const expected = delistedRequestString(next.path, next.params, o.client.baseUrl);
+      if (stored.ref.request !== expected) throw new Error(STORED_PAGE_REQUEST_MISMATCH);
       pages.push(stored.ref);
       bodies.push(stored.body);
       nextUrl = nextFromStoredBody(stored.body, stored.ref.request, o.client.baseUrl);
@@ -504,10 +517,12 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
   let outsideUnsealed = 0;
   let outage = 0;
   let planStreak = 0;
+  let naStreak = 0;
   let halted = false;
-  /** Classified per-request 403 gap: counts, and the consecutive PLAN_WINDOW circuit breaker of the phase. */
+  /** Classified per-request 403 gap: counts, and the consecutive PLAN_WINDOW / NOT_AUTHORIZED circuit breakers of the phase. */
   const gap403 = (c: ReturnType<typeof massive403Of>, counts: { planWindowGaps: number; notAuthorizedGaps: number }): void => {
     if (c?.cls === "PLAN_WINDOW") {
+      naStreak = 0;
       counts.planWindowGaps += 1;
       if ((planStreak += 1) >= DELISTED_PLAN_WINDOW_STREAK) {
         stopReason = PLAN_WINDOW_CONSECUTIVE;
@@ -517,7 +532,16 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
       return;
     }
     planStreak = 0;
-    if (c?.cls === "NOT_AUTHORIZED") counts.notAuthorizedGaps += 1;
+    if (c?.cls === "NOT_AUTHORIZED") {
+      counts.notAuthorizedGaps += 1;
+      if ((naStreak += 1) >= DELISTED_NOT_AUTHORIZED_STREAK) {
+        stopReason = NOT_AUTHORIZED_CONSECUTIVE;
+        halted = true;
+        log(`stop: ${DELISTED_NOT_AUTHORIZED_STREAK} consecutive NOT_AUTHORIZED 403s (systemic entitlement problem); sealed progress is kept`);
+      }
+      return;
+    }
+    naStreak = 0;
   };
   for (const [i, item] of plan.entries()) {
     const { listing, fetchFrom, fetchTo } = item;
@@ -576,6 +600,7 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
       sealedDaily.push({ listing, daily: m });
       outage = 0;
       planStreak = 0;
+      naStreak = 0;
     } catch (e) {
       const c = note403(e, "daily");
       if (onError(e) === "halt") {
@@ -593,6 +618,7 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
     }
   }
   planStreak = 0;
+  naStreak = 0;
   for (const [i, { listing }] of plan.entries()) {
     if (halted) {
       for (const rest of plan.slice(i)) {
@@ -631,6 +657,7 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
       rep.actions.sealed += 1;
       outage = 0;
       planStreak = 0;
+      naStreak = 0;
     } catch (e) {
       const c = note403(e, "actions");
       if (onError(e) === "halt") {

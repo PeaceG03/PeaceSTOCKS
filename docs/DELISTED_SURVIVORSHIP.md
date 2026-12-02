@@ -102,6 +102,22 @@ sequential manifest GETs (mostly 404s). Fixes:
   In the 10-minute phase (only ranges on/after the floor) a `PLAN_WINDOW` 403 aborts the range unsealed and stops the run
   (`PLAN_WINDOW`, exit 1); a `NOT_AUTHORIZED` 403 is a recorded gap of that range (`tenmin-gaps`, like a 404), and a range whose
   every member was refused stays unsealed. A 403 in the catalog phase is fatal (there is no per-listing unit).
+- **Stored pages are reused only for the same request.** `pagedResumable` compares each stored page's recorded request with the
+  request this pull would make now (page 1: the first request, which carries the span, e.g. the clamped start; later pages: the link
+  taken from the previous page). On any difference it aborts with `STORED_PAGE_REQUEST_MISMATCH` (fatal; the message and log carry no
+  URL, ticker or key). This closes the interrupted-run hole: a Basic run that clamps a listing and writes `page-00001` but fails
+  the manifest PUT (`R2_PUT_500`) can never have that page reused by a later Starter run to seal a manifest claiming the unclamped
+  `fetchFrom`.
+- **NOT_AUTHORIZED breaker.** 25 consecutive `NOT_AUTHORIZED` 403s in one phase stop the run (`NOT_AUTHORIZED_CONSECUTIVE`, exit 1,
+  sealed progress kept); any other outcome (a sealed listing, `PLAN_WINDOW`, a 404 gap) resets the streak. The 10-consecutive
+  `PLAN_WINDOW` breaker is separate.
+- **Runbook: moving clamped listings to Starter.** A manifest is immutable, so a listing sealed under Basic with
+  `clampedFromPlanFloor: true` stays `daily-plan-window-clamped` after an upgrade. To re-fetch it unclamped, delete BOTH its manifest
+  AND its stored pages under `delisted-survivorship/daily/<listingId>/` (`manifest.json` and every `page-*.rdust`), then dispatch with
+  `plan_lookback_years=5`. Deleting only the manifest is not enough and not safe: the stored clamped page-1 no longer matches the
+  Starter request, so the run aborts with `STORED_PAGE_REQUEST_MISMATCH` instead of reusing it. The same abort protects a listing
+  that has stored pages but no manifest (an interrupted run): delete that listing's `daily/<listingId>/` pages and re-dispatch.
+  The delisted write guard refuses overwrites, so this is a manual R2 deletion by Peace of exactly those keys.
 - **Fast startup and finish.** The existing daily / actions manifests are indexed with one paginated LIST of
   `delisted-survivorship/daily/` and one of `delisted-survivorship/actions/`; only manifests that exist are read (and checksum
   verified). Once a phase is halted the loop breaks at once and counts the rest from the index (no R2 call, no request). The

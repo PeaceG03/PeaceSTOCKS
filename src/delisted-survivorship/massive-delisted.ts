@@ -61,6 +61,14 @@ export function massive403Of(e: unknown): { cls: Massive403Class; requestId: str
   return m ? { cls: m[1] as Massive403Class, requestId: m[2]! } : undefined;
 }
 
+/** The request string a page is recorded under: path + query, apiKey never included (same canonicalisation as `getPage`). */
+export function delistedRequestString(pathOrUrl: string, params: Record<string, string> | undefined, baseUrl: URL = new URL(DEFAULT_BASE_URL)): string {
+  const url = new URL(pathOrUrl, baseUrl);
+  if (params) for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  url.searchParams.delete("apiKey");
+  return `${url.pathname}${url.search}`;
+}
+
 export type DelistedEndpoint = "tickers-inactive" | "daily-aggs" | "tenmin-aggs" | "splits" | "dividends";
 
 const DATE_OR_MS = "(?:\\d{4}-\\d{2}-\\d{2}|\\d{10,14})";
