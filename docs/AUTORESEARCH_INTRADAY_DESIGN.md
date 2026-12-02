@@ -276,3 +276,45 @@ those PRs hit the warm cache. Editing any hashed file (as the link-integrity che
 the digest: the first dispatch afterwards rebuilds the v3 cache once (~14 minutes), then runs are warm again. Bump the
 `v3` prefix together with `INTRADAY_CACHE_VERSION`. The first dispatch after this change builds the v3 cache
 (~14 minutes); later runs reuse it.
+
+### 8.8 Dev-only stress-test diagnostic (`md-stress.ts`, `stress-cli.ts`, `autoresearch-intraday-stress.yml`)
+
+A read-only **diagnostic** (never a gate, never a judge input, not holdout validation) that asks how much of a
+candidate's dev `excessEwSharpe` survives outlier days, higher costs / longer delays, a missing fold or a
+missing month. It re-slices the output of the SAME `evaluateMdSpec` path (md-evaluator -> md-simulator ->
+md-features) on the already loaded dev-only cache: there is no second simulator, and the cache-key files, the
+ledgers, the judge and `src/autoresearch/` are untouched (the v3 cache stays warm). Every candidate spec is
+validated (`validateMdSpec`) and hashed (`hashMdSpec`); labels are short plain tokens.
+
+- **Baseline** (`cost = 15`, `delay = 3`, `untradedClosePenaltyBps = 50`): `excessEwSharpe`, `excessEwMeanBps`,
+  `sharpeNet`, `meanNetBpsPerDay`, `maxDrawdown`, `foldsPositive`, per-fold Sharpe, skew, kurtosis, invested
+  weight, active-session fraction, trades, annualised turnover, and the stand-alone judge `decision` /
+  `gateFailures` (no champion comparison: `EXPLORATORY_KEEP` here only means "no gate failed").
+- **Outlier days** (on the evaluated post-embargo dev sessions' excess = net - EW benchmark): drop the top 1 / 3 / 5
+  sessions (recomputed Sharpe and mean, dropped excess, `fractionOfTotalExcessReturn`, retained fraction);
+  winsorize the **upper tail** at 1% / 2% (nearest-rank percentile; headline, it tests upside-outlier dependence)
+  and, for contrast, both tails; `maxSingleDayExcessBps`, `minSingleDayExcessBps`, `top1DayShare`,
+  `top3DaysShare`, `top5DaysShare`. Shares and fractions are `null` when total excess is <= 0.
+- **Cost x delay grid** (default `15 / 25 / 35` bps x `3 / 6` bars = 6 cells, each a full real evaluation; the
+  embargo `391 + delay + 2` is recomputed per delay, so delay 6 uses 399 bars): `excessEwSharpe`,
+  `excessEwMeanBps`, `sharpeNet`, `meanNetBpsPerDay`, `maxDrawdown`, `foldsPositive`, `annualizedTurnover`,
+  `meanCostBpsPerSession`, `decision`, `gateFailures`. The diagnostic refuses `cost < 15` and `delay < 3` (or > 12).
+- **Leave-one-fold-out**: drop all evaluated sessions of fold k, re-score the other four folds
+  (`excessEwSharpe`, `excessEwMeanBps`, `sharpeNet`, `maxDrawdown`), plus `minLofoExcessEwSharpe` and
+  `worstDroppedFoldIndex` (the fold that carries the Sharpe). **Monthly stability**: sessions grouped by the
+  `YYYY-MM` prefix of the session date: per month `sessions`, `meanNetBps`, `meanExcessEwBps`, `excessEwSharpe`, and
+  `positiveMonths` / `totalMonths` / `positiveMonthFraction`.
+- **Honesty stamps** on every report: `zone: "dev"`, `heldOutEvaluated: false`, `delistedCoverage: "MISSING"`,
+  `survivorshipDisclosure: true`, `exploratoryOnly: true`, `proven: false`, `cacheVersion: 3`, `costFloorBps: 15`,
+  `delayFloorBars: 3`, and a note that this is a dev-only diagnostic and not holdout validation. The report is
+  aggregate-only (no symbols, security identifiers, prices, trade lists or per-session series; arrays <= 64) and
+  is checked with `assertAutoresearchArtifactAggregateOnly` / `assertDevSealed` and re-checked from the written file.
+
+Run it locally with `pnpm autoresearch:intraday-stress --cache <dir> --specs <file> --out <report.json>` where
+`--specs` is a JSON array of `{label, spec}`, or a `new-trials.jsonl` plus `--trial-seqs 876,566` (each spec is
+re-hashed against its `strategyHash`), or the keyword `seeds` (the 12 benchmark seeds); `--costs` / `--delays`
+override the grid. In CI, `autoresearch-intraday-stress.yml` is `workflow_dispatch` only (`contents: read`, `site`
+environment, main only, no schedule, no `restore-keys`), uses the exact same 25-file `hashFiles` v3 cache key as
+`autoresearch-intraday.yml` (a warm cache restores in seconds), takes `specs_b64` (base64 JSON; empty = the 12 seeds),
+`costs` and `delays`, never touches a ledger and uploads only the aggregate-only `autoresearch-intraday-stress-report`
+artifact after the aggregate-only check.
