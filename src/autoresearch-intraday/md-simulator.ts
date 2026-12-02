@@ -61,11 +61,60 @@ export interface MdWindowTrace {
 export interface MdTarget {
   weights: Map<number, number>;
   riskOff: boolean;
+  /** Composite cross-sectional signal score of every eligible slot (risk-on decisions only; informational, never used by the fill logic). */
+  scores?: Map<number, number>;
 }
 
 interface Pending {
   w: number;
   at: number;
+}
+
+/**
+ * Read-only state snapshot at a session's decision bar (after that bar's stop check and decision). Values are in portfolio
+ * units (the window starts with cash = 1). Every array / map is a COPY: an observer can never change the simulation.
+ */
+export interface MdDecisionSnapshot {
+  s: number;
+  g: number;
+  /** True when this bar was a rebalance decision bar of the window (cadence + fill-before-window-end). */
+  rebalanceDay: boolean;
+  /** The targets computed at this bar (rebalance days only). */
+  target: MdTarget | null;
+  /** True when the targets replaced the pending orders (false: skipped by minRebalanceDelta, or not a rebalance day). */
+  applied: boolean;
+  /** Weights (h / V) right before the decision. */
+  weightsBefore: Float64Array;
+  cash: number;
+  holdings: Float64Array;
+  mark: Float64Array;
+  entry: Float64Array;
+  peak: Float64Array;
+  entrySession: Int32Array;
+  /** Session of the last stop exit per slot (a name stopped this session is not re-eligible this session). */
+  stoppedSession: Int32Array;
+  /** slot -> global fill bar of a scheduled stop exit. */
+  stopPending: Map<number, number>;
+  /** slot -> pending rebalance order (target weight, global fill bar). */
+  pending: Map<number, { w: number; at: number }>;
+}
+
+/** End-of-session state (after the session's last bar; for the window's last session this is after the end-of-window liquidation). */
+export interface MdSessionEndSnapshot {
+  s: number;
+  cash: number;
+  holdings: Float64Array;
+  mark: Float64Array;
+  value: number;
+}
+
+/**
+ * Optional, passive observer (paper picker / ledger). It only receives copies; when it is absent nothing is copied and the
+ * simulation is byte-for-byte the same code path (pinned by tests).
+ */
+export interface MdWindowObserver {
+  decisionBar?(snapshot: MdDecisionSnapshot): void;
+  sessionEnd?(snapshot: MdSessionEndSnapshot): void;
 }
 
 const finitePos = (x: number): boolean => Number.isFinite(x) && x > 0;
@@ -175,11 +224,19 @@ export function mdTargets(
   free.forEach((k, j) => {
     if (filled[j]! > 0) weights.set(k, filled[j]!);
   });
-  return { weights, riskOff: false };
+  return { weights, riskOff: false, scores: score };
 }
 
 /** Simulates one evaluation window [fromSession, toSession] (inclusive) starting from cash = 1. */
-export function simulateMdWindow(data: IntradayColumnar, f: MdFeatureSet, spec: MdStrategySpec, cfg: IntradayEvalConfig, fromSession: number, toSession: number): MdWindowTrace {
+export function simulateMdWindow(
+  data: IntradayColumnar,
+  f: MdFeatureSet,
+  spec: MdStrategySpec,
+  cfg: IntradayEvalConfig,
+  fromSession: number,
+  toSession: number,
+  observer?: MdWindowObserver,
+): MdWindowTrace {
   const N = data.slots;
   const fee = cfg.costBpsPerSide / 1e4;
   const pen = cfg.untradedClosePenaltyBps / 1e4;
@@ -374,6 +431,7 @@ export function simulateMdWindow(data: IntradayColumnar, f: MdFeatureSet, spec: 
         }
       }
       // 5. Decision.
+      let observed: { target: MdTarget; applied: boolean; wNow: Float64Array } | undefined;
       if (b === spec.schedule.decisionBar && (s - fromSession) % spec.schedule.rebalanceEverySessions === 0 && g + delay < finalG) {
         const wNow = new Float64Array(N);
         for (let k = 0; k < N; k += 1) wNow[k] = V > 0 ? h[k]! / V : 0;
@@ -386,6 +444,7 @@ export function simulateMdWindow(data: IntradayColumnar, f: MdFeatureSet, spec: 
         const exitToCash = target.riskOff || [...target.weights.values()].every((x) => x === 0);
         let l1 = 0;
         for (let k = 0; k < N; k += 1) l1 += Math.abs((target.weights.get(k) ?? 0) - wNow[k]!);
+        if (observer?.decisionBar) observed = { target, applied: false, wNow };
         if (!exitToCash && l1 < spec.schedule.minRebalanceDelta) {
           trace.skippedRebalances += 1;
         } else {
@@ -398,7 +457,32 @@ export function simulateMdWindow(data: IntradayColumnar, f: MdFeatureSet, spec: 
           pend = next;
           trace.rebalances += 1;
           if (firstFillG === Number.POSITIVE_INFINITY) firstFillG = g + delay;
+          if (observed) observed.applied = true;
         }
+      }
+      if (observer?.decisionBar && b === spec.schedule.decisionBar) {
+        let wBefore = observed?.wNow;
+        if (!wBefore) {
+          wBefore = new Float64Array(N);
+          for (let k = 0; k < N; k += 1) wBefore[k] = V > 0 ? h[k]! / V : 0;
+        }
+        observer.decisionBar({
+          s,
+          g,
+          rebalanceDay: observed !== undefined,
+          target: observed ? { weights: new Map(observed.target.weights), riskOff: observed.target.riskOff, ...(observed.target.scores ? { scores: new Map(observed.target.scores) } : {}) } : null,
+          applied: observed?.applied ?? false,
+          weightsBefore: Float64Array.from(wBefore),
+          cash,
+          holdings: Float64Array.from(h),
+          mark: Float64Array.from(mark),
+          entry: Float64Array.from(entry),
+          peak: Float64Array.from(peak),
+          entrySession: Int32Array.from(entrySession),
+          stoppedSession: Int32Array.from(stoppedSession),
+          stopPending: new Map(stopPending),
+          pending: new Map([...pend].map(([k, p]) => [k, { w: p.w, at: p.at }] as const)),
+        });
       }
     }
     const Vend = value();
@@ -408,6 +492,7 @@ export function simulateMdWindow(data: IntradayColumnar, f: MdFeatureSet, spec: 
     res.turnover = traded / Vprev;
     res.investedMean = B ? invSum / B : 0;
     trace.sessions.push(res);
+    if (observer?.sessionEnd) observer.sessionEnd({ s, cash, holdings: Float64Array.from(h), mark: Float64Array.from(mark), value: Vend });
     Vprev = Vend;
   }
   return trace;
