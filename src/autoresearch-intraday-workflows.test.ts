@@ -336,11 +336,11 @@ test("autoresearch-intraday-holdout.yml: ONE-SHOT, dispatch-only, contents read,
   assert.deepEqual([...c.matchAll(/uses: actions\/cache@v4/gu)].length, 1, "only the pinned-zstd tool cache");
   // holdout + warmup sync only, then ONE evaluation through the frozen-candidate CLI (no spec flag, no loop)
   const sync = step(c, "Sync ONLY the holdout and warmup data from R2");
-  assert.match(sync, /node scripts\/trim-step-env\.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \\\n\s+pnpm -s exec tsx src\/autoresearch-intraday\/holdout-cli\.ts sync --data-dir "\$RUNNER_TEMP\/intraday-holdout-data" --confirm-unseal "\$CONFIRM_UNSEAL"/u);
+  assert.match(sync, /node scripts\/trim-step-env\.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \\\n\s+pnpm -s exec tsx src\/autoresearch-intraday\/holdout-cli\.ts sync --data-dir "\$RUNNER_TEMP\/intraday-holdout-data" --confirm-unseal "\$CONFIRM_UNSEAL" --tenmin-source top500$/mu);
   assert.doesNotMatch(c, /autoresearch-intraday-cli\.ts/u, "does not use the dev sync");
   const run = step(c, "Run the ONE-SHOT sealed holdout evaluation");
   assert.equal([...c.matchAll(/holdout-cli\.ts run/gu)].length, 1, "one run step");
-  assert.match(run, /holdout-cli\.ts run \\\n\s+--data-dir "\$RUNNER_TEMP\/intraday-holdout-data" \\\n\s+--out autoresearch-intraday-holdout-report\/holdout-seq876\.json \\\n\s+--confirm-unseal "\$CONFIRM_UNSEAL"/u);
+  assert.match(run, /holdout-cli\.ts run \\\n\s+--data-dir "\$RUNNER_TEMP\/intraday-holdout-data" \\\n\s+--out autoresearch-intraday-holdout-report\/holdout-seq876\.json \\\n\s+--confirm-unseal "\$CONFIRM_UNSEAL" \\\n\s+--tenmin-source top500$/mu);
   assert.doesNotMatch(run, /--spec|--seed|--cost|--delay|--trial|--candidate|--manifest/u, "no spec / engine override on the command line");
   assert.doesNotMatch(sync + run, /for \w+ in|while |seq /u, "no loop around the sync or the evaluation");
   // aggregate-only + honesty check before the success-only upload of ONLY the report
@@ -358,4 +358,41 @@ test("autoresearch-intraday-holdout.yml: ONE-SHOT, dispatch-only, contents read,
     assertReadOnlyResearchWorkflow(dev, read(dev));
     assert.doesNotMatch(read(dev), /UNSEAL-SEQ876|intraday-holdout|holdout-cli/iu, dev);
   }
+});
+
+test("intraday-holdout-top500-pull.yml: manual only (dry_run input), main only, scanner-data env, contents read, 330 min, pinned zstd, no ${{ }} in run:, writes only via the guarded pull, no chain / dispatch / ledger", () => {
+  const file = "intraday-holdout-top500-pull.yml";
+  const yml = read(file);
+  const c = code(yml);
+  assertDispatchOnly(file, yml);
+  assert.doesNotMatch(c, /\bschedule:|\bcron:|pull_request|\n {2}push:|workflow_run|repository_dispatch/u);
+  const on = workflowTriggers(yml);
+  assert.deepEqual([...on.matchAll(/^ {6}([a-z0-9_]+):/gmu)].map((m) => m[1]), ["dry_run"]);
+  assert.match(on, /\n {6}dry_run:\n(?: {8}.*\n)*? {8}type: boolean\n/u);
+  assert.match(yml, /\npermissions:\n {2}contents: read\nconcurrency:\n {2}group: intraday-holdout-top500-pull\n {2}cancel-in-progress: false\n/u);
+  const jobs = workflowJobs(yml);
+  assert.equal(jobs.length, 1);
+  const job = jobs[0]!.text;
+  assert.match(job, /^ {4}environment: scanner-data$/mu);
+  assert.match(job, /^ {4}if: \$\{\{ github\.ref == 'refs\/heads\/main' \}\}$/mu);
+  assert.match(job, /^ {4}timeout-minutes: 330$/mu);
+  assert.match(job, /^ {4}permissions:\n {6}contents: read\n {6}actions: read\n {4}env:/mu, "read-only token (actions: read only for the scanner-active pause)");
+  assert.doesNotMatch(c, /: write\b/u);
+  for (const line of c.split("\n")) if (/^\s+run: .*\$\{\{/u.test(line)) assert.fail(`expression inside run: ${line}`);
+  for (const line of yml.split("\n")) if (/\$\{\{/u.test(line)) assert.match(line, /^\s+(?:[A-Za-z0-9_-]+|if): .*\$\{\{ [^}]+ \}\}/u, line);
+  // run bodies: no expression anywhere inside a multi-line run block
+  for (const block of c.split(/\n {8}run: \|\n/u).slice(1)) assert.doesNotMatch(block.split(/\n {6}- /u)[0]!, /\$\{\{/u);
+  // pinned zstd: restore, build with the sha256 check, version check; never continue-on-error (writing needs the pinned binary)
+  assert.match(c, /key: zstd-1\.5\.7-eb33e51f49a15e02-/u);
+  assert.match(c, /eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3 {2}zstd-1\.5\.7\.tar\.gz" \| sha256sum -c -/u);
+  assert.match(c, /zstd --version \| grep -F ' v1\.5\.7,'/u);
+  assert.doesNotMatch(c, /continue-on-error/u);
+  const pullStep = step(c, "Targeted top-500 pull into intraday-holdout-top500/");
+  assert.match(pullStep, /DRY_RUN: \$\{\{ inputs\.dry_run \}\}/u);
+  assert.match(pullStep, /MASSIVE_API_KEY: \$\{\{ secrets\.MASSIVE_API_KEY \}\}/u);
+  assert.match(pullStep, /if \[ "\$DRY_RUN" = "true" \]; then MODE="dry-run"; fi/u);
+  assert.match(pullStep, /pnpm -s exec tsx src\/autoresearch-intraday\/holdout-top500-pull\.ts "\$MODE"$/mu);
+  assert.equal([...c.matchAll(/pnpm -s exec tsx /gu)].length, 1, "one command: the guarded pull");
+  assert.doesNotMatch(c, /gh workflow run|git push|git commit|wrangler|scanner\.yml|ledger|NET_RERUN_DISPATCH_TOKEN|upload-artifact|permanent\/|tenmin-history|gap-refill|--live|--alerts|--publish/u, "no chain, no dispatch, no other writer");
+  assert.equal([...c.matchAll(/\$\{\{ inputs\./gu)].length, 1);
 });

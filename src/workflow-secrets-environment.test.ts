@@ -8,7 +8,7 @@ import test from "node:test";
 
 const DIR = new URL("../.github/workflows/", import.meta.url);
 const SECRET = /secrets\.(MASSIVE_API_KEY|NET_RERUN_DISPATCH_TOKEN|PEACESTOCKS_R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|ACCOUNT_ID|BUCKET))\b/u;
-const ENV_FILES = ["scanner.yml", "gap-refill.yml", "health.yml", "net-rerun.yml", "oct2024-tenmin.yml", "paper-trading.yml", "bars-only-catchup.yml"];
+const ENV_FILES = ["scanner.yml", "gap-refill.yml", "health.yml", "net-rerun.yml", "oct2024-tenmin.yml", "paper-trading.yml", "bars-only-catchup.yml", "intraday-holdout-top500-pull.yml"];
 
 /** Top-level `jobs:` split into { name, text } by the two-space job keys. */
 function jobs(yml: string): Array<{ name: string; text: string }> {
@@ -42,7 +42,7 @@ test("every job in the scanner-data workflows that reads a data secret declares 
       assert.equal(environmentOf(job.text), "scanner-data", `${file}:${job.name}`);
     }
   }
-  assert.ok(checked >= 13, `checked ${checked} jobs`); // scanner 5, gap-refill 1, health 2, net-rerun 1, oct2024 2, paper 1, bars-only 1
+  assert.ok(checked >= 13, `checked ${checked} jobs`); // scanner 5, gap-refill 1, health 2, net-rerun 1, oct2024 2, paper 1, bars-only 1, holdout-top500-pull 1
 });
 
 test("no other workflow reads the data secrets outside an environment, and site-deploy keeps 'site'", () => {

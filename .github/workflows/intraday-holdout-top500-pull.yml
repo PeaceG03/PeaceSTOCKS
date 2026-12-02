@@ -1,0 +1,79 @@
+name: Intraday holdout top-500 10-minute pull (manual, targeted)
+# Manual-only, targeted point-in-time top-500 ten-minute pull for the ONE-SHOT sealed holdout (docs/AUTORESEARCH_INTRADAY_DESIGN.md
+# section 8.10). For the ranges 2026-07-01_2026-08-31, 2026-09-01_2026-10-31 and 2026-11-01_2026-12-31 (fetch window ends 2026-11-20)
+# it fetches only the names the holdout cache needs (PIT top-500 universes of 2026-07-01..2026-11-20 + SPY, from the stored daily bars)
+# through the existing Massive 10-minute range endpoint and the existing Reply Dust writer (exact pages, pinned zstd 1.5.7, level 19),
+# and writes ONLY under intraday-holdout-top500/ (a hard write-prefix guard refuses every other key and every overwrite). Nothing is
+# written to permanent/ or any full-market prefix. Resumable: a re-dispatch skips sealed ranges and verified stored pages. Request
+# spacing 12.5 s, pauses while a scanner run is active (shared Massive key), clean stop at the time budget. No schedule, no chain,
+# no dispatch, no alerts, no ledger, aggregate-only logs (no tickers, security ids, prices or URLs).
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Plan only (no Massive requests, no R2 writes)"
+        required: false
+        default: false
+        type: boolean
+permissions:
+  contents: read
+concurrency:
+  group: intraday-holdout-top500-pull
+  cancel-in-progress: false
+jobs:
+  pull:
+    environment: scanner-data
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SCANNER_MANUAL_ONLY: "true"
+      SCANNER_AUTO_CHAIN: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Restore pinned zstd 1.5.7
+        id: zstd-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/zstd-1.5.7
+          key: zstd-1.5.7-eb33e51f49a15e02-${{ runner.os }}-ubuntu-24.04
+      - name: Build pinned zstd 1.5.7
+        if: ${{ steps.zstd-cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSLO https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+          echo "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3  zstd-1.5.7.tar.gz" | sha256sum -c -
+          tar xzf zstd-1.5.7.tar.gz
+          make -C zstd-1.5.7 -j"$(nproc)" zstd-release > /dev/null
+          install -D -m 0755 zstd-1.5.7/programs/zstd ~/.local/zstd-1.5.7/bin/zstd
+      - name: Use pinned zstd 1.5.7
+        run: |
+          set -euo pipefail
+          ~/.local/zstd-1.5.7/bin/zstd --version | grep -F ' v1.5.7,'
+          echo "$HOME/.local/zstd-1.5.7/bin" >> "$GITHUB_PATH"
+      - name: Targeted top-500 pull into intraday-holdout-top500/ (aggregate-only logs)
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_SECRET_ACCESS_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          MODE="run"
+          if [ "$DRY_RUN" = "true" ]; then MODE="dry-run"; fi
+          pnpm -s exec tsx src/autoresearch-intraday/holdout-top500-pull.ts "$MODE"

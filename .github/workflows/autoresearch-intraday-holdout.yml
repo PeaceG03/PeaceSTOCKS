@@ -6,6 +6,8 @@ name: Intraday sealed holdout (ONE-SHOT, seq 876 only)
 # columnar in memory from the downloaded data (never the dev cache; no cache restore or save at all), runs the real engine once with the
 # hard-pinned cost 15 bps/side, delay 3 bars, untraded-close penalty 50 bps, writes one aggregate-only report, never writes any ledger,
 # never pushes and never uploads anything but that report. The spec cannot be overridden: there is no spec input.
+# The 10-minute bars come from the targeted PIT top-500 pull under intraday-holdout-top500/ (intraday-holdout-top500-pull.yml,
+# section 8.10), read-only; the full-market Reply Dust ranges stay supported by the CLI (--tenmin-source full).
 on:
   workflow_dispatch:
     inputs:
@@ -88,7 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/trim-step-env.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \
-            pnpm -s exec tsx src/autoresearch-intraday/holdout-cli.ts sync --data-dir "$RUNNER_TEMP/intraday-holdout-data" --confirm-unseal "$CONFIRM_UNSEAL"
+            pnpm -s exec tsx src/autoresearch-intraday/holdout-cli.ts sync --data-dir "$RUNNER_TEMP/intraday-holdout-data" --confirm-unseal "$CONFIRM_UNSEAL" --tenmin-source top500
       - name: Run the ONE-SHOT sealed holdout evaluation (aggregate-only report)
         env:
           CONFIRM_UNSEAL: ${{ inputs.confirm_unseal }}
@@ -98,7 +100,8 @@ jobs:
           pnpm -s exec tsx src/autoresearch-intraday/holdout-cli.ts run \
             --data-dir "$RUNNER_TEMP/intraday-holdout-data" \
             --out autoresearch-intraday-holdout-report/holdout-seq876.json \
-            --confirm-unseal "$CONFIRM_UNSEAL"
+            --confirm-unseal "$CONFIRM_UNSEAL" \
+            --tenmin-source top500
       - name: Aggregate-only + honesty-stamp artifact check
         run: |
           set -euo pipefail

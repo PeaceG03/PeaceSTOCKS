@@ -381,3 +381,42 @@ hypothesis check for prospective forward paper-tracking: it is **not proof**, no
   report. It was NOT dispatched by the PR that added it. Honest limitations: delisted coverage is MISSING and the universe
   is survivorship-biased, the window is only ~60 sessions (one regime), and one holdout pass on one candidate is a single
   draw: a good number would still only justify forward paper-tracking, never a PROVEN status.
+
+### 8.10 Targeted PIT top-500 10-minute pull for the sealed holdout (`holdout-top500-pull.ts`, `intraday-holdout-top500-pull.yml`)
+
+The full-market Reply Dust chain had not sealed the holdout ranges, so the one-shot holdout (8.9) gets its 10-minute bars from a
+**targeted** pull that fetches only the names the holdout cache needs, into a **separate, non-polluting R2 prefix**.
+
+- **What.** For each holdout range `2026-07-01_2026-08-31`, `2026-09-01_2026-10-31` and `2026-11-01_2026-12-31`, the union of the
+  point-in-time top-500 universes of every warmup + holdout session (2026-07-01 .. 2026-11-20), including the vol-z prior sessions,
+  plus the SPY benchmark id. The sets come from `holdoutRangeNeeds` (`loadHoldoutDaily` + `holdoutUniverses` + `pitRangeNeeds`) on the
+  stored May..Nov 2026 daily bars, security master and corporate actions: the same function `syncHoldoutData` uses, so the pull asks
+  for exactly the names the holdout reads, and every universe ranks only daily sessions strictly before its date (zero lookahead).
+- **How (no new endpoint, nothing dropped).** The chain's own planner `universeForTenMinRange` (ticker spans from the master) restricted
+  to those ids, then `writeTenMinRangeReplyDust` with `MassiveMarketProvider.getTenMinuteRangeReplies`: the existing
+  `/v2/aggs/ticker/{t}/range/10/minute/{from}/{to}` endpoint (`adjusted=false`), every page's exact reply bytes (extended hours, `vw`,
+  `n`, exact volumes, `request_id`), Reply Dust pages with the pinned zstd 1.5.7 level 19 and the pinned dictionary, and a sealed
+  manifest. The Massive request window is `[max(range start, 2026-07-01), min(range end, 2026-11-20)]`, so the open Nov..Dec range asks
+  for `2026-11-01..2026-11-20` only and never for a future bar (a request past 2026-11-20 is refused in code).
+- **Where.** Only `intraday-holdout-top500/ranges/<from>_<to>/manifest.json` and `.../<relativePath>` (plus the compact entries object).
+  The Reply Dust helpers speak canonical keys; `holdoutSourceStore` re-roots exactly the three holdout range folders, and
+  `top500WriteGuard` refuses every PUT whose physical key is not under `intraday-holdout-top500/` (or contains `..`, `//`, a leading
+  `/`), every overwrite, and every PUT in a dry run. Nothing is written to `permanent/`, `tenmin-history/` or any full-market prefix.
+- **Resumable, idempotent.** A sealed range is skipped; otherwise every stored page is listed and verified and a verified fetch is never
+  re-requested (the writer's resume-by-verify); each security is persisted before the next request. A budget stop is a clean stop
+  and a re-dispatch resumes.
+- **Pacing / runtime.** 12.5 s between Massive requests (4.8 / min, the chain's spacing), a pause while a scanner run is active or in a
+  scan guard window (shared Massive key; a failed check stops cleanly), a time budget of 5 h 15 min inside the 330-minute job. About
+  500..650 names (+ SPY) x 3 ranges, one page each (a two-month 10-minute reply is far below the 50,000-row page limit), is roughly
+  1,600..2,000 requests, about 5.5..7 hours: expect two dispatches (the second resumes and seals).
+- **Reading it.** `holdout-cli.ts sync|run --tenmin-source top500` (the holdout workflow passes it) reads the same three ranges from the
+  top-500 prefix through the same manifest reader, decoder, `buildHoldoutColumnar`, `assertIntradayColumnar` and zero-lookahead
+  checks; `--tenmin-source full` (the default) keeps reading the full-market ranges. A test pins that pull -> top-500 prefix -> sync ->
+  columnar -> `runSealedHoldout` is bit-identical to the full-market source. An absent range manifest now reports
+  `INTRADAY_DATA:range-manifest-missing:<from>_<to>` (the sync mirror returns `undefined` for an absent manifest instead of
+  `missing-object`); any absent page or entries object still fails closed.
+- **Workflow.** `intraday-holdout-top500-pull.yml`: `workflow_dispatch` only (optional `dry_run` = plan only, no Massive request, no
+  PUT), main only, `scanner-data` environment (Massive key + R2 write keys), `contents: read` (+ `actions: read` for the scanner-active
+  pause), concurrency `intraday-holdout-top500-pull`, `timeout-minutes: 330`, pinned zstd, inputs only through `env:`, aggregate-only
+  logs (no tickers, security ids, prices or URLs). No schedule, no chain, no dispatch, no ledger. It was NOT dispatched by the PR that
+  added it.
