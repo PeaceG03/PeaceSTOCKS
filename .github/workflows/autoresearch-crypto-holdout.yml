@@ -96,9 +96,8 @@ jobs:
           set -euo pipefail
           extra=()
           if [ "$COST_SENSITIVITY_ONLY" = "true" ]; then extra+=(--cost-sensitivity-only); fi
-          mkdir -p autoresearch-crypto-holdout-report
           pnpm -s exec tsx src/crypto-paper-picker/holdout-cli.ts run \
-            --out autoresearch-crypto-holdout-report/holdout-report.json \
+            --out "$RUNNER_TEMP/autoresearch-crypto-holdout-report/holdout-report.json" \
             --candidate "$CANDIDATE" \
             --confirm-unseal "$CONFIRM_UNSEAL" \
             --cost-bps "$COST_BPS" \
@@ -107,14 +106,14 @@ jobs:
       - name: Aggregate-only + honesty-stamp artifact check
         run: |
           set -euo pipefail
-          pnpm -s exec tsx src/crypto-paper-picker/holdout-cli.ts check --file autoresearch-crypto-holdout-report/holdout-report.json
-          pnpm -s exec tsx src/autoresearch-artifact-check.ts autoresearch-crypto-holdout-report/holdout-report.json
-          pnpm -s exec tsx src/autoresearch-crypto/artifact-check.ts autoresearch-crypto-holdout-report/holdout-report.json
+          pnpm -s exec tsx src/crypto-paper-picker/holdout-cli.ts check --file "$RUNNER_TEMP/autoresearch-crypto-holdout-report/holdout-report.json"
+          pnpm -s exec tsx src/autoresearch-artifact-check.ts "$RUNNER_TEMP/autoresearch-crypto-holdout-report/holdout-report.json"
+          pnpm -s exec tsx src/autoresearch-crypto/artifact-check.ts "$RUNNER_TEMP/autoresearch-crypto-holdout-report/holdout-report.json"
       - name: Upload aggregate crypto holdout report
         if: ${{ success() }}
         uses: actions/upload-artifact@v4
         with:
           name: autoresearch-crypto-holdout-report
-          path: autoresearch-crypto-holdout-report/
+          path: ${{ runner.temp }}/autoresearch-crypto-holdout-report/
           if-no-files-found: error
           retention-days: 90

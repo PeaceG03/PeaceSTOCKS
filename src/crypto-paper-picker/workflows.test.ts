@@ -98,8 +98,14 @@ test("autoresearch-crypto-holdout.yml: exact unseal token first, floors, aggrega
     assert.ok(c.indexOf(chk) > 0 && c.indexOf(chk) < upload, chk);
   }
   assert.match(c, /\n {8}if: \$\{\{ success\(\) \}\}\n {8}uses: actions\/upload-artifact@v4\n/u);
-  assert.match(c, /path: autoresearch-crypto-holdout-report\/\n {10}if-no-files-found: error\n {10}retention-days: 90/u);
+  assert.match(c, /path: \$\{\{ runner\.temp \}\}\/autoresearch-crypto-holdout-report\/\n {10}if-no-files-found: error\n {10}retention-days: 90/u);
   assert.match(c, /--confirm-unseal "\$CONFIRM_UNSEAL"/u);
+  assert.match(c, /--out "\$RUNNER_TEMP\/autoresearch-crypto-holdout-report\/holdout-report\.json"/u, "--out must be under $RUNNER_TEMP, never a relative inside-repo path");
+  assert.match(c, /holdout-cli\.ts check --file "\$RUNNER_TEMP\/autoresearch-crypto-holdout-report\/holdout-report\.json"/u);
+  assert.match(c, /src\/autoresearch-artifact-check\.ts "\$RUNNER_TEMP\/autoresearch-crypto-holdout-report\/holdout-report\.json"/u);
+  assert.match(c, /src\/autoresearch-crypto\/artifact-check\.ts "\$RUNNER_TEMP\/autoresearch-crypto-holdout-report\/holdout-report\.json"/u);
+  assert.doesNotMatch(c, /--out (?!"\$RUNNER_TEMP\/)/u, "no --out outside $RUNNER_TEMP");
+  assert.doesNotMatch(c, /mkdir -p autoresearch-crypto-holdout-report/u, "do not pre-create the report dir (ensureNewPrivateDir creates the new subdir; never chmod $RUNNER_TEMP)");
 });
 
 test("autoresearch-crypto.yml and the stock tracks are untouched by name; health.yml is still the only schedule", () => {
