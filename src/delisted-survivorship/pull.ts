@@ -15,6 +15,13 @@
  * Pacing: one 12.5 s pacer for every Massive request; before each request the pull checks the time budget and pauses while any
  * scanner.yml / intraday-holdout-top500-pull.yml / bars-only-catchup.yml run is active (shared Massive key); a failed check stops
  * the run cleanly (fail closed, resumable). Dry run: zero Massive requests, zero PUTs (the client cannot send, the guard refuses).
+ * Plan window: Massive Basic serves ~2 years of history counted back from today (Starter: 5). planFloor = today - planLookbackYears
+ * + 2 days (the `effectiveHistoryWindowStart` rule). A listing whose daily span ends before the floor is never requested
+ * (`outsidePlanWindow`); a span that starts before it is clamped to it and the manifest says so (`clampedFromPlanFloor`); 10-minute
+ * ranges starting before the floor are not sealed (`beforePlanFloor`). Coverage stays honestly PARTIAL for all of these.
+ * 403s: CREDENTIAL_REJECTED aborts (like 401); PLAN_WINDOW / NOT_AUTHORIZED are per-listing gaps (never sealed, never covered);
+ * 10 consecutive PLAN_WINDOW 403s in one phase stop the run (`PLAN_WINDOW_CONSECUTIVE`, exit 1). Startup and finish index the
+ * existing manifests with two prefix LISTs and GET only those (never one 404 GET per listing).
  * Logs: counts / PASS-FAIL / error classes only. No tickers, no security / listing ids, no prices, no URLs, no secrets.
  */
 import { appendFileSync, mkdtempSync } from "node:fs";
@@ -24,6 +31,7 @@ import { pathToFileURL } from "node:url";
 import { assertIntradayDevDate, INTRADAY_DEV_FROM, INTRADAY_DEV_TO } from "../autoresearch-intraday/constants";
 import { DAILY_LOOKBACK_DAYS, intradayRangesForWindow } from "../autoresearch-intraday/data";
 import type { TenMinuteRangeReply } from "../contracts";
+import { addCalendarDays, addCalendarYears } from "../tenmin-history";
 import type { ReplyDustStore } from "../intraday-reply-dust";
 import { R2ObjectClient } from "../object-store";
 import type { ReplyDustBackend } from "../reply-dust";
@@ -35,6 +43,7 @@ import {
   ACTIONS_MANIFEST_SCHEMA,
   CATALOG_MANIFEST_SCHEMA,
   DAILY_MANIFEST_SCHEMA,
+  delistedManifestIndex,
   evaluateDelistedCoverageVerified,
   loadDelistedCoverageState,
   type ActionsManifest,
@@ -42,7 +51,7 @@ import {
   type DailyManifest,
   type DelistedCoverageReport,
 } from "./coverage";
-import { DELISTED_CATALOG_PAGE_CAP, DELISTED_PAGE_CAP, DelistedMassiveClient, nextFromStoredBody, type DelistedReply } from "./massive-delisted";
+import { DELISTED_CATALOG_PAGE_CAP, DELISTED_PAGE_CAP, DelistedMassiveClient, delistedRequestString, massive403Of, nextFromStoredBody, type DelistedReply } from "./massive-delisted";
 import {
   actionPageKey,
   actionsManifestKey,
@@ -73,10 +82,45 @@ export const delistedTenMinRanges = (): Array<{ calendarFrom: string; calendarTo
 /** Workflows whose active runs share the Massive key: the pull pauses while any of them is queued / running. */
 export const DELISTED_PAUSE_WORKFLOWS = ["scanner.yml", "intraday-holdout-top500-pull.yml", "bars-only-catchup.yml"] as const;
 export const ACTIVE_RUN_CHECK_FAILED = "ACTIVE_RUN_CHECK_FAILED";
+/** Massive plan history: 2 years (Basic, default) or 5 years (Starter). */
+export const DELISTED_PLAN_LOOKBACK_YEARS = [2, 5] as const;
+export type DelistedPlanLookbackYears = (typeof DELISTED_PLAN_LOOKBACK_YEARS)[number];
+export const DELISTED_DEFAULT_PLAN_LOOKBACK_YEARS: DelistedPlanLookbackYears = 2;
+/** Consecutive PLAN_WINDOW 403s in one phase that stop the run (a systemic plan-floor mismatch, not a per-listing gap). */
+export const DELISTED_PLAN_WINDOW_STREAK = 10;
+export const PLAN_WINDOW_CONSECUTIVE = "PLAN_WINDOW_CONSECUTIVE";
+/** Consecutive NOT_AUTHORIZED 403s in one phase that stop the run (a systemic entitlement problem, not per-ticker gaps). */
+export const DELISTED_NOT_AUTHORIZED_STREAK = 25;
+export const NOT_AUTHORIZED_CONSECUTIVE = "NOT_AUTHORIZED_CONSECUTIVE";
+/** A stored page whose recorded request is not the request this pull would make: never reused (fail closed, abort). */
+export const STORED_PAGE_REQUEST_MISMATCH = "STORED_PAGE_REQUEST_MISMATCH";
+/** Stop reasons that exit 1 (visibly flagged) although they are clean, resumable stops. */
+export const DELISTED_FLAGGED_STOPS: ReadonlySet<string> = new Set([PLAN_WINDOW_CONSECUTIVE, NOT_AUTHORIZED_CONSECUTIVE, "PLAN_WINDOW"]);
 
-const fail = (why: string): never => {
+/** DELISTED_PLAN_LOOKBACK_YEARS / workflow plan_lookback_years: unset / blank -> 2; otherwise exactly "2" or "5". Fail closed. */
+export function parseDelistedPlanLookbackYears(input: string | undefined): DelistedPlanLookbackYears {
+  const s = input?.trim();
+  if (!s) return DELISTED_DEFAULT_PLAN_LOOKBACK_YEARS;
+  if (s === "2") return 2;
+  if (s === "5") return 5;
+  return fail("plan-lookback-years");
+}
+
+/** Massive plan floor for requests made on `today` (UTC date): today - years + 2 days (`effectiveHistoryWindowStart`'s rule). */
+export function delistedPlanFloor(today: string, years: number): string {
+  if (!(DELISTED_PLAN_LOOKBACK_YEARS as readonly number[]).includes(years)) return fail("plan-lookback-years");
+  return addCalendarDays(addCalendarYears(today, -years), 2);
+}
+
+/** First 10-minute range start that a plan floor can verify with the full daily lookback (none: undefined). */
+export function delistedVerifiableFrom(planFloor: string, ranges: ReadonlyArray<{ calendarFrom: string }>): string | undefined {
+  const need = shiftDays(planFloor, DAILY_LOOKBACK_DAYS);
+  return ranges.map((r) => r.calendarFrom).filter((f) => f >= need).sort()[0];
+}
+
+function fail(why: string): never {
   throw new Error(`${DELISTED_PULL}:${why}`);
-};
+}
 const stop = (why: string): never => {
   throw new Error(`${DELISTED_STOP}:${why}`);
 };
@@ -84,6 +128,8 @@ const stop = (why: string): never => {
 /** Message class only (text before the first ':' or space): logs never carry tickers, keys or URLs. */
 export function errorClass(e: unknown): string {
   const m = String((e as Error)?.message ?? e);
+  const c = massive403Of(e);
+  if (c) return `MASSIVE_HTTP_403:${c.cls}`;
   return (m.split(/[:\s]/u)[0] || "ERROR").slice(0, 60);
 }
 
@@ -91,12 +137,16 @@ export type DelistedErrorKind = "stop" | "abort" | "outage" | "gap";
 export function delistedErrorKind(e: unknown): DelistedErrorKind {
   const m = String((e as Error)?.message ?? e);
   if (m.startsWith(`${DELISTED_STOP}:`)) return "stop";
+  // a classified per-request 403 (plan window / per-ticker entitlement) is a gap; a credential 403 or an unclassified 403 aborts
+  const c403 = massive403Of(e);
+  if (c403 && c403.cls !== "CREDENTIAL_REJECTED") return "gap";
   if (m === "MASSIVE_NETWORK" || /^MASSIVE_HTTP_5\d\d\b/u.test(m)) return "outage";
   if (
     m.startsWith("MASSIVE_CREDENTIAL_REJECTED") ||
     m.startsWith("MASSIVE_API_KEY") ||
     /^MASSIVE_HTTP_(401|403|429)\b/u.test(m) ||
     m.startsWith("MASSIVE_UNTRUSTED_NEXT_URL") ||
+    m.startsWith(STORED_PAGE_REQUEST_MISMATCH) ||
     m.startsWith("DELISTED_MASSIVE_ENDPOINT_REFUSED") ||
     m.startsWith("R2_") ||
     m.startsWith("OBJECT_") ||
@@ -175,17 +225,31 @@ export function createDelistedActiveRunCheck(o: { env: NodeJS.ProcessEnv; fetchI
 // Planning
 // ---------------------------------------------------------------------------------------------------------------
 
-/** Required listings and their daily fetch spans (development window only). */
-export function planDelistedDaily(listings: readonly DelistedListing[]): Array<{ listing: DelistedListing; fetchFrom: string; fetchTo: string }> {
+export interface DelistedDailyPlanItem {
+  listing: DelistedListing;
+  /** Start to request (= idealFrom unless clamped to the plan floor). */
+  fetchFrom: string;
+  fetchTo: string;
+  /** max(listDate, window.from - 45 d): the start the window ideally needs. */
+  idealFrom: string;
+  clampedFromPlanFloor: boolean;
+  /** The whole span ends before the plan floor: never requested, never covered. */
+  outsidePlanWindow: boolean;
+}
+
+/** Required listings and their daily fetch spans (development window only), clamped to the Massive plan floor when given. */
+export function planDelistedDaily(listings: readonly DelistedListing[], planFloor?: string): DelistedDailyPlanItem[] {
   const w = DELISTED_PULL_WINDOW;
-  const out: Array<{ listing: DelistedListing; fetchFrom: string; fetchTo: string }> = [];
+  const out: DelistedDailyPlanItem[] = [];
   for (const l of listingsInWindow(listings, w.from, w.to)) {
-    const fetchFrom = l.listDate && l.listDate > DELISTED_DAILY_FROM ? l.listDate : DELISTED_DAILY_FROM;
+    const idealFrom = l.listDate && l.listDate > DELISTED_DAILY_FROM ? l.listDate : DELISTED_DAILY_FROM;
     const fetchTo = l.delistedAt < w.to ? l.delistedAt : w.to;
-    if (fetchFrom > fetchTo) continue;
-    assertIntradayDevDate(fetchFrom, "delisted-daily-from");
+    if (idealFrom > fetchTo) continue;
+    assertIntradayDevDate(idealFrom, "delisted-daily-from");
     assertIntradayDevDate(fetchTo, "delisted-daily-to");
-    out.push({ listing: l, fetchFrom, fetchTo });
+    const outsidePlanWindow = planFloor !== undefined && fetchTo < planFloor;
+    const clampedFromPlanFloor = planFloor !== undefined && !outsidePlanWindow && idealFrom < planFloor;
+    out.push({ listing: l, fetchFrom: clampedFromPlanFloor ? planFloor! : idealFrom, fetchTo, idealFrom, clampedFromPlanFloor, outsidePlanWindow });
   }
   return out;
 }
@@ -218,7 +282,12 @@ export interface DelistedClientLike {
   getTenMinuteRangeReplies(security: { securityId: string; symbol: string }, from: string, to: string): Promise<TenMinuteRangeReply[]>;
 }
 
-/** Fetches every page of one request chain, reusing (verified) stored pages and fetching only the missing tail. */
+/**
+ * Fetches every page of one request chain, reusing (verified) stored pages and fetching only the missing tail. A stored page is
+ * reused ONLY when its recorded request equals the request this pull would make now (page 1: the first request; later pages: the
+ * link taken from the previous page), otherwise `STORED_PAGE_REQUEST_MISMATCH` (no URL, ticker or key in the message): e.g. a page
+ * stored by a run with a different plan floor (clamped start) is never sealed under a different span.
+ */
 export async function pagedResumable(o: { store: ReplyDustStore; keyFor: (page: number) => string; first: { path: string; params: Record<string, string> }; cap: number; client: DelistedClientLike; backend?: ReplyDustBackend }): Promise<{ pages: DelistedPageRef[]; bodies: Uint8Array[]; fetched: number; resumed: number }> {
   const pages: DelistedPageRef[] = [];
   const bodies: Uint8Array[] = [];
@@ -231,6 +300,8 @@ export async function pagedResumable(o: { store: ReplyDustStore; keyFor: (page: 
     const stored = await readDelistedPage(o.store, key, page, o.backend);
     let nextUrl: string | undefined;
     if (stored) {
+      const expected = delistedRequestString(next.path, next.params, o.client.baseUrl);
+      if (stored.ref.request !== expected) throw new Error(STORED_PAGE_REQUEST_MISMATCH);
       pages.push(stored.ref);
       bodies.push(stored.body);
       nextUrl = nextFromStoredBody(stored.body, stored.ref.request, o.client.baseUrl);
@@ -272,6 +343,8 @@ export interface DelistedPullDeps {
   now?: () => string;
   log?: (s: string) => void;
   out?: (k: string, v: string | number) => void;
+  /** Massive plan history in years (2 = Basic, default; 5 = Starter). */
+  planLookbackYears?: DelistedPlanLookbackYears;
 }
 
 export type DelistedPullResult = "complete" | "budget" | "stopped" | "dry" | "fatal";
@@ -282,9 +355,10 @@ export interface DelistedPullReport {
   requests: number;
   puts: number;
   catalog: { sealed: boolean; alreadySealed: boolean; pages: number; listings: number };
-  daily: { required: number; alreadySealed: number; sealed: number; gaps: number; pending: number };
-  actions: { required: number; alreadySealed: number; sealed: number; gaps: number; pending: number };
-  tenmin: { ranges: number; alreadySealed: number; sealed: number; gaps: number; planned: number; blocked: boolean };
+  daily: { required: number; alreadySealed: number; sealed: number; gaps: number; pending: number; planWindowGaps: number; notAuthorizedGaps: number; outsidePlanWindow: number; clampedFromPlanFloor: number };
+  actions: { required: number; alreadySealed: number; sealed: number; gaps: number; pending: number; planWindowGaps: number; notAuthorizedGaps: number };
+  tenmin: { ranges: number; alreadySealed: number; sealed: number; gaps: number; planned: number; blocked: boolean; beforePlanFloor: number; planWindowGaps: number; notAuthorizedGaps: number };
+  plan: { lookbackYears: DelistedPlanLookbackYears; floor: string; verifiedFrom?: string };
   coverage: DelistedCoverageReport;
 }
 
@@ -301,11 +375,14 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
   let puts = 0;
   const store = delistedWriteGuard(deps.r2, { dry, onPut: () => void (puts += 1) });
   const ranges = delistedTenMinRanges();
+  const lookbackYears = deps.planLookbackYears ?? DELISTED_DEFAULT_PLAN_LOOKBACK_YEARS;
+  const planFloor = delistedPlanFloor(now().slice(0, 10), lookbackYears);
   const rep: Omit<DelistedPullReport, "coverage" | "result" | "requests" | "puts"> = {
     catalog: { sealed: false, alreadySealed: false, pages: 0, listings: 0 },
-    daily: { required: 0, alreadySealed: 0, sealed: 0, gaps: 0, pending: 0 },
-    actions: { required: 0, alreadySealed: 0, sealed: 0, gaps: 0, pending: 0 },
-    tenmin: { ranges: ranges.length, alreadySealed: 0, sealed: 0, gaps: 0, planned: 0, blocked: false },
+    daily: { required: 0, alreadySealed: 0, sealed: 0, gaps: 0, pending: 0, planWindowGaps: 0, notAuthorizedGaps: 0, outsidePlanWindow: 0, clampedFromPlanFloor: 0 },
+    actions: { required: 0, alreadySealed: 0, sealed: 0, gaps: 0, pending: 0, planWindowGaps: 0, notAuthorizedGaps: 0 },
+    tenmin: { ranges: ranges.length, alreadySealed: 0, sealed: 0, gaps: 0, planned: 0, blocked: false, beforePlanFloor: 0, planWindowGaps: 0, notAuthorizedGaps: 0 },
+    plan: { lookbackYears, floor: planFloor },
   };
   let stopReason: string | undefined;
   let fatal = false;
@@ -333,20 +410,37 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
 
   const finish = async (): Promise<DelistedPullReport> => {
     deps.client.beforeRequest = undefined;
-    const state = await loadDelistedCoverageState(store, DELISTED_PULL_WINDOW, ranges);
+    const state = await loadDelistedCoverageState(store, DELISTED_PULL_WINDOW, ranges, { planFloor, index: await delistedManifestIndex(store) });
     const coverage = await evaluateDelistedCoverageVerified(store, DELISTED_PULL_WINDOW, state, ranges);
+    // honest in-plan view: never replaces the window's status; verifiedFrom is set only when [verifiableFrom, to] fully verifies
+    let inPlan: DelistedCoverageReport | undefined;
+    const verifiableFrom = coverage.status !== "VERIFIED_WINDOW" && state.catalog && planFloor > DELISTED_DAILY_FROM ? delistedVerifiableFrom(planFloor, ranges) : undefined;
+    if (verifiableFrom && verifiableFrom <= DELISTED_PULL_WINDOW.to) {
+      inPlan = await evaluateDelistedCoverageVerified(store, { from: verifiableFrom, to: DELISTED_PULL_WINDOW.to }, state, ranges);
+      if (inPlan.status === "VERIFIED_WINDOW") rep.plan.verifiedFrom = verifiableFrom;
+    }
     const result: DelistedPullResult = dry ? "dry" : fatal ? "fatal" : stopReason === "BUDGET" ? "budget" : stopReason ? "stopped" : "complete";
     log(`catalog: sealed=${rep.catalog.sealed} alreadySealed=${rep.catalog.alreadySealed} pages=${rep.catalog.pages} listings=${rep.catalog.listings}`);
-    log(`daily: required=${rep.daily.required} alreadySealed=${rep.daily.alreadySealed} sealed=${rep.daily.sealed} gaps=${rep.daily.gaps} pending=${rep.daily.pending}`);
-    log(`actions: required=${rep.actions.required} alreadySealed=${rep.actions.alreadySealed} sealed=${rep.actions.sealed} gaps=${rep.actions.gaps} pending=${rep.actions.pending}`);
-    log(`tenmin: ranges=${rep.tenmin.ranges} alreadySealed=${rep.tenmin.alreadySealed} sealed=${rep.tenmin.sealed} gaps=${rep.tenmin.gaps} planned=${rep.tenmin.planned} blocked=${rep.tenmin.blocked}`);
+    log(`plan: lookbackYears=${lookbackYears} floor=${planFloor}`);
+    log(`daily: required=${rep.daily.required} alreadySealed=${rep.daily.alreadySealed} sealed=${rep.daily.sealed} gaps=${rep.daily.gaps} pending=${rep.daily.pending} planWindowGaps=${rep.daily.planWindowGaps} notAuthorizedGaps=${rep.daily.notAuthorizedGaps} outsidePlanWindow=${rep.daily.outsidePlanWindow} clampedFromPlanFloor=${rep.daily.clampedFromPlanFloor}`);
+    log(`actions: required=${rep.actions.required} alreadySealed=${rep.actions.alreadySealed} sealed=${rep.actions.sealed} gaps=${rep.actions.gaps} pending=${rep.actions.pending} planWindowGaps=${rep.actions.planWindowGaps} notAuthorizedGaps=${rep.actions.notAuthorizedGaps}`);
+    log(`tenmin: ranges=${rep.tenmin.ranges} alreadySealed=${rep.tenmin.alreadySealed} sealed=${rep.tenmin.sealed} gaps=${rep.tenmin.gaps} planned=${rep.tenmin.planned} blocked=${rep.tenmin.blocked} beforePlanFloor=${rep.tenmin.beforePlanFloor} planWindowGaps=${rep.tenmin.planWindowGaps} notAuthorizedGaps=${rep.tenmin.notAuthorizedGaps}`);
     log(`coverage ${coverage.window.from}..${coverage.window.to}: delistedCoverage=${coverage.status} ratio=${coverage.coverageRatio.toFixed(4)} proven=false reasons=${coverage.reasons.join(",") || "none"}`);
+    if (inPlan) log(`coverage in-plan ${inPlan.window.from}..${inPlan.window.to}: delistedCoverage=${inPlan.status} ratio=${inPlan.coverageRatio.toFixed(4)} proven=false reasons=${inPlan.reasons.join(",") || "none"}`);
+    log(`verifiedFrom=${rep.plan.verifiedFrom ?? "none"}`);
     log(`RESULT ${result}${stopReason ? ` (${errorClass(stopReason)}; a re-dispatch resumes)` : ""} requests=${deps.client.requests} puts=${puts} elapsedMin=${((clock() - t0) / 60_000).toFixed(1)}`);
     out("result", result);
     out("requests", deps.client.requests);
     out("puts", puts);
     out("delisted_coverage", coverage.status);
+    out("verified_from", rep.plan.verifiedFrom ?? "none");
     return { result, ...(stopReason ? { stopReason } : {}), requests: deps.client.requests, puts, ...rep, coverage };
+  };
+  // aggregate-only 403 line: class, phase and the sanitized request id (never a ticker, URL, body or secret)
+  const note403 = (e: unknown, phase: "catalog" | "daily" | "actions" | "tenmin"): ReturnType<typeof massive403Of> => {
+    const c = massive403Of(e);
+    if (c) log(`massive 403: class=${c.cls} phase=${phase} requestId=${c.requestId}`);
+    return c;
   };
   const onError = (e: unknown): "continue" | "halt" => {
     const kind = delistedErrorKind(e);
@@ -403,6 +497,7 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
       } as Omit<CatalogManifest, "checksum">) as CatalogManifest;
       rep.catalog = { sealed: true, alreadySealed: false, pages: pages.length, listings: catalog.listings.length };
     } catch (e) {
+      note403(e, "catalog");
       if (onError(e) === "continue") {
         fatal = true;
         stopReason = errorClass(e);
@@ -412,21 +507,67 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
   }
 
   // 2. daily + 3. actions
-  const plan = planDelistedDaily(catalog.listings);
+  const plan = planDelistedDaily(catalog.listings, planFloor);
   rep.daily.required = plan.length;
   rep.actions.required = plan.length;
+  // one index of the existing manifests (two prefix LISTs): GET only what exists, never one 404 GET per listing
+  const index = await delistedManifestIndex(store);
   const sealedDaily: Array<{ listing: DelistedListing; daily: DailyManifest }> = [];
   const gapped = new Set<string>();
+  let outsideUnsealed = 0;
   let outage = 0;
+  let planStreak = 0;
+  let naStreak = 0;
   let halted = false;
-  for (const { listing, fetchFrom, fetchTo } of plan) {
-    const existing = await readDelistedManifest<DailyManifest>(store, dailyManifestKey(listing.listingId), DAILY_MANIFEST_SCHEMA);
+  /** Classified per-request 403 gap: counts, and the consecutive PLAN_WINDOW / NOT_AUTHORIZED circuit breakers of the phase. */
+  const gap403 = (c: ReturnType<typeof massive403Of>, counts: { planWindowGaps: number; notAuthorizedGaps: number }): void => {
+    if (c?.cls === "PLAN_WINDOW") {
+      naStreak = 0;
+      counts.planWindowGaps += 1;
+      if ((planStreak += 1) >= DELISTED_PLAN_WINDOW_STREAK) {
+        stopReason = PLAN_WINDOW_CONSECUTIVE;
+        halted = true;
+        log(`stop: ${DELISTED_PLAN_WINDOW_STREAK} consecutive PLAN_WINDOW 403s (systemic plan floor mismatch); sealed progress is kept`);
+      }
+      return;
+    }
+    planStreak = 0;
+    if (c?.cls === "NOT_AUTHORIZED") {
+      counts.notAuthorizedGaps += 1;
+      if ((naStreak += 1) >= DELISTED_NOT_AUTHORIZED_STREAK) {
+        stopReason = NOT_AUTHORIZED_CONSECUTIVE;
+        halted = true;
+        log(`stop: ${DELISTED_NOT_AUTHORIZED_STREAK} consecutive NOT_AUTHORIZED 403s (systemic entitlement problem); sealed progress is kept`);
+      }
+      return;
+    }
+    naStreak = 0;
+  };
+  for (const [i, item] of plan.entries()) {
+    const { listing, fetchFrom, fetchTo } = item;
+    if (halted) {
+      // count the rest from the index (no R2 call, no request)
+      for (const rest of plan.slice(i)) {
+        if (index.daily.has(dailyManifestKey(rest.listing.listingId))) rep.daily.alreadySealed += 1;
+        else if (rest.outsidePlanWindow) rep.daily.outsidePlanWindow += 1;
+        else rep.daily.pending += 1;
+      }
+      break;
+    }
+    const mKey = dailyManifestKey(listing.listingId);
+    const existing = index.daily.has(mKey) ? await readDelistedManifest<DailyManifest>(store, mKey, DAILY_MANIFEST_SCHEMA) : undefined;
     if (existing) {
       rep.daily.alreadySealed += 1;
       sealedDaily.push({ listing, daily: existing });
       continue;
     }
-    if (dry || halted) {
+    if (item.outsidePlanWindow) {
+      // the whole span is before the Massive plan floor: no request, never sealed, never covered
+      rep.daily.outsidePlanWindow += 1;
+      outsideUnsealed += 1;
+      continue;
+    }
+    if (dry) {
       rep.daily.pending += 1;
       continue;
     }
@@ -451,17 +592,23 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
         barCount,
         sessionDates,
         gaps: 0,
+        ...(item.clampedFromPlanFloor ? { clampedFromPlanFloor: true, requestedFrom: fetchFrom, idealFrom: item.idealFrom } : {}),
         sealedAt: now(),
       } as Omit<DailyManifest, "checksum">)) as DailyManifest;
       rep.daily.sealed += 1;
+      if (item.clampedFromPlanFloor) rep.daily.clampedFromPlanFloor += 1;
       sealedDaily.push({ listing, daily: m });
       outage = 0;
+      planStreak = 0;
+      naStreak = 0;
     } catch (e) {
+      const c = note403(e, "daily");
       if (onError(e) === "halt") {
         halted = true;
         rep.daily.pending += 1;
         continue;
       }
+      gap403(c, rep.daily);
       if (delistedErrorKind(e) === "outage" && (outage += 1) >= DELISTED_OUTAGE_STREAK) {
         stopReason = "MASSIVE_OUTAGE";
         halted = true;
@@ -470,13 +617,23 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
       gapped.add(listing.listingId);
     }
   }
-  for (const { listing } of plan) {
-    const existing = await readDelistedManifest<ActionsManifest>(store, actionsManifestKey(listing.listingId), ACTIONS_MANIFEST_SCHEMA);
-    if (existing) {
+  planStreak = 0;
+  naStreak = 0;
+  for (const [i, { listing }] of plan.entries()) {
+    if (halted) {
+      for (const rest of plan.slice(i)) {
+        if (index.actions.has(actionsManifestKey(rest.listing.listingId))) rep.actions.alreadySealed += 1;
+        else rep.actions.pending += 1;
+      }
+      break;
+    }
+    if (index.actions.has(actionsManifestKey(listing.listingId))) {
+      // verified (checksum) like before, but only for manifests that exist
+      await readDelistedManifest<ActionsManifest>(store, actionsManifestKey(listing.listingId), ACTIONS_MANIFEST_SCHEMA);
       rep.actions.alreadySealed += 1;
       continue;
     }
-    if (dry || halted) {
+    if (dry) {
       rep.actions.pending += 1;
       continue;
     }
@@ -499,12 +656,16 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
       } as Omit<ActionsManifest, "checksum">);
       rep.actions.sealed += 1;
       outage = 0;
+      planStreak = 0;
+      naStreak = 0;
     } catch (e) {
+      const c = note403(e, "actions");
       if (onError(e) === "halt") {
         halted = true;
         rep.actions.pending += 1;
         continue;
       }
+      gap403(c, rep.actions);
       if (delistedErrorKind(e) === "outage" && (outage += 1) >= DELISTED_OUTAGE_STREAK) {
         stopReason = "MASSIVE_OUTAGE";
         halted = true;
@@ -516,12 +677,21 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
   // 4. tenmin: only once every required listing's daily bars are sealed (an open gap or pending listing would freeze an
   //    incomplete range plan into an immutable manifest)
   const tenStore = delistedTenMinStore(store, ranges);
-  const dailyComplete = sealedDaily.length === plan.length && gapped.size === 0;
+  // listings wholly before the plan floor have no session inside a range that starts on/after the floor, so they do not block it
+  const dailyComplete = sealedDaily.length === plan.length - outsideUnsealed && gapped.size === 0;
+  let tenminPlanWindow = false;
+  let rangeNotAuthorized = 0;
   for (const r of ranges) {
+    rangeNotAuthorized = 0;
     const m = await readTenMinRangeManifest(tenStore, r.calendarFrom, r.calendarTo, { allowEmpty: true });
     if (m) {
       rep.tenmin.alreadySealed += 1;
       rep.tenmin.gaps += m.gaps.length;
+      continue;
+    }
+    if (r.calendarFrom < planFloor) {
+      // the plan cannot supply the whole range: never freeze an incomplete range manifest (stays PARTIAL, re-openable on upgrade)
+      rep.tenmin.beforePlanFloor += 1;
       continue;
     }
     if (dry || halted || !dailyComplete) {
@@ -543,9 +713,23 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
         securityLink: { status: "PROVISIONAL", source: "delisted-survivorship-catalog-v1" },
         delistedCoverage: TENMIN_DELISTED_COVERAGE_MISSING,
         shouldYield: gate,
-        fetchPages: (sec, from, to) => {
+        fetchPages: async (sec, from, to) => {
           if (to >= "2026-08-27" || from < DELISTED_DAILY_FROM) return fail("tenmin-request-outside-window");
-          return deps.client.getTenMinuteRangeReplies(sec, from, to);
+          try {
+            return await deps.client.getTenMinuteRangeReplies(sec, from, to);
+          } catch (e) {
+            const c = note403(e, "tenmin");
+            if (c?.cls === "PLAN_WINDOW") {
+              // a range on/after the floor refused for the plan window is systemic: abort the range (unsealed), stop the run
+              rep.tenmin.planWindowGaps += 1;
+              tenminPlanWindow = true;
+            } else if (c?.cls === "NOT_AUTHORIZED") {
+              rep.tenmin.notAuthorizedGaps += 1;
+              rangeNotAuthorized += 1;
+              throw new Error("DELISTED_TENMIN_NOT_AUTHORIZED"); // a recorded per-security gap of the range (never covered)
+            }
+            throw e;
+          }
         },
         ...(deps.backend ? { backend: deps.backend } : {}),
         ...(deps.zstdVersionProbe ? { zstdVersionProbe: deps.zstdVersionProbe } : {}),
@@ -559,10 +743,17 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
       stopReason ??= res.yieldedForScan ? (res.yieldedForScan === "BUDGET" ? "BUDGET" : errorClass(res.yieldedForScan)) : res.outageStop ? "MASSIVE_OUTAGE" : res.sealRefused ? "SEAL_REFUSED" : "TENMIN_UNSEALED";
       halted = true;
     } catch (e) {
-      onError(e);
-      if (!stopReason) {
-        fatal = true;
-        stopReason = errorClass(e);
+      if (tenminPlanWindow && massive403Of(e)?.cls === "PLAN_WINDOW") stopReason ??= "PLAN_WINDOW";
+      else if (rangeNotAuthorized > 0 && errorClass(e) === "TENMIN_UNIVERSE_EMPTY") {
+        // every member of this range was refused per ticker: the range stays unsealed (PARTIAL, retried next dispatch); go on
+        log("tenmin: range left unsealed (every member refused NOT_AUTHORIZED)");
+        continue;
+      } else {
+        onError(e);
+        if (!stopReason) {
+          fatal = true;
+          stopReason = errorClass(e);
+        }
       }
       halted = true;
     }
@@ -600,11 +791,12 @@ async function main(): Promise<number> {
     workDir: mkdtempSync(join(env.RUNNER_TEMP ?? tmpdir(), "delisted-survivorship-")),
     dry,
     budgetMs: parseDelistedBudgetMs(env.DELISTED_BUDGET_MS),
+    planLookbackYears: parseDelistedPlanLookbackYears(env.DELISTED_PLAN_LOOKBACK_YEARS),
     ...(dry ? {} : { activeRunCheck: createDelistedActiveRunCheck({ env }) }),
     out,
   });
   if (dry && (report.requests !== 0 || report.puts !== 0)) return 1;
-  return report.result === "fatal" ? 1 : 0;
+  return report.result === "fatal" || (report.stopReason !== undefined && DELISTED_FLAGGED_STOPS.has(report.stopReason)) ? 1 : 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

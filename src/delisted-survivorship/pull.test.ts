@@ -35,6 +35,7 @@ interface RunOpts {
   activeRunCheck?: () => Promise<string | undefined>;
   setup?: (fm: ReturnType<typeof fakeMassive>) => void;
 }
+// the synthetic fixture lives in 2024-10..2025-12: run it under a 5-year plan floor (2-year floor behaviour: plan-window.test.ts)
 
 async function run(store: MemoryObjectClient, o: RunOpts = {}): Promise<{ rep: DelistedPullReport; logs: string[]; fm: ReturnType<typeof fakeMassive>; sleeps: number[] }> {
   let t = 1_000_000;
@@ -58,6 +59,7 @@ async function run(store: MemoryObjectClient, o: RunOpts = {}): Promise<{ rep: D
       sleep,
       now: () => "2026-12-02T09:00:00.000Z",
       log: (s) => logs.push(s),
+      planLookbackYears: 5,
       ...(o.dry ? { dry: true } : {}),
       ...(o.budgetMs !== undefined ? { budgetMs: o.budgetMs } : {}),
       ...(o.activeRunCheck ? { activeRunCheck: o.activeRunCheck } : {}),

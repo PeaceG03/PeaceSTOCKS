@@ -47,7 +47,7 @@ sealed holdout window is never requested. Phases, each resumable / idempotent (s
 reused, only the missing tail of a page chain fetched, manifests written last):
 
 1. catalog (all inactive pages) -> required listings = CS / ETF delisted on or after 2024-11-25 and listed on or before 2025-12-31;
-2. daily bars per listing over `[max(2024-10-11, listDate), min(delistedAt, 2025-12-31)]`;
+2. daily bars per listing over `[max(2024-10-11, listDate), min(delistedAt, 2025-12-31)]`, start clamped to the Massive plan floor (below);
 3. splits + dividends per listing;
 4. the window's two-month 10-minute ranges, one span per listing per range = [first, last] stored daily session inside it, only once
    every required listing's daily bars are sealed (a gap or pending listing blocks the phase rather than freezing an incomplete plan).
@@ -67,6 +67,61 @@ Hardening (R1-R5):
 - R4: every Massive `fetch` and the GitHub active-run `fetch` pass `redirect: "error"`; a redirect is never followed.
 - R5: the active-run reply must contain a `workflow_runs` array; `{}`, `null`, a bare array or any other shape fails closed with
   `ACTIVE_RUN_CHECK_FAILED:bad-response` (the pull stops before any request).
+
+### Massive plan window, 403s and fast resume (after Run 1)
+
+Run 1 (`46933002871`, 2026-12-02, `dry_run=false`) sealed the catalog (24 pages, 8,175 listings), sealed 11 of 1,747 daily
+listings, then aborted on an unclassified `MASSIVE_HTTP_403` (the body was discarded) and spent 12.4 min after the abort on ~7,000
+sequential manifest GETs (mostly 404s). Fixes:
+
+- **Plan floor.** Massive Basic serves about 2 years of history counted back from the request day (Starter: 5; see
+  [UPGRADE_READINESS.md](UPGRADE_READINESS.md)), so the floor moves forward one day every day. The pull computes
+  `planFloor = today - plan_lookback_years + 2 days` (the `effectiveHistoryWindowStart` rule in `src/tenmin-history.ts`;
+  `plan_lookback_years` is `2` by default, or `5`). On 2026-12-02 under Basic that is 2024-12-04, which is AFTER the dev window start
+  (2024-11-25) and its daily lookback (2024-10-11): Basic cannot supply the whole dev window.
+  - A required listing whose daily span ends before the floor is never requested and never sealed: `outsidePlanWindow`, coverage
+    `daily-outside-plan-window`.
+  - A span that starts before the floor is requested from the floor; its manifest records `clampedFromPlanFloor: true`,
+    `requestedFrom` and `idealFrom`; coverage `daily-plan-window-clamped` whenever the clamp cuts the evaluated span or its 45-day
+    daily lookback.
+  - A 10-minute range that starts before the floor is not sealed (`beforePlanFloor`; it would freeze an incomplete immutable range
+    manifest), so it stays `tenmin-range-missing` and can be filled after an upgrade.
+  - So under Basic the dev window is honestly `PARTIAL`, never `VERIFIED_WINDOW`. The run also evaluates the in-plan tail
+    `[verifiableFrom, 2025-12-31]`, where `verifiableFrom` is the first 10-minute range start on or after `planFloor + 45 days`, and
+    logs `verifiedFrom=<date>` only when that tail fully verifies (`verifiedFrom=none` otherwise). It never replaces the window's
+    status. On Starter (`plan_lookback_years=5`) nothing in the dev window is before the floor; a listing clamped by an earlier Basic
+    run keeps its clamped (immutable) manifest and stays `daily-plan-window-clamped`.
+- **403 classification** (`massive-delisted.ts`). The body is read and classified, never kept or logged:
+  `MASSIVE_HTTP_403:CREDENTIAL_REJECTED` (invalid / unknown / disabled API key, credential rejection) aborts at once like 401;
+  `MASSIVE_HTTP_403:PLAN_WINDOW` (`timeframe|plan|upgrade|entitle|historical|2 years`) and `MASSIVE_HTTP_403:NOT_AUTHORIZED` (any
+  other 403, e.g. a per-ticker entitlement) are per-listing gaps (`planWindowGaps` / `notAuthorizedGaps`): nothing is sealed (not
+  even as empty), nothing is covered, the next dispatch retries. Each 403 logs one line
+  `massive 403: class=<CLASS> phase=<catalog|daily|actions|tenmin> requestId=<id>` (the `x-request-id` / `request-id` header or the
+  body's `request_id`, kept only if it matches `[A-Za-z0-9._-]{1,64}`, else `none`): no ticker, URL, body or secret. A 403 is never
+  retried. Ten consecutive `PLAN_WINDOW` 403s in one phase stop the run (`PLAN_WINDOW_CONSECUTIVE`, exit 1, sealed progress kept).
+  In the 10-minute phase (only ranges on/after the floor) a `PLAN_WINDOW` 403 aborts the range unsealed and stops the run
+  (`PLAN_WINDOW`, exit 1); a `NOT_AUTHORIZED` 403 is a recorded gap of that range (`tenmin-gaps`, like a 404), and a range whose
+  every member was refused stays unsealed. A 403 in the catalog phase is fatal (there is no per-listing unit).
+- **Stored pages are reused only for the same request.** `pagedResumable` compares each stored page's recorded request with the
+  request this pull would make now (page 1: the first request, which carries the span, e.g. the clamped start; later pages: the link
+  taken from the previous page). On any difference it aborts with `STORED_PAGE_REQUEST_MISMATCH` (fatal; the message and log carry no
+  URL, ticker or key). This closes the interrupted-run hole: a Basic run that clamps a listing and writes `page-00001` but fails
+  the manifest PUT (`R2_PUT_500`) can never have that page reused by a later Starter run to seal a manifest claiming the unclamped
+  `fetchFrom`.
+- **NOT_AUTHORIZED breaker.** 25 consecutive `NOT_AUTHORIZED` 403s in one phase stop the run (`NOT_AUTHORIZED_CONSECUTIVE`, exit 1,
+  sealed progress kept); any other outcome (a sealed listing, `PLAN_WINDOW`, a 404 gap) resets the streak. The 10-consecutive
+  `PLAN_WINDOW` breaker is separate.
+- **Runbook: moving clamped listings to Starter.** A manifest is immutable, so a listing sealed under Basic with
+  `clampedFromPlanFloor: true` stays `daily-plan-window-clamped` after an upgrade. To re-fetch it unclamped, delete BOTH its manifest
+  AND its stored pages under `delisted-survivorship/daily/<listingId>/` (`manifest.json` and every `page-*.rdust`), then dispatch with
+  `plan_lookback_years=5`. Deleting only the manifest is not enough and not safe: the stored clamped page-1 no longer matches the
+  Starter request, so the run aborts with `STORED_PAGE_REQUEST_MISMATCH` instead of reusing it. The same abort protects a listing
+  that has stored pages but no manifest (an interrupted run): delete that listing's `daily/<listingId>/` pages and re-dispatch.
+  The delisted write guard refuses overwrites, so this is a manual R2 deletion by Peace of exactly those keys.
+- **Fast startup and finish.** The existing daily / actions manifests are indexed with one paginated LIST of
+  `delisted-survivorship/daily/` and one of `delisted-survivorship/actions/`; only manifests that exist are read (and checksum
+  verified). Once a phase is halted the loop breaks at once and counts the rest from the index (no R2 call, no request). The
+  verification pass before `VERIFIED_WINDOW` (every referenced page present with its recorded sha256) is unchanged.
 
 ## PIT merger (`pit-merger.ts`)
 
@@ -94,7 +149,7 @@ merger is still not wired into `md-simulator`.
 | status | when |
 | --- | --- |
 | `MISSING` | no sealed catalog, or 0% of the window's required units covered |
-| `PARTIAL` | a sealed catalog with 0 listings or 0 required listings (`catalog-empty`), any listing without sealed daily bars covering its in-window span or sealed corporate actions, any required range absent / unsealed / `gaps > 0`, or a listing that traded in a range but is absent from its manifest |
+| `PARTIAL` | a sealed catalog with 0 listings or 0 required listings (`catalog-empty`), a listing before the Massive plan floor (`daily-outside-plan-window`) or clamped to it (`daily-plan-window-clamped`), any listing without sealed daily bars covering its in-window span or sealed corporate actions, any required range absent / unsealed / `gaps > 0`, or a listing that traded in a range but is absent from its manifest |
 | `VERIFIED_WINDOW` | 100%: all of the above sealed with `gaps === 0` (a range in which no required listing traded is vacuously covered) |
 
 R2 hardening: a daily manifest with 0 bars (`daily-empty`) or no session dates (`daily-no-sessions`) never verifies a window. (A listing
@@ -112,7 +167,8 @@ Every report: `proven: false`, `survivorshipDisclosure: true`, aggregate-only co
 ## Workflow
 
 `delisted-survivorship-pull.yml`: `workflow_dispatch` only, `dry_run` boolean defaulting to `true` (zero Massive requests, zero PUTs;
-a real pull needs `dry_run=false` exactly), main only, `scanner-data` environment, top-level `contents: read` + job `actions: read`
+a real pull needs `dry_run=false` exactly), `plan_lookback_years` choice `"2"` (default, Massive Basic) / `"5"` (Starter) passed as
+`DELISTED_PLAN_LOOKBACK_YEARS` (anything else fails closed), main only, `scanner-data` environment, top-level `contents: read` + job `actions: read`
 (active-run pause), concurrency `delisted-survivorship-pull`, `timeout-minutes: 330`, pinned zstd 1.5.7, inputs only through `env:`
 (zero `${{ }}` in `run:` bodies). No schedule, chain, dispatch, alerts, artifact or ledger. It was NOT dispatched by the PR that
 added it.

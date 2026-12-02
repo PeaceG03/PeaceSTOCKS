@@ -40,7 +40,7 @@ async function pull(store: MemoryObjectClient, o: { dry?: boolean; tickers?: unk
   const logs: string[] = [];
   const workDir = mkdtempSync(join(tmpdir(), "delisted-hard-"));
   try {
-    const rep = await runDelistedPull({ r2: store, client, workDir, clock, sleep, now: () => "2026-12-02T09:00:00.000Z", log: (s) => logs.push(s), ...(o.dry ? { dry: true } : {}), ...(o.activeRunCheck ? { activeRunCheck: o.activeRunCheck } : {}) });
+    const rep = await runDelistedPull({ r2: store, client, workDir, clock, sleep, now: () => "2026-12-02T09:00:00.000Z", log: (s) => logs.push(s), planLookbackYears: 5, ...(o.dry ? { dry: true } : {}), ...(o.activeRunCheck ? { activeRunCheck: o.activeRunCheck } : {}) });
     return { rep, requests: fm.requests.length, logs };
   } finally {
     rmSync(workDir, { recursive: true, force: true });

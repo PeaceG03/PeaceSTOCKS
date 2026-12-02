@@ -12,6 +12,10 @@
  *                    sealed, and every required 10-minute range sealed with gaps === 0 and containing every listing that traded in it
  *                    (a range in which no required listing traded needs no manifest: vacuously covered)
  *
+ * Plan window (Massive Basic keeps a rolling ~2-year history): a required listing whose whole daily span ends before the plan floor
+ * is PARTIAL `daily-outside-plan-window` (never fetched, never covered); a daily manifest whose start was clamped to the plan floor
+ * (`clampedFromPlanFloor`) is PARTIAL `daily-plan-window-clamped` whenever the clamp cut into the evaluated span or its daily lookback.
+ *
  * Every report stamps `proven: false` and `survivorshipDisclosure: true`: survivorship coverage alone never makes a strategy PROVEN.
  * Reports are aggregate-only (counts and reason codes; no tickers, no security ids, no listing ids, no prices).
  */
@@ -19,8 +23,9 @@ import type { ReplyDustStore } from "../intraday-reply-dust";
 import { sha256 as sha256Hex } from "../identity";
 import { decodeReplyDust } from "../reply-dust";
 import { easternSessionDate, readTenMinRangeManifest, tenMinRangePrefix } from "../tenmin-range-reply-dust";
+import { DAILY_LOOKBACK_DAYS } from "../autoresearch-intraday/data";
 import { listingIdOf, listingsInWindow, type DelistedListing } from "./catalog";
-import { actionPageKey, actionsManifestKey, catalogManifestKey, catalogPageKey, dailyManifestKey, dailyPageKey, delistedTenMinStore, readDelistedManifest, readDelistedPage, type DelistedPageRef } from "./store";
+import { DELISTED_PREFIX, actionPageKey, actionsManifestKey, catalogManifestKey, catalogPageKey, dailyManifestKey, dailyPageKey, delistedTenMinStore, readDelistedManifest, readDelistedPage, type DelistedPageRef } from "./store";
 
 export const DELISTED_COVERAGE_STATUSES = ["MISSING", "PARTIAL", "VERIFIED_WINDOW"] as const;
 export type DelistedCoverageStatus = (typeof DELISTED_COVERAGE_STATUSES)[number];
@@ -52,6 +57,11 @@ export interface DailyManifest {
   /** ET session dates of the stored daily bars (sorted). */
   sessionDates: string[];
   gaps: number;
+  /** Set when fetchFrom was raised to the Massive plan floor (the ideal start was before it). */
+  clampedFromPlanFloor?: true;
+  /** The start actually requested (= fetchFrom) and the ideal start before the clamp. */
+  requestedFrom?: string;
+  idealFrom?: string;
   sealedAt: string;
   checksum: string;
 }
@@ -75,6 +85,9 @@ export interface DelistedCoverageState {
   tenmin: ReadonlyArray<{ calendarFrom: string; calendarTo: string; sealed: boolean; gaps: number; securityIds: ReadonlySet<string> }>;
   /** Integrity defects found while loading / verifying (reason codes). Any entry blocks VERIFIED_WINDOW and forces PARTIAL. */
   integrity?: readonly string[];
+  /** Massive plan floor the state was pulled under: a required listing without a daily manifest whose span ends before it is
+   *  `daily-outside-plan-window` instead of `daily-missing`. */
+  planFloor?: string;
 }
 
 export interface DailyState {
@@ -85,6 +98,7 @@ export interface DailyState {
   sessionDates: readonly string[];
   /** Bars stored in the sealed daily pages (a 0-bar manifest can never verify a window). */
   barCount: number;
+  clampedFromPlanFloor?: boolean;
 }
 
 export interface DelistedCoverageReport {
@@ -107,6 +121,8 @@ export interface DelistedCoverageReport {
     tenminGaps: number;
     tenminMembershipsRequired: number;
     tenminMembershipsPresent: number;
+    dailyOutsidePlanWindow: number;
+    dailyPlanWindowClamped: number;
   };
   reasons: string[];
 }
@@ -114,6 +130,13 @@ export interface DelistedCoverageReport {
 const isDate = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/u.test(v);
 const max = (a: string, b: string): string => (a > b ? a : b);
 const min = (a: string, b: string): string => (a < b ? a : b);
+const shiftDays = (s: string, n: number): string => new Date(Date.parse(`${s}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+
+/** Existing daily / actions manifest keys from two prefix LISTs (paginated by the client): GET only what exists. */
+export async function delistedManifestIndex(reader: Pick<ReplyDustStore, "list">): Promise<{ daily: ReadonlySet<string>; actions: ReadonlySet<string> }> {
+  const manifests = (keys: string[]) => new Set(keys.filter((k) => k.endsWith("/manifest.json")));
+  return { daily: manifests(await reader.list(`${DELISTED_PREFIX}/daily/`)), actions: manifests(await reader.list(`${DELISTED_PREFIX}/actions/`)) };
+}
 
 /** Pure evaluator. `tenMinRanges` are the calendar ranges the window needs (the evaluator only counts those overlapping it). */
 export function evaluateDelistedCoverage(window: { from: string; to: string }, state: DelistedCoverageState, tenMinRanges: ReadonlyArray<{ calendarFrom: string; calendarTo: string }>): DelistedCoverageReport {
@@ -130,6 +153,8 @@ export function evaluateDelistedCoverage(window: { from: string; to: string }, s
     tenminGaps: 0,
     tenminMembershipsRequired: 0,
     tenminMembershipsPresent: 0,
+    dailyOutsidePlanWindow: 0,
+    dailyPlanWindowClamped: 0,
   };
   const reasons = new Set<string>();
   const report = (status: DelistedCoverageStatus, ratio: number): DelistedCoverageReport => ({
@@ -167,11 +192,20 @@ export function evaluateDelistedCoverage(window: { from: string; to: string }, s
     const d = state.daily.get(l.listingId);
     if (d?.sealed) counts.dailySealed += 1;
     if (d) counts.dailyGaps += d.gaps;
-    if (!d) reasons.add("daily-missing");
+    if (!d) {
+      if (state.planFloor !== undefined && need.to < state.planFloor) {
+        counts.dailyOutsidePlanWindow += 1;
+        reasons.add("daily-outside-plan-window");
+      } else reasons.add("daily-missing");
+    }
     else if (!d.sealed) reasons.add("daily-unsealed");
     else if (d.gaps !== 0) reasons.add("daily-gaps");
     else if (!(d.barCount > 0)) reasons.add("daily-empty");
     else if (d.sessionDates.length === 0) reasons.add("daily-no-sessions");
+    else if (d.clampedFromPlanFloor === true && d.fetchFrom > shiftDays(need.from, -DAILY_LOOKBACK_DAYS)) {
+      counts.dailyPlanWindowClamped += 1;
+      reasons.add("daily-plan-window-clamped");
+    }
     else if (!(d.fetchFrom <= need.from && d.fetchTo >= need.to)) reasons.add("daily-span-short");
     else covered += 1;
     const a = state.actions.get(l.listingId);
@@ -224,13 +258,15 @@ export function evaluateDelistedCoverage(window: { from: string; to: string }, s
 }
 
 /** Reads the coverage state from R2 (GET / LIST only; verifies every manifest checksum and that each manifest matches its key). */
-export async function loadDelistedCoverageState(reader: ReplyDustStore, window: { from: string; to: string }, tenMinRanges: ReadonlyArray<{ calendarFrom: string; calendarTo: string }>): Promise<DelistedCoverageState> {
+export async function loadDelistedCoverageState(reader: ReplyDustStore, window: { from: string; to: string }, tenMinRanges: ReadonlyArray<{ calendarFrom: string; calendarTo: string }>, opts: { planFloor?: string; index?: { daily: ReadonlySet<string>; actions: ReadonlySet<string> } } = {}): Promise<DelistedCoverageState> {
   const catalog = await readDelistedManifest<CatalogManifest>(reader, catalogManifestKey(), CATALOG_MANIFEST_SCHEMA);
   const daily = new Map<string, DailyState>();
   const actions = new Map<string, { sealed: boolean; gaps: number }>();
   const tenmin: Array<{ calendarFrom: string; calendarTo: string; sealed: boolean; gaps: number; securityIds: ReadonlySet<string> }> = [];
   const integrity = new Set<string>();
-  if (!catalog) return { daily, actions, tenmin };
+  const pf = opts.planFloor !== undefined ? { planFloor: opts.planFloor } : {};
+  if (!catalog) return { daily, actions, tenmin, ...pf };
+  const index = opts.index ?? (await delistedManifestIndex(reader));
   const seen = new Set<string>();
   for (const l of catalog.listings) {
     if (l.listingId !== listingIdOf(l.securityId, l.symbol, l.delistedUtc)) integrity.add("catalog-listing-id-mismatch");
@@ -238,11 +274,14 @@ export async function loadDelistedCoverageState(reader: ReplyDustStore, window: 
     seen.add(l.listingId);
   }
   for (const l of listingsInWindow(catalog.listings, window.from, window.to)) {
-    const d = await readDelistedManifest<DailyManifest>(reader, dailyManifestKey(l.listingId), DAILY_MANIFEST_SCHEMA);
+    const dk = dailyManifestKey(l.listingId);
+    const d = index.daily.has(dk) ? await readDelistedManifest<DailyManifest>(reader, dk, DAILY_MANIFEST_SCHEMA) : undefined;
     if (d && d.listingId !== l.listingId) integrity.add("daily-listing-id-mismatch");
     else if (d && d.securityId !== l.securityId) integrity.add("daily-security-id-mismatch");
-    else if (d) daily.set(l.listingId, { sealed: true, gaps: d.gaps, fetchFrom: d.fetchFrom, fetchTo: d.fetchTo, sessionDates: d.sessionDates, barCount: d.barCount });
-    const a = await readDelistedManifest<ActionsManifest>(reader, actionsManifestKey(l.listingId), ACTIONS_MANIFEST_SCHEMA);
+    else if (d) daily.set(l.listingId, { sealed: true, gaps: d.gaps, fetchFrom: d.fetchFrom, fetchTo: d.fetchTo, sessionDates: d.sessionDates, barCount: d.barCount, ...(d.clampedFromPlanFloor === true ? { clampedFromPlanFloor: true } : {}) });
+    const ak = actionsManifestKey(l.listingId);
+    if (!index.actions.has(ak)) continue;
+    const a = await readDelistedManifest<ActionsManifest>(reader, ak, ACTIONS_MANIFEST_SCHEMA);
     if (a && a.listingId !== l.listingId) integrity.add("actions-listing-id-mismatch");
     else if (a && a.securityId !== l.securityId) integrity.add("actions-security-id-mismatch");
     else if (a) actions.set(l.listingId, { sealed: true, gaps: a.gaps });
@@ -252,7 +291,7 @@ export async function loadDelistedCoverageState(reader: ReplyDustStore, window: 
     const m = await readTenMinRangeManifest(store, r.calendarFrom, r.calendarTo, { allowEmpty: true });
     if (m) tenmin.push({ calendarFrom: r.calendarFrom, calendarTo: r.calendarTo, sealed: true, gaps: m.gaps.length, securityIds: new Set(m.securities.map((s) => s.securityId)) });
   }
-  return { catalog: { sealed: true, listings: catalog.listings }, daily, actions, tenmin, ...(integrity.size ? { integrity: [...integrity].sort() } : {}) };
+  return { catalog: { sealed: true, listings: catalog.listings }, daily, actions, tenmin, ...pf, ...(integrity.size ? { integrity: [...integrity].sort() } : {}) };
 }
 
 const resultsOf = (body: Uint8Array): Array<Record<string, unknown>> => {
