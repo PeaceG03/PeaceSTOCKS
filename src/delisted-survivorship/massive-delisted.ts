@@ -34,7 +34,9 @@ const refuse = (why: string): never => {
 /** Classifies a request URL against the allowlist (path + query), or throws DELISTED_MASSIVE_ENDPOINT_REFUSED. */
 export function classifyDelistedRequest(url: URL, baseUrl: URL = new URL(DEFAULT_BASE_URL)): DelistedEndpoint {
   if (url.origin !== baseUrl.origin || url.protocol !== "https:") return refuse("origin");
-  const keys = [...url.searchParams.keys()].filter((k) => k !== "apiKey");
+  const all = [...url.searchParams.keys()];
+  if (new Set(all).size !== all.length) return refuse("duplicate-query-key");
+  const keys = all.filter((k) => k !== "apiKey");
   const only = (allowed: readonly string[]): boolean => keys.every((k) => allowed.includes(k));
   const p = url.pathname;
   if (p === "/v3/reference/tickers") {
@@ -150,7 +152,7 @@ export class DelistedMassiveClient {
       this.requests += 1;
       let res: Response;
       try {
-        res = await this.fetchImpl(url, { headers: { accept: "application/json" } });
+        res = await this.fetchImpl(url, { headers: { accept: "application/json" }, redirect: "error" });
       } catch {
         if (attempt < 3) {
           await this.sleep(this.backoffMs * attempt);

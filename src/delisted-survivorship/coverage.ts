@@ -2,6 +2,10 @@
  * Honest `delistedCoverage` evaluator for a date window [from, to] over the `delisted-survivorship/` manifest state.
  *
  *   MISSING          no sealed delisted catalog, or 0% of the window's required units covered
+ *   PARTIAL          (also) a sealed catalog with 0 listings or 0 required listings ("catalog-empty": never VERIFIED_WINDOW), a daily
+ *                    manifest with 0 bars / 0 sessions ("daily-empty" / "daily-no-sessions"), and any integrity defect: a manifest whose
+ *                    listingId / securityId does not match its R2 key, or (async verification pass, run before VERIFIED_WINDOW is
+ *                    granted) a referenced page that is missing or whose sha256 / key / bar count does not match its record
  *   PARTIAL          anything in between: a listing without sealed daily bars / corporate actions, a required 10-minute range that is
  *                    absent / unsealed / has gaps > 0, or a listing that traded inside a range but is absent from its sealed manifest
  *   VERIFIED_WINDOW  100%: sealed catalog, every required listing's daily bars (covering its in-window span) and corporate actions
@@ -12,9 +16,11 @@
  * Reports are aggregate-only (counts and reason codes; no tickers, no security ids, no listing ids, no prices).
  */
 import type { ReplyDustStore } from "../intraday-reply-dust";
-import { readTenMinRangeManifest } from "../tenmin-range-reply-dust";
-import { listingsInWindow, type DelistedListing } from "./catalog";
-import { actionsManifestKey, catalogManifestKey, dailyManifestKey, delistedTenMinStore, readDelistedManifest, type DelistedPageRef } from "./store";
+import { sha256 as sha256Hex } from "../identity";
+import { decodeReplyDust } from "../reply-dust";
+import { easternSessionDate, readTenMinRangeManifest, tenMinRangePrefix } from "../tenmin-range-reply-dust";
+import { listingIdOf, listingsInWindow, type DelistedListing } from "./catalog";
+import { actionPageKey, actionsManifestKey, catalogManifestKey, catalogPageKey, dailyManifestKey, dailyPageKey, delistedTenMinStore, readDelistedManifest, readDelistedPage, type DelistedPageRef } from "./store";
 
 export const DELISTED_COVERAGE_STATUSES = ["MISSING", "PARTIAL", "VERIFIED_WINDOW"] as const;
 export type DelistedCoverageStatus = (typeof DELISTED_COVERAGE_STATUSES)[number];
@@ -64,9 +70,21 @@ export interface ActionsManifest {
 
 export interface DelistedCoverageState {
   catalog?: { sealed: boolean; listings: readonly DelistedListing[] };
-  daily: ReadonlyMap<string, { sealed: boolean; gaps: number; fetchFrom: string; fetchTo: string; sessionDates: readonly string[] }>;
+  daily: ReadonlyMap<string, DailyState>;
   actions: ReadonlyMap<string, { sealed: boolean; gaps: number }>;
   tenmin: ReadonlyArray<{ calendarFrom: string; calendarTo: string; sealed: boolean; gaps: number; securityIds: ReadonlySet<string> }>;
+  /** Integrity defects found while loading / verifying (reason codes). Any entry blocks VERIFIED_WINDOW and forces PARTIAL. */
+  integrity?: readonly string[];
+}
+
+export interface DailyState {
+  sealed: boolean;
+  gaps: number;
+  fetchFrom: string;
+  fetchTo: string;
+  sessionDates: readonly string[];
+  /** Bars stored in the sealed daily pages (a 0-bar manifest can never verify a window). */
+  barCount: number;
 }
 
 export interface DelistedCoverageReport {
@@ -135,6 +153,12 @@ export function evaluateDelistedCoverage(window: { from: string; to: string }, s
   }
   const required = listingsInWindow(state.catalog.listings, window.from, window.to);
   counts.requiredListings = required.length;
+  const integrity = state.integrity ?? [];
+  for (const r of integrity) reasons.add(r);
+  if (state.catalog.listings.length === 0 || required.length === 0) {
+    reasons.add("catalog-empty");
+    return report("PARTIAL", 0);
+  }
   let total = 1; // the sealed catalog itself
   let covered = 1;
   for (const l of required) {
@@ -146,6 +170,8 @@ export function evaluateDelistedCoverage(window: { from: string; to: string }, s
     if (!d) reasons.add("daily-missing");
     else if (!d.sealed) reasons.add("daily-unsealed");
     else if (d.gaps !== 0) reasons.add("daily-gaps");
+    else if (!(d.barCount > 0)) reasons.add("daily-empty");
+    else if (d.sessionDates.length === 0) reasons.add("daily-no-sessions");
     else if (!(d.fetchFrom <= need.from && d.fetchTo >= need.to)) reasons.add("daily-span-short");
     else covered += 1;
     const a = state.actions.get(l.listingId);
@@ -191,28 +217,136 @@ export function evaluateDelistedCoverage(window: { from: string; to: string }, s
   }
   const ratio = total === 0 ? 0 : covered / total;
   if (covered === total && reasons.size === 0) return report("VERIFIED_WINDOW", 1);
-  // only the catalog itself covered -> nothing of the window is covered
+  // an integrity defect is PARTIAL by definition (the catalog is sealed); only the catalog itself covered -> MISSING
+  if (integrity.length) return report("PARTIAL", ratio);
   if (covered <= 1 && total > 1) return report("MISSING", ratio);
   return report("PARTIAL", ratio);
 }
 
-/** Reads the coverage state from R2 (GET / LIST only; verifies every manifest checksum). */
+/** Reads the coverage state from R2 (GET / LIST only; verifies every manifest checksum and that each manifest matches its key). */
 export async function loadDelistedCoverageState(reader: ReplyDustStore, window: { from: string; to: string }, tenMinRanges: ReadonlyArray<{ calendarFrom: string; calendarTo: string }>): Promise<DelistedCoverageState> {
   const catalog = await readDelistedManifest<CatalogManifest>(reader, catalogManifestKey(), CATALOG_MANIFEST_SCHEMA);
-  const daily = new Map<string, { sealed: boolean; gaps: number; fetchFrom: string; fetchTo: string; sessionDates: readonly string[] }>();
+  const daily = new Map<string, DailyState>();
   const actions = new Map<string, { sealed: boolean; gaps: number }>();
   const tenmin: Array<{ calendarFrom: string; calendarTo: string; sealed: boolean; gaps: number; securityIds: ReadonlySet<string> }> = [];
+  const integrity = new Set<string>();
   if (!catalog) return { daily, actions, tenmin };
+  const seen = new Set<string>();
+  for (const l of catalog.listings) {
+    if (l.listingId !== listingIdOf(l.securityId, l.symbol, l.delistedUtc)) integrity.add("catalog-listing-id-mismatch");
+    if (seen.has(l.listingId)) integrity.add("catalog-listing-duplicate");
+    seen.add(l.listingId);
+  }
   for (const l of listingsInWindow(catalog.listings, window.from, window.to)) {
     const d = await readDelistedManifest<DailyManifest>(reader, dailyManifestKey(l.listingId), DAILY_MANIFEST_SCHEMA);
-    if (d) daily.set(l.listingId, { sealed: true, gaps: d.gaps, fetchFrom: d.fetchFrom, fetchTo: d.fetchTo, sessionDates: d.sessionDates });
+    if (d && d.listingId !== l.listingId) integrity.add("daily-listing-id-mismatch");
+    else if (d && d.securityId !== l.securityId) integrity.add("daily-security-id-mismatch");
+    else if (d) daily.set(l.listingId, { sealed: true, gaps: d.gaps, fetchFrom: d.fetchFrom, fetchTo: d.fetchTo, sessionDates: d.sessionDates, barCount: d.barCount });
     const a = await readDelistedManifest<ActionsManifest>(reader, actionsManifestKey(l.listingId), ACTIONS_MANIFEST_SCHEMA);
-    if (a) actions.set(l.listingId, { sealed: true, gaps: a.gaps });
+    if (a && a.listingId !== l.listingId) integrity.add("actions-listing-id-mismatch");
+    else if (a && a.securityId !== l.securityId) integrity.add("actions-security-id-mismatch");
+    else if (a) actions.set(l.listingId, { sealed: true, gaps: a.gaps });
   }
   const store = delistedTenMinStore(reader, tenMinRanges);
   for (const r of tenMinRanges) {
     const m = await readTenMinRangeManifest(store, r.calendarFrom, r.calendarTo, { allowEmpty: true });
     if (m) tenmin.push({ calendarFrom: r.calendarFrom, calendarTo: r.calendarTo, sealed: true, gaps: m.gaps.length, securityIds: new Set(m.securities.map((s) => s.securityId)) });
   }
-  return { catalog: { sealed: true, listings: catalog.listings }, daily, actions, tenmin };
+  return { catalog: { sealed: true, listings: catalog.listings }, daily, actions, tenmin, ...(integrity.size ? { integrity: [...integrity].sort() } : {}) };
+}
+
+const resultsOf = (body: Uint8Array): Array<Record<string, unknown>> => {
+  const r = JSON.parse(new TextDecoder().decode(body)) as { results?: unknown };
+  return Array.isArray(r.results) ? r.results.filter((x): x is Record<string, unknown> => !!x && typeof x === "object") : [];
+};
+
+/** Verifies each referenced Reply Dust page: right key, present, decodes, sha256 equals the recorded one. Returns exact reason codes. */
+async function checkPages(reader: ReplyDustStore, refs: readonly DelistedPageRef[], kind: string, keyFor: (page: number) => string, bad: Set<string>): Promise<Uint8Array[]> {
+  const bodies: Uint8Array[] = [];
+  if (refs.length === 0) bad.add(`${kind}-page-missing`);
+  for (const [i, ref] of refs.entries()) {
+    if (ref.page !== i + 1 || ref.key !== keyFor(i + 1)) {
+      bad.add(`${kind}-page-key-mismatch`);
+      continue;
+    }
+    let got: Awaited<ReturnType<typeof readDelistedPage>>;
+    try {
+      got = await readDelistedPage(reader, ref.key, ref.page);
+    } catch {
+      bad.add(`${kind}-page-sha-mismatch`);
+      continue;
+    }
+    if (!got) bad.add(`${kind}-page-missing`);
+    else if (got.ref.sha256 !== ref.sha256 || got.body.length !== ref.bytes) bad.add(`${kind}-page-sha-mismatch`);
+    else bodies.push(got.body);
+  }
+  return bodies;
+}
+
+/**
+ * Read-only verification pass (GET / HEAD only): every page referenced by the catalog, each required listing's daily and corporate
+ * action manifests and every sealed 10-minute range manifest exists and matches its recorded sha256; recorded bar counts / sessions
+ * match the stored daily pages. Returns reason codes (empty = verified).
+ */
+export async function verifyDelistedPages(reader: ReplyDustStore, window: { from: string; to: string }, tenMinRanges: ReadonlyArray<{ calendarFrom: string; calendarTo: string }>): Promise<string[]> {
+  const bad = new Set<string>();
+  const catalog = await readDelistedManifest<CatalogManifest>(reader, catalogManifestKey(), CATALOG_MANIFEST_SCHEMA);
+  if (!catalog) return ["catalog-missing"];
+  await checkPages(reader, catalog.pages, "catalog", catalogPageKey, bad);
+  for (const l of listingsInWindow(catalog.listings, window.from, window.to)) {
+    const d = await readDelistedManifest<DailyManifest>(reader, dailyManifestKey(l.listingId), DAILY_MANIFEST_SCHEMA);
+    if (d) {
+      const bodies = await checkPages(reader, d.pages, "daily", (p) => dailyPageKey(l.listingId, p), bad);
+      if (bodies.length === d.pages.length) {
+        const dates = new Set<string>();
+        let bars = 0;
+        for (const b of bodies)
+          for (const r of resultsOf(b)) {
+            bars += 1;
+            if (typeof r.t === "number") dates.add(easternSessionDate(r.t));
+          }
+        const sessions = [...dates].filter((x) => x >= d.fetchFrom && x <= d.fetchTo).sort();
+        if (bars !== d.barCount) bad.add("daily-barcount-mismatch");
+        if (sessions.join(",") !== [...d.sessionDates].join(",")) bad.add("daily-sessions-mismatch");
+      }
+    }
+    const a = await readDelistedManifest<ActionsManifest>(reader, actionsManifestKey(l.listingId), ACTIONS_MANIFEST_SCHEMA);
+    if (a) {
+      for (const kind of ["splits", "dividends"] as const) {
+        const bodies = await checkPages(reader, a[kind].pages, "actions", (p) => actionPageKey(l.listingId, kind, p), bad);
+        if (bodies.length === a[kind].pages.length && bodies.reduce((n, b) => n + resultsOf(b).length, 0) !== a[kind].count) bad.add("actions-count-mismatch");
+      }
+    }
+  }
+  const store = delistedTenMinStore(reader, tenMinRanges);
+  for (const r of tenMinRanges) {
+    const m = await readTenMinRangeManifest(store, r.calendarFrom, r.calendarTo, { allowEmpty: true });
+    if (!m) continue;
+    for (const sec of m.securities)
+      for (const f of sec.fetches)
+        for (const file of f.files) {
+          const bytes = await store.get(`${tenMinRangePrefix(m.rangeFrom, m.rangeTo)}/${file.relativePath}`);
+          if (!bytes) {
+            bad.add("tenmin-page-missing");
+            continue;
+          }
+          try {
+            // compact-hydrated entries may omit fileSha256 / replySha256 (""): verify whatever is recorded, and always decode the file
+            const reply = decodeReplyDust(bytes);
+            if ((file.fileSha256 && sha256Hex(bytes) !== file.fileSha256) || (file.replySha256 && sha256Hex(reply) !== file.replySha256)) bad.add("tenmin-page-sha-mismatch");
+          } catch {
+            bad.add("tenmin-page-sha-mismatch");
+          }
+        }
+  }
+  return [...bad].sort();
+}
+
+/** Evaluator + the page verification pass: VERIFIED_WINDOW is only granted after every referenced page verified. */
+export async function evaluateDelistedCoverageVerified(reader: ReplyDustStore, window: { from: string; to: string }, state: DelistedCoverageState, tenMinRanges: ReadonlyArray<{ calendarFrom: string; calendarTo: string }>): Promise<DelistedCoverageReport> {
+  const r = evaluateDelistedCoverage(window, state, tenMinRanges);
+  if (r.status !== "VERIFIED_WINDOW") return r;
+  const bad = await verifyDelistedPages(reader, window, tenMinRanges);
+  if (!bad.length) return r;
+  return evaluateDelistedCoverage(window, { ...state, integrity: [...(state.integrity ?? []), ...bad] }, tenMinRanges);
 }

@@ -28,7 +28,7 @@ const A = L(1, undefined, "2025-02-10"); // trades only in range 1
 const B = L(2, "2025-03-03", "2025-06-30"); // trades only in range 2
 const OLD = L(3, undefined, "2024-12-20"); // not required (delisted before the window)
 
-type Daily = { sealed: boolean; gaps: number; fetchFrom: string; fetchTo: string; sessionDates: string[] };
+type Daily = { sealed: boolean; gaps: number; fetchFrom: string; fetchTo: string; sessionDates: string[]; barCount: number };
 type Ten = { calendarFrom: string; calendarTo: string; sealed: boolean; gaps: number; securityIds: Set<string> };
 interface Parts {
   daily: Map<string, Daily>;
@@ -38,8 +38,8 @@ interface Parts {
 function full(): { state: DelistedCoverageState; m: Parts } {
   const m: Parts = {
     daily: new Map([
-      [A.listingId, { sealed: true, gaps: 0, fetchFrom: "2024-11-15", fetchTo: "2025-02-10", sessionDates: ["2024-12-31", "2025-01-02", "2025-02-10"] }],
-      [B.listingId, { sealed: true, gaps: 0, fetchFrom: "2025-03-03", fetchTo: "2025-04-30", sessionDates: ["2025-03-03", "2025-04-30"] }],
+      [A.listingId, { sealed: true, gaps: 0, fetchFrom: "2024-11-15", fetchTo: "2025-02-10", sessionDates: ["2024-12-31", "2025-01-02", "2025-02-10"], barCount: 3 }],
+      [B.listingId, { sealed: true, gaps: 0, fetchFrom: "2025-03-03", fetchTo: "2025-04-30", sessionDates: ["2025-03-03", "2025-04-30"], barCount: 2 }],
     ]),
     actions: new Map([
       [A.listingId, { sealed: true, gaps: 0 }],

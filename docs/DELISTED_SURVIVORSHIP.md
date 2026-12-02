@@ -58,6 +58,16 @@ pauses while any `scanner.yml` (non-idle), `intraday-holdout-top500-pull.yml` or
 Dust / endpoint refusals abort; five consecutive network / 5xx stop (`MASSIVE_OUTAGE`); anything else (e.g. a 404) is a counted gap
 that is retried by the next dispatch. A real pull runs only on GitHub Actions. Logs: counts, PASS/FAIL, error classes only.
 
+Hardening (R1-R5):
+
+- R1: a catalog with 0 listings or 0 required listings is never sealed (the raw pages are kept, no manifest is written): the pull
+  aborts with `CATALOG_EMPTY` (fatal on a real run). A sealed empty catalog already in R2 is refused the same way.
+- R3: any request URL or provider `next_url` with a duplicated query key (e.g. `adjusted=false&adjusted=true`, or a doubled `apiKey`)
+  is refused (`duplicate-query-key`) before any request.
+- R4: every Massive `fetch` and the GitHub active-run `fetch` pass `redirect: "error"`; a redirect is never followed.
+- R5: the active-run reply must contain a `workflow_runs` array; `{}`, `null`, a bare array or any other shape fails closed with
+  `ACTIVE_RUN_CHECK_FAILED:bad-response` (the pull stops before any request).
+
 ## PIT merger (`pit-merger.ts`)
 
 As of session D a security is listed when a listing has `listedFrom <= D` and `delistedAt >= D` (active names: no delisting date).
@@ -68,6 +78,15 @@ date) is D: accounting for the simulator, never a ranking input. `settleTerminal
 minus a haircut (default 3000 bps = 30%, the conventional performance-delisting return; 0 needs an explicit ack; a missing price is
 a total loss), so a delisted name never silently vanishes at 0% loss.
 
+R6 hardening: the merger refuses any session date `>= 2026-08-27` (`holdout-session`; there is no unlock flag, a later change must
+add one explicitly). With the optional `held` input it also returns `heldTerminalIds` (held names terminal on D, flagged even when
+they dropped out of the top-n that day), `heldOverdueIds` (held names whose terminal session is before D and were never settled and
+are not listed on D) and `heldVanishedIds` (the overdue ones with no bar on or after the terminal session). The simulator settles
+`heldTerminalIds` + `heldOverdueIds` with `settleTerminalPositions`, passing `heldVanishedIds` as `vanishedIds`: a vanished name is
+booked at `lastTradedPrice * vanishedRecoveryBps / 10000`, default `DEFAULT_VANISHED_RECOVERY_BPS = 0` = an explicit total loss
+(configurable, 0..10000), counted in `vanished`; a name that did trade through its terminal session gets the normal haircut. The
+merger is still not wired into `md-simulator`.
+
 ## Coverage (`coverage.ts`)
 
 `evaluateDelistedCoverage([from, to], state, ranges)` (state from `loadDelistedCoverageState`, GET / LIST only, checksums verified):
@@ -75,8 +94,17 @@ a total loss), so a delisted name never silently vanishes at 0% loss.
 | status | when |
 | --- | --- |
 | `MISSING` | no sealed catalog, or 0% of the window's required units covered |
-| `PARTIAL` | any listing without sealed daily bars covering its in-window span or sealed corporate actions, any required range absent / unsealed / `gaps > 0`, or a listing that traded in a range but is absent from its manifest |
+| `PARTIAL` | a sealed catalog with 0 listings or 0 required listings (`catalog-empty`), any listing without sealed daily bars covering its in-window span or sealed corporate actions, any required range absent / unsealed / `gaps > 0`, or a listing that traded in a range but is absent from its manifest |
 | `VERIFIED_WINDOW` | 100%: all of the above sealed with `gaps === 0` (a range in which no required listing traded is vacuously covered) |
+
+R2 hardening: a daily manifest with 0 bars (`daily-empty`) or no session dates (`daily-no-sessions`) never verifies a window. (A listing
+that genuinely has no bars in its span is therefore a permanent honest PARTIAL, never a silent pass.) Each daily / actions / catalog
+manifest's `listingId` / `securityId` must match its R2 key (`*-listing-id-mismatch`, `*-security-id-mismatch`,
+`catalog-listing-id-mismatch`, `catalog-listing-duplicate`) and fails closed to PARTIAL. Before granting `VERIFIED_WINDOW`,
+`evaluateDelistedCoverageVerified` runs a read-only (GET / HEAD) pass over every referenced catalog / daily / actions page and every
+10-minute range file: it must exist and match its recorded sha256 (`catalog|daily|actions-page-missing`, `-page-sha-mismatch`,
+`-page-key-mismatch`, `daily-barcount-mismatch`, `daily-sessions-mismatch`, `actions-count-mismatch`, `tenmin-page-missing`,
+`tenmin-page-sha-mismatch`); any defect gives `PARTIAL` with those exact reason codes.
 
 Every report: `proven: false`, `survivorshipDisclosure: true`, aggregate-only counts and reason codes. The existing
 `delistedCoverage: "MISSING"` stamps in caches, reports and ledgers are unchanged by this change.
