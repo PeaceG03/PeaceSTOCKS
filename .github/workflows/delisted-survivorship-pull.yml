@@ -11,6 +11,9 @@ name: Delisted survivorship pull (manual, dry run by default)
 # plan_lookback_years: the Massive plan's history ("2" = Basic, default; "5" = Starter). Listings / ranges before the plan floor
 # (today - years + 2 days) are not requested and stay honestly PARTIAL. A 403 is classified (credential = abort; plan window /
 # per-ticker = gap; 10 consecutive plan-window 403s stop the run with exit 1).
+# window_from / window_to: an optional scoped slice of the dev window (default the whole dev window 2024-11-25..2025-12-31). Strict
+# YYYY-MM-DD with 2024-11-25 <= from <= to <= 2025-12-31 (refused before any request or write otherwise); daily warmup from - 45 d;
+# only the 10-minute ranges inside the slice are sealed; coverage is evaluated and logged for exactly that slice.
 # No schedule, no chain, no dispatch, no alerts, no ledger, aggregate-only logs (no tickers, security ids, prices or URLs).
 on:
   workflow_dispatch:
@@ -28,6 +31,16 @@ on:
         options:
           - "2"
           - "5"
+      window_from:
+        description: "Scoped window start (YYYY-MM-DD, >= 2024-11-25). Default: the whole dev window."
+        required: false
+        default: "2024-11-25"
+        type: string
+      window_to:
+        description: "Scoped window end (YYYY-MM-DD, <= 2025-12-31). Default: the whole dev window."
+        required: false
+        default: "2025-12-31"
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -80,6 +93,8 @@ jobs:
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           DELISTED_PLAN_LOOKBACK_YEARS: ${{ inputs.plan_lookback_years }}
+          WINDOW_FROM: ${{ inputs.window_from }}
+          WINDOW_TO: ${{ inputs.window_to }}
           MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
           PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
           PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}

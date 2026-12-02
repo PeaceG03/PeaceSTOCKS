@@ -78,7 +78,42 @@ export const DELISTED_OUTAGE_STREAK = 5;
 export const DELISTED_PULL_WINDOW = Object.freeze({ from: INTRADAY_DEV_FROM, to: INTRADAY_DEV_TO });
 const shiftDays = (s: string, n: number): string => new Date(Date.parse(`${s}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
 export const DELISTED_DAILY_FROM = shiftDays(DELISTED_PULL_WINDOW.from, -DAILY_LOOKBACK_DAYS);
-export const delistedTenMinRanges = (): Array<{ calendarFrom: string; calendarTo: string }> => intradayRangesForWindow(DELISTED_PULL_WINDOW);
+/** The dev window's two-month 10-minute ranges that overlap `window` (default: the whole dev window, 7 ranges). */
+export const delistedTenMinRanges = (window: { from: string; to: string } = DELISTED_PULL_WINDOW): Array<{ calendarFrom: string; calendarTo: string }> =>
+  intradayRangesForWindow(DELISTED_PULL_WINDOW).filter((r) => r.calendarFrom <= window.to && r.calendarTo >= window.from);
+
+/** Strict real calendar date `YYYY-MM-DD` (no whitespace, no other characters, the day exists). */
+export function isStrictCalendarDate(v: unknown): v is string {
+  if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(v)) return false;
+  const t = Date.parse(`${v}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === v;
+}
+
+/**
+ * Scoped pull / coverage window (workflow `window_from` / `window_to`, env WINDOW_FROM / WINDOW_TO, CLI --window-from / --window-to).
+ * Unset / blank -> the full dev window. Otherwise strict calendar dates with 2024-11-25 <= from <= to <= 2025-12-31 (never a date
+ * outside the dev window, so never the sealed holdout >= 2026-08-27). Fail closed: throws before any request or write.
+ */
+export function parseDelistedWindow(fromInput?: string, toInput?: string): { from: string; to: string } {
+  const from = fromInput === undefined || fromInput === "" ? DELISTED_PULL_WINDOW.from : fromInput;
+  const to = toInput === undefined || toInput === "" ? DELISTED_PULL_WINDOW.to : toInput;
+  if (!isStrictCalendarDate(from)) return fail("window-from-invalid");
+  if (!isStrictCalendarDate(to)) return fail("window-to-invalid");
+  if (from < DELISTED_PULL_WINDOW.from) return fail("window-from-before-dev-window");
+  if (to > DELISTED_PULL_WINDOW.to) return fail("window-to-after-dev-window");
+  if (from > to) return fail("window-from-after-to");
+  return Object.freeze({ from, to });
+}
+
+/** Daily warmup start of a window: window.from - 45 days. */
+export const delistedDailyFrom = (window: { from: string }): string => shiftDays(window.from, -DAILY_LOOKBACK_DAYS);
+
+/** A 10-minute range may be sealed by a scoped run only when its whole dev-window span lies inside the scoped window. */
+export function delistedRangeInsideWindow(r: { calendarFrom: string; calendarTo: string }, window: { from: string; to: string }): boolean {
+  const lo = r.calendarFrom > DELISTED_PULL_WINDOW.from ? r.calendarFrom : DELISTED_PULL_WINDOW.from;
+  const hi = r.calendarTo < DELISTED_PULL_WINDOW.to ? r.calendarTo : DELISTED_PULL_WINDOW.to;
+  return window.from <= lo && hi <= window.to;
+}
 /** Workflows whose active runs share the Massive key: the pull pauses while any of them is queued / running. */
 export const DELISTED_PAUSE_WORKFLOWS = ["scanner.yml", "intraday-holdout-top500-pull.yml", "bars-only-catchup.yml"] as const;
 export const ACTIVE_RUN_CHECK_FAILED = "ACTIVE_RUN_CHECK_FAILED";
@@ -237,12 +272,16 @@ export interface DelistedDailyPlanItem {
   outsidePlanWindow: boolean;
 }
 
-/** Required listings and their daily fetch spans (development window only), clamped to the Massive plan floor when given. */
-export function planDelistedDaily(listings: readonly DelistedListing[], planFloor?: string): DelistedDailyPlanItem[] {
-  const w = DELISTED_PULL_WINDOW;
+/**
+ * Required listings of `window` (delisted on/after window.from, listed on/before window.to; default the whole dev window) and their
+ * daily fetch spans [max(listDate, window.from - 45 d), min(delistedAt, window.to)], clamped to the Massive plan floor when given.
+ */
+export function planDelistedDaily(listings: readonly DelistedListing[], planFloor?: string, window: { from: string; to: string } = DELISTED_PULL_WINDOW): DelistedDailyPlanItem[] {
+  const w = window;
+  const dailyFrom = delistedDailyFrom(w);
   const out: DelistedDailyPlanItem[] = [];
   for (const l of listingsInWindow(listings, w.from, w.to)) {
-    const idealFrom = l.listDate && l.listDate > DELISTED_DAILY_FROM ? l.listDate : DELISTED_DAILY_FROM;
+    const idealFrom = l.listDate && l.listDate > dailyFrom ? l.listDate : dailyFrom;
     const fetchTo = l.delistedAt < w.to ? l.delistedAt : w.to;
     if (idealFrom > fetchTo) continue;
     assertIntradayDevDate(idealFrom, "delisted-daily-from");
@@ -345,6 +384,8 @@ export interface DelistedPullDeps {
   out?: (k: string, v: string | number) => void;
   /** Massive plan history in years (2 = Basic, default; 5 = Starter). */
   planLookbackYears?: DelistedPlanLookbackYears;
+  /** Scoped window inside the dev window (validated by parseDelistedWindow; default the whole dev window). */
+  window?: { from: string; to: string };
 }
 
 export type DelistedPullResult = "complete" | "budget" | "stopped" | "dry" | "fatal";
@@ -355,14 +396,18 @@ export interface DelistedPullReport {
   requests: number;
   puts: number;
   catalog: { sealed: boolean; alreadySealed: boolean; pages: number; listings: number };
-  daily: { required: number; alreadySealed: number; sealed: number; gaps: number; pending: number; planWindowGaps: number; notAuthorizedGaps: number; outsidePlanWindow: number; clampedFromPlanFloor: number };
+  window: { from: string; to: string; dailyFrom: string };
+  daily: { required: number; alreadySealed: number; storedSpanShort: number; sealed: number; gaps: number; pending: number; planWindowGaps: number; notAuthorizedGaps: number; outsidePlanWindow: number; clampedFromPlanFloor: number };
   actions: { required: number; alreadySealed: number; sealed: number; gaps: number; pending: number; planWindowGaps: number; notAuthorizedGaps: number };
-  tenmin: { ranges: number; alreadySealed: number; sealed: number; gaps: number; planned: number; blocked: boolean; beforePlanFloor: number; planWindowGaps: number; notAuthorizedGaps: number };
+  tenmin: { ranges: number; alreadySealed: number; sealed: number; gaps: number; planned: number; blocked: boolean; beforePlanFloor: number; partialOverlap: number; planWindowGaps: number; notAuthorizedGaps: number };
   plan: { lookbackYears: DelistedPlanLookbackYears; floor: string; verifiedFrom?: string };
   coverage: DelistedCoverageReport;
 }
 
 export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedPullReport> {
+  // validate the scoped window first: fail closed before any request, write or zstd check
+  const window = parseDelistedWindow(deps.window?.from, deps.window?.to);
+  const dailyFrom = delistedDailyFrom(window);
   const log = deps.log ?? ((s: string) => console.log(`${new Date().toISOString()} ${s}`));
   const out = deps.out ?? (() => {});
   const clock = deps.clock ?? Date.now;
@@ -374,14 +419,15 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
   if (!dry) assertPinnedZstdForWriting(deps.zstdVersionProbe);
   let puts = 0;
   const store = delistedWriteGuard(deps.r2, { dry, onPut: () => void (puts += 1) });
-  const ranges = delistedTenMinRanges();
+  const ranges = delistedTenMinRanges(window);
   const lookbackYears = deps.planLookbackYears ?? DELISTED_DEFAULT_PLAN_LOOKBACK_YEARS;
   const planFloor = delistedPlanFloor(now().slice(0, 10), lookbackYears);
   const rep: Omit<DelistedPullReport, "coverage" | "result" | "requests" | "puts"> = {
+    window: { from: window.from, to: window.to, dailyFrom },
     catalog: { sealed: false, alreadySealed: false, pages: 0, listings: 0 },
-    daily: { required: 0, alreadySealed: 0, sealed: 0, gaps: 0, pending: 0, planWindowGaps: 0, notAuthorizedGaps: 0, outsidePlanWindow: 0, clampedFromPlanFloor: 0 },
+    daily: { required: 0, alreadySealed: 0, storedSpanShort: 0, sealed: 0, gaps: 0, pending: 0, planWindowGaps: 0, notAuthorizedGaps: 0, outsidePlanWindow: 0, clampedFromPlanFloor: 0 },
     actions: { required: 0, alreadySealed: 0, sealed: 0, gaps: 0, pending: 0, planWindowGaps: 0, notAuthorizedGaps: 0 },
-    tenmin: { ranges: ranges.length, alreadySealed: 0, sealed: 0, gaps: 0, planned: 0, blocked: false, beforePlanFloor: 0, planWindowGaps: 0, notAuthorizedGaps: 0 },
+    tenmin: { ranges: ranges.length, alreadySealed: 0, sealed: 0, gaps: 0, planned: 0, blocked: false, beforePlanFloor: 0, partialOverlap: 0, planWindowGaps: 0, notAuthorizedGaps: 0 },
     plan: { lookbackYears, floor: planFloor },
   };
   let stopReason: string | undefined;
@@ -410,21 +456,22 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
 
   const finish = async (): Promise<DelistedPullReport> => {
     deps.client.beforeRequest = undefined;
-    const state = await loadDelistedCoverageState(store, DELISTED_PULL_WINDOW, ranges, { planFloor, index: await delistedManifestIndex(store) });
-    const coverage = await evaluateDelistedCoverageVerified(store, DELISTED_PULL_WINDOW, state, ranges);
+    const state = await loadDelistedCoverageState(store, window, ranges, { planFloor, index: await delistedManifestIndex(store) });
+    const coverage = await evaluateDelistedCoverageVerified(store, window, state, ranges);
     // honest in-plan view: never replaces the window's status; verifiedFrom is set only when [verifiableFrom, to] fully verifies
     let inPlan: DelistedCoverageReport | undefined;
-    const verifiableFrom = coverage.status !== "VERIFIED_WINDOW" && state.catalog && planFloor > DELISTED_DAILY_FROM ? delistedVerifiableFrom(planFloor, ranges) : undefined;
-    if (verifiableFrom && verifiableFrom <= DELISTED_PULL_WINDOW.to) {
-      inPlan = await evaluateDelistedCoverageVerified(store, { from: verifiableFrom, to: DELISTED_PULL_WINDOW.to }, state, ranges);
+    const verifiableFrom = coverage.status !== "VERIFIED_WINDOW" && state.catalog && planFloor > dailyFrom ? delistedVerifiableFrom(planFloor, ranges) : undefined;
+    if (verifiableFrom && verifiableFrom > window.from && verifiableFrom <= window.to) {
+      inPlan = await evaluateDelistedCoverageVerified(store, { from: verifiableFrom, to: window.to }, state, ranges);
       if (inPlan.status === "VERIFIED_WINDOW") rep.plan.verifiedFrom = verifiableFrom;
     }
     const result: DelistedPullResult = dry ? "dry" : fatal ? "fatal" : stopReason === "BUDGET" ? "budget" : stopReason ? "stopped" : "complete";
     log(`catalog: sealed=${rep.catalog.sealed} alreadySealed=${rep.catalog.alreadySealed} pages=${rep.catalog.pages} listings=${rep.catalog.listings}`);
+    log(`window: ${window.from}..${window.to} dailyFrom=${dailyFrom} tenminRanges=${ranges.length}${window.from === DELISTED_PULL_WINDOW.from && window.to === DELISTED_PULL_WINDOW.to ? " (full dev window)" : " (scoped slice of the dev window, never the full window)"}`);
     log(`plan: lookbackYears=${lookbackYears} floor=${planFloor}`);
-    log(`daily: required=${rep.daily.required} alreadySealed=${rep.daily.alreadySealed} sealed=${rep.daily.sealed} gaps=${rep.daily.gaps} pending=${rep.daily.pending} planWindowGaps=${rep.daily.planWindowGaps} notAuthorizedGaps=${rep.daily.notAuthorizedGaps} outsidePlanWindow=${rep.daily.outsidePlanWindow} clampedFromPlanFloor=${rep.daily.clampedFromPlanFloor}`);
+    log(`daily: required=${rep.daily.required} alreadySealed=${rep.daily.alreadySealed} storedSpanShort=${rep.daily.storedSpanShort} sealed=${rep.daily.sealed} gaps=${rep.daily.gaps} pending=${rep.daily.pending} planWindowGaps=${rep.daily.planWindowGaps} notAuthorizedGaps=${rep.daily.notAuthorizedGaps} outsidePlanWindow=${rep.daily.outsidePlanWindow} clampedFromPlanFloor=${rep.daily.clampedFromPlanFloor}`);
     log(`actions: required=${rep.actions.required} alreadySealed=${rep.actions.alreadySealed} sealed=${rep.actions.sealed} gaps=${rep.actions.gaps} pending=${rep.actions.pending} planWindowGaps=${rep.actions.planWindowGaps} notAuthorizedGaps=${rep.actions.notAuthorizedGaps}`);
-    log(`tenmin: ranges=${rep.tenmin.ranges} alreadySealed=${rep.tenmin.alreadySealed} sealed=${rep.tenmin.sealed} gaps=${rep.tenmin.gaps} planned=${rep.tenmin.planned} blocked=${rep.tenmin.blocked} beforePlanFloor=${rep.tenmin.beforePlanFloor} planWindowGaps=${rep.tenmin.planWindowGaps} notAuthorizedGaps=${rep.tenmin.notAuthorizedGaps}`);
+    log(`tenmin: ranges=${rep.tenmin.ranges} alreadySealed=${rep.tenmin.alreadySealed} sealed=${rep.tenmin.sealed} gaps=${rep.tenmin.gaps} planned=${rep.tenmin.planned} blocked=${rep.tenmin.blocked} beforePlanFloor=${rep.tenmin.beforePlanFloor} partialOverlap=${rep.tenmin.partialOverlap} planWindowGaps=${rep.tenmin.planWindowGaps} notAuthorizedGaps=${rep.tenmin.notAuthorizedGaps}`);
     log(`coverage ${coverage.window.from}..${coverage.window.to}: delistedCoverage=${coverage.status} ratio=${coverage.coverageRatio.toFixed(4)} proven=false reasons=${coverage.reasons.join(",") || "none"}`);
     if (inPlan) log(`coverage in-plan ${inPlan.window.from}..${inPlan.window.to}: delistedCoverage=${inPlan.status} ratio=${inPlan.coverageRatio.toFixed(4)} proven=false reasons=${inPlan.reasons.join(",") || "none"}`);
     log(`verifiedFrom=${rep.plan.verifiedFrom ?? "none"}`);
@@ -433,6 +480,7 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
     out("requests", deps.client.requests);
     out("puts", puts);
     out("delisted_coverage", coverage.status);
+    out("coverage_window", `${window.from}..${window.to}`);
     out("verified_from", rep.plan.verifiedFrom ?? "none");
     return { result, ...(stopReason ? { stopReason } : {}), requests: deps.client.requests, puts, ...rep, coverage };
   };
@@ -507,7 +555,7 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
   }
 
   // 2. daily + 3. actions
-  const plan = planDelistedDaily(catalog.listings, planFloor);
+  const plan = planDelistedDaily(catalog.listings, planFloor, window);
   rep.daily.required = plan.length;
   rep.actions.required = plan.length;
   // one index of the existing manifests (two prefix LISTs): GET only what exists, never one 404 GET per listing
@@ -557,8 +605,15 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
     const mKey = dailyManifestKey(listing.listingId);
     const existing = index.daily.has(mKey) ? await readDelistedManifest<DailyManifest>(store, mKey, DAILY_MANIFEST_SCHEMA) : undefined;
     if (existing) {
-      rep.daily.alreadySealed += 1;
-      sealedDaily.push({ listing, daily: existing });
+      // a manifest sealed by an earlier (e.g. broader) run is reused only when its stored span covers this window's span
+      const storedFrom = existing.requestedFrom ?? existing.fetchFrom;
+      if (storedFrom <= fetchFrom && existing.fetchTo >= fetchTo) {
+        rep.daily.alreadySealed += 1;
+        sealedDaily.push({ listing, daily: existing });
+      } else {
+        // immutable and too short for this window: never extended, never used to plan a range (blocks the 10-minute phase)
+        rep.daily.storedSpanShort += 1;
+      }
       continue;
     }
     if (item.outsidePlanWindow) {
@@ -689,6 +744,11 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
       rep.tenmin.gaps += m.gaps.length;
       continue;
     }
+    if (!delistedRangeInsideWindow(r, window)) {
+      // only part of this range is inside the scoped window: its member set is not fully planned here, so never seal it
+      rep.tenmin.partialOverlap += 1;
+      continue;
+    }
     if (r.calendarFrom < planFloor) {
       // the plan cannot supply the whole range: never freeze an incomplete range manifest (stays PARTIAL, re-openable on upgrade)
       rep.tenmin.beforePlanFloor += 1;
@@ -714,7 +774,7 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
         delistedCoverage: TENMIN_DELISTED_COVERAGE_MISSING,
         shouldYield: gate,
         fetchPages: async (sec, from, to) => {
-          if (to >= "2026-08-27" || from < DELISTED_DAILY_FROM) return fail("tenmin-request-outside-window");
+          if (to >= "2026-08-27" || to > DELISTED_PULL_WINDOW.to || from < DELISTED_DAILY_FROM) return fail("tenmin-request-outside-window");
           try {
             return await deps.client.getTenMinuteRangeReplies(sec, from, to);
           } catch (e) {
@@ -767,11 +827,24 @@ export async function runDelistedPull(deps: DelistedPullDeps): Promise<DelistedP
 
 async function main(): Promise<number> {
   const mode = process.argv[2] ?? "";
-  if (process.argv.length > 3 || (mode !== "run" && mode !== "dry-run")) {
-    console.log("usage: pull.ts run|dry-run");
+  const flags = new Map<string, string>();
+  const rest = process.argv.slice(3);
+  for (let i = 0; i < rest.length; i += 1) {
+    const m = /^--(window-from|window-to)(?:=(.*))?$/u.exec(rest[i]!);
+    const v = m ? (m[2] ?? rest[(i += 1)]) : undefined;
+    if (!m || v === undefined || flags.has(m[1]!)) {
+      console.log("usage: pull.ts run|dry-run [--window-from YYYY-MM-DD] [--window-to YYYY-MM-DD]");
+      return 64;
+    }
+    flags.set(m[1]!, v);
+  }
+  if (mode !== "run" && mode !== "dry-run") {
+    console.log("usage: pull.ts run|dry-run [--window-from YYYY-MM-DD] [--window-to YYYY-MM-DD]");
     return 64;
   }
   const env = process.env;
+  // CLI flags win over WINDOW_FROM / WINDOW_TO; validated before anything else (fail closed)
+  const window = parseDelistedWindow(flags.get("window-from") ?? env.WINDOW_FROM, flags.get("window-to") ?? env.WINDOW_TO);
   const dry = mode === "dry-run";
   // a real pull only on GitHub Actions (scanner-data environment): never a local live Massive run by accident
   if (!dry && env.GITHUB_ACTIONS !== "true") {
@@ -792,6 +865,7 @@ async function main(): Promise<number> {
     dry,
     budgetMs: parseDelistedBudgetMs(env.DELISTED_BUDGET_MS),
     planLookbackYears: parseDelistedPlanLookbackYears(env.DELISTED_PLAN_LOOKBACK_YEARS),
+    window,
     ...(dry ? {} : { activeRunCheck: createDelistedActiveRunCheck({ env }) }),
     out,
   });
