@@ -109,7 +109,7 @@ floors, aggregate-only lines, append-only vs main; `--require-committed` dates p
 
 `autoresearch-intraday.yml` is `workflow_dispatch` only, runs only on `main`, `contents: read`,
 `environment: site`, concurrency `autoresearch-intraday`. Inputs: `max_trials` 20, `max_seconds` 600,
-`seed` 1, `cost_bps` 15 (refused `< 10`), `execution_delay_bars` 3 (refused `< 3`). It syncs read-only,
+`seed` 1, `cost_bps` 15 (refused `< 10`); `max_trials` is capped at 1000 and `max_seconds` at 10800, `execution_delay_bars` 3 (refused `< 3`). It syncs read-only,
 builds or restores the cache, runs on a `$RUNNER_TEMP` copy of the ledger, verifies that copy, checks the
 summary and new trial lines are aggregate-only, and uploads them only on success. It never pushes.
 `health.yml` remains the only scheduled workflow; `bars-only-catchup.yml` is unchanged.
@@ -227,10 +227,18 @@ is a seed marker, and a parent must be an earlier trial of the same spec version
 trial `m` (0-based count of v2 mutation trials): if `m % 4 === 0` it is a **global slot** - parent =
 the champion (latest `EXPLORATORY_KEEP`; KEEP-only) or, when none, `bestExploratory`; otherwise a **family
 slot** - families ordered by fewest mutation trials (ties: catalog order), each offering its leader and up to 7
-more elites. Candidates are tried in order (single op, then a genuine compound). Effect: 3 of 4 mutation trials
+more elites. Candidates are tried in order. **Compound cadence (`MD_COMPOUND_EVERY = 3`):** every third
+mutation slot (`m % 3 === 2`, about 1/3 of the mutation budget) tries a **genuine two-step compound** first
+(`compound:<opA>+<opB>`, `A != B`, `mid != parent`, `child != mid`, `child != parent`, canonicalized, no-op
+guarded; `isGenuineCompound`) and a single op as the fallback; every other slot tries a single op first and a
+compound as the fallback. The cadence is a pure function of the ledger (resumable), independent of the global /
+family slot kind, and does not change parent or family choice, so the balance bound is unchanged. The first live
+run had `compoundTrials = 0` because a single op always produced a child first; the cadence fixes that (the
+tests assert ~33% compounds over 400 simulated trials and over a real 25-trial loop). Effect: 3 of 4 mutation trials
 rotate over the least-explored family, so no family exceeds about `1/4 + 3/(4F)` of the budget (~31% with 12
 families) while the best strategy is still exploited. The unit test simulates 300 trials with a strongly
-improving family and asserts every family stays <= 40% (a champion-only control exceeds 60%).
+improving family and asserts every family stays <= 40% (a champion-only control exceeds 60%); the compound
+test repeats this over 400 trials with compounds in the mix (max family share ~0.21-0.25).
 `bestExploratory` = floors-clearing (invested >= 0.80, active >= 0.80) first, then `excessEwSharpe`, then
 earliest; it is for parent selection and reporting only. **The champion stays `EXPLORATORY_KEEP`-only** and
 statuses stay `EXPLORATORY_*` (never `PROVEN`).
@@ -254,10 +262,17 @@ overnight carries, annualised turnover, embargo bars, max lookback).
 
 The `actions/cache` key is `autoresearch-intraday-v3-<synced data manifest sha256>-<hashFiles(exact builder files)>`
 (no `restore-keys`). The manifest sha already covers the data and `INTRADAY_CACHE_VERSION`; the hashed files are
-only the code that shapes the cached OHLCV bytes (`constants.ts`, `columnar.ts`, `data.ts` and the modules the
-builder imports at runtime: split, PIT universe, Massive bar decoding, Reply Dust, session calendar, range
-manifests, scanner's SPY resolver and their direct helpers). A test pins the list and fails if the builders gain
-a runtime import that is not hashed. The previous key hashed every `src/**/*.ts`, so any feature / mutator /
-search / judge PR (and the crypto PRs) went cold; with the narrowed key those PRs hit the warm cache. Bump the
+only the code that shapes the cached OHLCV bytes: `constants.ts`, `columnar.ts`, `data.ts` and every
+runtime module that decodes, validates, derives or reshapes the stored pages (25 files, including `identity.ts`,
+`contracts.ts` schema versions, `object-store.ts` metadata decoding, `tenmin-range-entries.ts` compact-manifest
+hydration and `tenmin-grouped-daily.ts` status constants). **Closure guard (M1):** a test walks the FULL
+transitive runtime import closure (value imports, `export ... from`, side-effect imports and `await import()`;
+`import type` / `{ type X }` / type-position `import("...").T` are skipped) from `data.ts`, `columnar.ts` and
+`constants.ts`, and fails on any reachable file that is neither hashed nor in an explicit allowlist with a
+written reason (scanner-only, fetch/storage-only, R2 retry plumbing, research tooling, path guards). The previous
+guard only looked at direct imports and missed five cache-affecting files. The previous key hashed every
+`src/**/*.ts`, so any feature / mutator / search / judge PR (and the crypto PRs) went cold; with the narrowed key
+those PRs hit the warm cache. Editing any hashed file (as the link-integrity check in `columnar.ts` does) changes
+the digest: the first dispatch afterwards rebuilds the v3 cache once (~14 minutes), then runs are warm again. Bump the
 `v3` prefix together with `INTRADAY_CACHE_VERSION`. The first dispatch after this change builds the v3 cache
 (~14 minutes); later runs reuse it.
