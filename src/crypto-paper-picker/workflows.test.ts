@@ -57,7 +57,7 @@ test("crypto-paper-picker.yml: inputs, floors, dry-run semantics, private sheet 
     assert.match(on, new RegExp(`\\n {6}${input}:\\n(?: {8}.*\\n)*? {8}default: ${def}\\n`, "u"), input);
   assert.match(on, /\n {6}dry_run:\n(?: {8}.*\n)*? {8}default: true\n {8}type: boolean/u);
   assert.match(on, /\n {6}cost_sensitivity_only:\n(?: {8}.*\n)*? {8}default: false\n/u);
-  assert.match(on, /crypto_seq364\n {10}- crypto_seq100/u);
+  assert.match(on, /crypto_seq364\n {10}- crypto_seq100\n {10}- crypto_seq387\n/u);
   const c = workflowCode(yml);
   assert.match(c, /if \[ "\$COST_BPS" -lt 35 \]; then .*exit 1; fi/u);
   assert.match(c, /if \[ "\$COST_BPS" -lt 50 \] && \[ "\$COST_SENSITIVITY_ONLY" != "true" \]; then .*exit 1; fi/u);
@@ -87,6 +87,7 @@ test("autoresearch-crypto-holdout.yml: exact unseal token first, floors, aggrega
   assert.ok(c.indexOf("Validate the exact unseal token") < c.indexOf("actions/checkout@v4"), "token validated before anything else runs");
   assert.match(c, /crypto_seq364\) want="UNSEAL-CRYPTO-08AD3CE7"/u);
   assert.match(c, /crypto_seq100\) want="UNSEAL-CRYPTO-BC184B4D"/u);
+  assert.match(c, /crypto_seq387\) want="UNSEAL-CRYPTO-E29C602A"/u);
   assert.match(c, /if \[ "\$CONFIRM_UNSEAL" != "\$want" \]; then .*exit 1; fi/u);
   assert.match(c, /if \[ "\$COST_BPS" -lt 35 \]; then .*exit 1; fi/u);
   assert.match(c, /if \[ "\$DELAY_BARS" -lt 1 \]; then .*exit 1; fi/u);

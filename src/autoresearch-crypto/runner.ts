@@ -7,10 +7,10 @@
  * maxTrials / maxSeconds (checked before each trial). heldOutEvaluated is false unconditionally.
  */
 import { assertCryptoColumnar, barTimeMs, type CryptoColumnar } from "./columnar-cache";
-import { DELISTED_COVERAGE, isoOf, resolveCryptoEvalConfig, assertDevMs, SURVIVORSHIP_DISCLOSURE, TRACK, UNIVERSE, UNIVERSE_SIZE, VENUE, type CryptoEvalConfig } from "./config";
+import { DELISTED_COVERAGE, isoOf, resolveCryptoEvalConfig, assertDevMs, SURVIVORSHIP_DISCLOSURE, TRACK, UNIVERSE, VENUE, type CryptoEvalConfig } from "./config";
 import { computeCryptoFeatures } from "./features";
 import { judgeCryptoTrial, type TrialStatus } from "./judge";
-import { assertCryptoAggregateOnly, CryptoLedger, type CryptoTrialRecord } from "./ledger";
+import { assertCryptoAggregateOnly, CryptoLedger, type CryptoLedgerProfile, type CryptoTrialRecord } from "./ledger";
 import { bestExploratoryOf, planCryptoTrial } from "./search";
 import { CRYPTO_SEED_TEMPLATES, type CryptoSeedTemplate } from "./seeds";
 import { evaluateCryptoSpec } from "./simulator";
@@ -29,6 +29,9 @@ export interface CryptoLoopOptions {
   /** Single-template override (tests); defaults to the full seed catalog. */
   seedSpec?: CryptoStrategySpec;
   seedCatalog?: readonly CryptoSeedTemplate[];
+  /** Opt-in alternative universe (v2) and its ledger profile; both default to the committed v1 12-pair universe / ledger. */
+  universe?: readonly string[];
+  ledgerProfile?: CryptoLedgerProfile;
   now?: () => string;
   clockMs?: () => number;
 }
@@ -69,14 +72,14 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
   if (!(Number.isInteger(options.maxTrials) && options.maxTrials >= 0)) throw new Error(`${CRYPTO_LOOP}:max-trials`);
   if (!(Number.isFinite(options.maxSeconds) && options.maxSeconds > 0)) throw new Error(`${CRYPTO_LOOP}:max-seconds`);
   if (!(Number.isInteger(options.seed) && options.seed >= 0)) throw new Error(`${CRYPTO_LOOP}:seed`);
-  if (JSON.stringify(data.pairs) !== JSON.stringify([...UNIVERSE].sort())) throw new Error(`${CRYPTO_LOOP}:universe-mismatch`);
+  if (JSON.stringify(data.pairs) !== JSON.stringify([...(options.universe ?? UNIVERSE)].sort())) throw new Error(`${CRYPTO_LOOP}:universe-mismatch`);
   assertDevMs(data.startMs, "loop-start");
   assertDevMs(barTimeMs(data, data.barCount - 1), "loop-end");
   const devWindow = { from: isoOf(data.startMs), to: isoOf(barTimeMs(data, data.barCount - 1)) };
   const now = options.now ?? (() => new Date().toISOString());
   const clock = options.clockMs ?? (() => Date.now());
   const started = clock();
-  const ledger = new CryptoLedger(options.ledgerDir);
+  const ledger = new CryptoLedger(options.ledgerDir, options.ledgerProfile);
   const features = computeCryptoFeatures(data);
   const catalog: readonly CryptoSeedTemplate[] = options.seedCatalog ?? (options.seedSpec ? [{ name: "custom", hypothesis: "caller-supplied seed", spec: canonicalizeCryptoSpec(options.seedSpec) }] : CRYPTO_SEED_TEMPLATES);
   let records = ledger.read();
@@ -124,7 +127,7 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
       spec,
       evalConfig,
       devWindow,
-      universeSize: UNIVERSE_SIZE,
+      universeSize: data.pairs.length,
       dataContentSha256: data.contentSha256,
       devMetrics: metrics,
       objective: verdict.objective,
@@ -167,7 +170,7 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
     compoundTrials,
     stopReason,
     evalConfig,
-    universeSize: UNIVERSE_SIZE,
+    universeSize: data.pairs.length,
     devWindow,
     dataContentSha256: data.contentSha256,
     heldOutEvaluated: false,

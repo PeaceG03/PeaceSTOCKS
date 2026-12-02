@@ -1,8 +1,10 @@
 /**
  * Frozen crypto paper candidates. The specs are copied VERBATIM from the dev-ledger artifacts of the crypto autoresearch
- * runs (trialSeq 364: run 46812960974; trialSeq 100: run 46801470339), and their strategy hashes are re-verified with
- * `hashCryptoSpec` at module load: any drift fails closed. Both were EXPLORATORY_REJECT_GATE in dev (they did not clear
- * the DSR / Holm gates); they are tracked on paper as exploratory hypotheses only. Not proven; delisted coverage MISSING.
+ * runs (trialSeq 364: run 46812960974; trialSeq 100: run 46801470339; trialSeq 387: run 46986859000), and their strategy
+ * hashes are re-verified with `hashCryptoSpec` at module load: any drift fails closed. All were EXPLORATORY_REJECT_GATE in dev
+ * (they did not clear the DSR / Holm gates); they are tracked on paper as exploratory hypotheses only. Not proven; delisted
+ * coverage MISSING. `crypto_seq387` (hash e29c602a...) adds the BTC risk-off sleeve (`riskOffBtcWeight` 0.5) and defaults to the v1
+ * universe (`defaultUniverse`), with the opt-in `--universe v2` still allowed.
  */
 import { readFileSync } from "node:fs";
 import { DEFAULT_COST_BPS_PER_SIDE, DELISTED_COVERAGE, SURVIVORSHIP_DISCLOSURE, VENUE } from "../autoresearch-crypto/config";
@@ -10,7 +12,7 @@ import { canonicalizeCryptoSpec, hashCryptoSpec, validateCryptoSpec, type Crypto
 import { UNIVERSE_IDS, type UniverseId } from "../autoresearch-crypto/universe";
 import { refuse } from "./stamps";
 
-export const CANDIDATE_IDS = ["crypto_seq364", "crypto_seq100"] as const;
+export const CANDIDATE_IDS = ["crypto_seq364", "crypto_seq100", "crypto_seq387"] as const;
 export type CandidateId = (typeof CANDIDATE_IDS)[number];
 export const DEFAULT_CANDIDATE: CandidateId = "crypto_seq364";
 
@@ -22,6 +24,8 @@ export interface FrozenCandidate {
   spec: CryptoStrategySpec;
   /** The universe the candidate was researched on (v1 = the 12-pair dev universe). */
   universe: UniverseId;
+  /** The universe a run uses unless `--universe` says otherwise (always "v1"; v2 is opt-in only). */
+  defaultUniverse: UniverseId;
   devEvalConfig: { granularity: 3600; costBpsPerSide: number; executionDelayBars: number; untradedEndPenaltyBps: number };
   devDecision: "EXPLORATORY_REJECT_GATE";
   paperOnly: true;
@@ -60,6 +64,7 @@ const RAW: readonly FrozenCandidate[] = [
       stop: { mode: "fixed", pct: 0.2 },
     },
     universe: "v1",
+    defaultUniverse: "v1",
     devEvalConfig: DEV_CFG,
     devDecision: "EXPLORATORY_REJECT_GATE",
     ...STAMPS,
@@ -88,6 +93,36 @@ const RAW: readonly FrozenCandidate[] = [
       stop: { mode: "trailing", pct: 0.2 },
     },
     universe: "v1",
+    defaultUniverse: "v1",
+    devEvalConfig: DEV_CFG,
+    devDecision: "EXPLORATORY_REJECT_GATE",
+    ...STAMPS,
+  },
+  {
+    id: "crypto_seq387",
+    trialSeq: 387,
+    sourceRunId: "46986859000",
+    strategyHash: "e29c602a0f31ace179d46533ee401b75f5717ff614edec2fb5663ddb8ef90835",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "atr_pullback_72h", weight: 0.5 },
+        { feature: "mom_720h", weight: 0.75 },
+      ],
+      topK: 3,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 240,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 1,
+      minHoldBars: 336,
+      regimeFilter: { enabled: true, feature: "btc_trend_168h", threshold: 0.04, breadthThreshold: 0.4 },
+      stop: { mode: "none", pct: 0.29 },
+      riskOffBtcWeight: 0.5,
+    },
+    universe: "v1",
+    defaultUniverse: "v1",
     devEvalConfig: DEV_CFG,
     devDecision: "EXPLORATORY_REJECT_GATE",
     ...STAMPS,
@@ -100,6 +135,8 @@ export function assertFrozenCandidates(list: readonly FrozenCandidate[]): void {
     const canon = canonicalizeCryptoSpec(validateCryptoSpec(JSON.parse(JSON.stringify(c.spec))));
     if (JSON.stringify(canon) !== JSON.stringify(c.spec)) refuse(`candidate:${c.id}:not-canonical`);
     if (hashCryptoSpec(c.spec) !== c.strategyHash) refuse(`candidate:${c.id}:hash-mismatch`);
+    if (c.defaultUniverse !== "v1" || c.universe !== c.defaultUniverse) refuse(`candidate:${c.id}:default-universe`);
+    if (c.exploratory !== true || c.proven !== false || c.delistedCoverage !== "MISSING" || c.survivorshipDisclosure !== true) refuse(`candidate:${c.id}:stamps`);
   }
 }
 export const FROZEN_CANDIDATES: readonly FrozenCandidate[] = RAW;

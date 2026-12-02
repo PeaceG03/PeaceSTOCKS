@@ -17,6 +17,7 @@ on:
         options:
           - crypto_seq364
           - crypto_seq100
+          - crypto_seq387
       confirm_unseal:
         description: "Exact confirmation token UNSEAL-CRYPTO-<first 8 hex of the strategy hash, upper case>"
         required: true
@@ -58,6 +59,7 @@ jobs:
           case "$CANDIDATE" in
             crypto_seq364) want="UNSEAL-CRYPTO-08AD3CE7" ;;
             crypto_seq100) want="UNSEAL-CRYPTO-BC184B4D" ;;
+            crypto_seq387) want="UNSEAL-CRYPTO-E29C602A" ;;
             *) echo "::error::unknown candidate"; exit 1 ;;
           esac
           if [ "$CONFIRM_UNSEAL" != "$want" ]; then echo "::error::confirm_unseal must be the exact unseal token for the chosen candidate"; exit 1; fi
