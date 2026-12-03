@@ -218,6 +218,12 @@ export function targetWeightsAt(d: CryptoColumnar, f: CryptoFeatureSet, spec: Cr
   }
   const coreWanted = spec.btcCoreWeight ?? 0;
   const core = coreWanted > 0 && btcSleeveEligibleAt(d, t, stopped) ? coreWanted : 0;
+  // Opt-in BTC-only risk-on book (`btcCoreWeight` exactly 1, spec.ts BTC_ONLY_CORE_WEIGHT): 100% benchmark pair, never any ranked sleeve, and flat cash while the
+  // benchmark pair is stopped / not yet sleeve-eligible. Unreachable for every pre-existing spec (their core is <= 0.5), so their targets are bit-identical.
+  if (coreWanted >= 1) {
+    if (core > 0) target[b] = 1;
+    return { target, riskOff: false };
+  }
   const { score, ranked } = rankPairsAt(d, f, spec, t);
   // With a core, the benchmark counts as sleeve-held only when its drifted weight exceeds the core by at least half an
   // equal sleeve slot (price drift of the core alone never makes it a sleeve holding). Without a core: original rule.
