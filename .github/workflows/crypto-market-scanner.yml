@@ -1,0 +1,101 @@
+name: Crypto market scanner (PAPER / RESEARCH ONLY, public Coinbase market data, zero live orders)
+# Manual-only two-lane crypto market scanner (docs/CRYPTO_MARKET_SCANNER.md). Discovers the liquid Coinbase USD spot universe from the PUBLIC
+# Exchange REST API (no API key, no secrets), runs Lane 1 (short-term dip-rebound over COMPLETED daily bars) and Lane 2 (the long-term
+# 4-strategy swing arena, dry run), writes scanner-report-*.json / .md to $RUNNER_TEMP, appends the Markdown to the job summary and uploads both.
+# Never scheduled, never places or simulates a live order, never pushes. Not proven; delisted coverage MISSING.
+on:
+  workflow_dispatch:
+    inputs:
+      min_volume_24h_usd:
+        description: "Minimum 24h USD volume per pair (refused below 250000)"
+        required: false
+        default: "1000000"
+      cost_bps:
+        description: "Cost per side in bps (refused below 50, max 500)"
+        required: false
+        default: "50"
+      execution_delay_bars:
+        description: "Fill delay in bars (pinned to 1)"
+        required: false
+        default: "1"
+      max_candidates:
+        description: "Rows per Lane 1 table (1..50)"
+        required: false
+        default: "15"
+      notional_usd:
+        description: "Paper notional in USD (100..10000000)"
+        required: false
+        default: "10000"
+permissions:
+  contents: read
+concurrency:
+  group: crypto-market-scanner
+  cancel-in-progress: false
+jobs:
+  crypto-market-scanner:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Validate inputs (volume floor 250000, cost floor 50 bps, delay pinned to 1, plain integers)
+        env:
+          MIN_VOLUME_24H_USD: ${{ inputs.min_volume_24h_usd }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          DELAY_BARS: ${{ inputs.execution_delay_bars }}
+          MAX_CANDIDATES: ${{ inputs.max_candidates }}
+          NOTIONAL_USD: ${{ inputs.notional_usd }}
+        run: |
+          set -euo pipefail
+          for v in "$MIN_VOLUME_24H_USD" "$COST_BPS" "$DELAY_BARS" "$MAX_CANDIDATES" "$NOTIONAL_USD"; do
+            if ! [[ "$v" =~ ^[0-9]{1,12}$ ]]; then echo "::error::inputs must be plain integers"; exit 1; fi
+          done
+          if [ "$MIN_VOLUME_24H_USD" -lt 250000 ]; then echo "::error::min_volume_24h_usd below the 250000 floor"; exit 1; fi
+          if [ "$COST_BPS" -lt 50 ]; then echo "::error::cost_bps below the 50 bps/side floor"; exit 1; fi
+          if [ "$COST_BPS" -gt 500 ]; then echo "::error::cost_bps above 500"; exit 1; fi
+          if [ "$DELAY_BARS" -ne 1 ]; then echo "::error::execution_delay_bars is pinned to 1"; exit 1; fi
+          if [ "$MAX_CANDIDATES" -lt 1 ] || [ "$MAX_CANDIDATES" -gt 50 ]; then echo "::error::max_candidates out of range 1..50"; exit 1; fi
+          if [ "$NOTIONAL_USD" -lt 100 ] || [ "$NOTIONAL_USD" -gt 10000000 ]; then echo "::error::notional_usd out of range"; exit 1; fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Run the crypto market scanner (report files in runner temp)
+        env:
+          MIN_VOLUME_24H_USD: ${{ inputs.min_volume_24h_usd }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          DELAY_BARS: ${{ inputs.execution_delay_bars }}
+          MAX_CANDIDATES: ${{ inputs.max_candidates }}
+          NOTIONAL_USD: ${{ inputs.notional_usd }}
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/crypto-market-scanner/cli.ts run \
+            --out-dir "$RUNNER_TEMP/crypto-market-scanner" \
+            --min-volume-24h-usd "$MIN_VOLUME_24H_USD" \
+            --cost-bps "$COST_BPS" \
+            --execution-delay-bars "$DELAY_BARS" \
+            --max-candidates "$MAX_CANDIDATES" \
+            --notional-usd "$NOTIONAL_USD"
+      - name: Report stamp check
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/crypto-market-scanner/cli.ts check --dir "$RUNNER_TEMP/crypto-market-scanner"
+      - name: Append the report to the job summary
+        run: |
+          set -euo pipefail
+          cat "$RUNNER_TEMP"/crypto-market-scanner/scanner-report-*.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload crypto market scanner report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: crypto-market-scanner
+          path: ${{ runner.temp }}/crypto-market-scanner/
+          if-no-files-found: error
+          retention-days: 30
