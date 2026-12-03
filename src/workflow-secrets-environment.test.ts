@@ -51,7 +51,7 @@ test("no other workflow reads the data secrets outside an environment, and site-
     for (const job of jobs(yml)) {
       if (!SECRET.test(job.text)) continue;
       assert.ok(
-        ["site-deploy.yml", "coverage-check.yml", "research-baseline.yml", "research-ideas.yml", "autoresearch.yml", "autoresearch-forward.yml", "autoresearch-intraday.yml", "autoresearch-intraday-stress.yml", "autoresearch-intraday-holdout.yml", "intraday-paper-picker.yml"].includes(file),
+        ["site-deploy.yml", "coverage-check.yml", "research-baseline.yml", "research-ideas.yml", "autoresearch.yml", "autoresearch-forward.yml", "eq-dip-rebound-dev.yml", "autoresearch-intraday.yml", "autoresearch-intraday-stress.yml", "autoresearch-intraday-holdout.yml", "intraday-paper-picker.yml"].includes(file),
         `${file}:${job.name} reads a data secret`,
       );
       assert.equal(environmentOf(job.text), "site", `${file}:${job.name}`);
