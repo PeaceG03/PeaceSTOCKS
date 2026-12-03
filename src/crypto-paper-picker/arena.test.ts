@@ -16,7 +16,8 @@ import { BTC_ONLY_CORE_WEIGHT, BTC_SLEEVE_MAX, canonicalizeCryptoSpec, hashCrypt
 import { syntheticCandles } from "../autoresearch-crypto/test-fixtures";
 import { UNIVERSE_V2 } from "../autoresearch-crypto/universe";
 import { buildV3Columnar, writeV3Cache } from "../autoresearch-crypto/v3-sync-cli";
-import { assertArenaFloors, assertArenaMarkdownAggregateOnly, assertArenaSummary, ARENA_ROSTER, qualify, renderArenaScoreboard, runArena, STRESS_LABEL, type ArenaSummary } from "./arena";
+import { blockBootstrapMeans, holmAdjust, overlapReport, quantileSorted, rawTest, type DayRecord, type RawTest } from "./arena-stats";
+import { HOLM_FAMILY_SIZE, assertArenaFloors, assertArenaMarkdownAggregateOnly, assertArenaSummary, ARENA_ROSTER, qualify, renderArenaScoreboard, runArena, STRESS_LABEL, type ArenaSummary } from "./arena";
 import { parseArenaArgs, runArenaCli } from "./arena-cli";
 import { FIXTURE_INCEPTION_MS, syntheticArenaData } from "./arena-fixtures";
 import { CANDIDATE_IDS, FROZEN_CANDIDATES, frozenCandidate, resolveCandidate } from "./candidates";
@@ -26,7 +27,7 @@ import { HOUR_MS, resolveCost, resolveEngine } from "./stamps";
 import { fakeCoinbase } from "./test-fixtures";
 
 const REPO = process.cwd();
-const NOW = Date.parse("2026-12-02T12:30:00Z");
+const NOW = Date.parse("2026-12-03T12:30:00Z");
 const tmp = (): string => mkdtempSync(join(tmpdir(), "arena-"));
 const COST = resolveCost(50);
 const ENGINE = resolveEngine(COST, 1);
@@ -66,10 +67,11 @@ const arena = (f = fx()): ArenaSummary => runArena({ data: f.data, asOfMs: f.asO
 
 /* ------------------------------ roster + candidates ------------------------------ */
 
-test("roster: exactly the four strategies in order; the three new candidates are principled, never dev-tuned, v2, paper-only, never holdout-eligible", () => {
-  assert.deepEqual([...ARENA_ROSTER], ["crypto_v2_def_seq308", "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors"]);
-  assert.deepEqual([...CANDIDATE_IDS], [...OLD_IDS, "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors"]);
-  assert.equal(FROZEN_CANDIDATES.length, 8);
+test("roster: exactly the five strategies in order; the three new candidates are principled, never dev-tuned, v2, paper-only, never holdout-eligible", () => {
+  assert.deepEqual([...ARENA_ROSTER], ["crypto_v2_def_seq308", "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors", "crypto_v2_def_seq308_weekly"]);
+  assert.equal(HOLM_FAMILY_SIZE, ARENA_ROSTER.length);
+  assert.deepEqual([...CANDIDATE_IDS], [...OLD_IDS, "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors", "crypto_v2_def_seq308_weekly"]);
+  assert.equal(FROZEN_CANDIDATES.length, 9);
   for (const [id, hash] of Object.entries(NEW_HASHES)) {
     const c = frozenCandidate(id);
     assert.equal(c.strategyHash, hash);
@@ -98,6 +100,22 @@ test("the new specs are exactly the approved parameters", () => {
   assert.deepEqual([m.btcCoreWeight, m.riskOffBtcWeight, m.topK, m.weighting, m.maxSingleWeight, m.positiveScoreOnly, m.rebalanceEveryBars, m.minHoldBars, m.minRebalanceDelta], [undefined, undefined, 3, "inverse_vol", 0.4, true, 336, 240, 0.2]);
   assert.deepEqual(m.regimeFilter, { enabled: true, feature: "btc_dd_720h", threshold: -0.15, breadthThreshold: 0.4, maxBtcDrawdown720h: -0.15, exitOnRegimeOff: true, regimeExitBuffer: 0.05, regimeCooldownBars: 72 });
   assert.deepEqual([m.stop, m.stopCooldownBars], [{ mode: "trailing", pct: 0.15 }, 72]);
+});
+
+test("crypto_v2_def_seq308_weekly: spec is crypto_v2_def_seq308 with ONLY the cadence changed (168 bars), own hash and Dec 3 clock; no biweekly twin (336 bars is the base cadence)", () => {
+  const base = frozenCandidate("crypto_v2_def_seq308");
+  const w = frozenCandidate("crypto_v2_def_seq308_weekly");
+  assert.equal(base.spec.rebalanceEveryBars, 336);
+  assert.equal(w.spec.rebalanceEveryBars, 168);
+  assert.deepEqual({ ...w.spec, rebalanceEveryBars: 336 }, base.spec, "identical except cadence");
+  assert.equal(w.strategyHash, "655c20b4bb60888f2fc5375f31303009a60d6d87715ba1683060add2c5c15fe4");
+  assert.equal(hashCryptoSpec(w.spec), w.strategyHash);
+  assert.notEqual(w.strategyHash, base.strategyHash);
+  assert.deepEqual([w.origin, w.devDecision, w.proven, w.holdoutEligible, w.delistedCoverage, w.forwardStartUtc, w.cadenceVariantOf, w.trialSeq, w.defaultUniverse], ["PRINCIPLED_CADENCE_VARIANT", "NOT_DEV_TUNED", false, false, "MISSING", "2026-12-03T00:00:00Z", "crypto_v2_def_seq308", null, "v2"]);
+  assert.equal(new Set(FROZEN_CANDIDATES.map((c) => c.strategyHash)).size, FROZEN_CANDIDATES.length, "every registered hash is unique (a 336-bar copy would collide with the base)");
+  assert.throws(() => assertHoldoutRequest({ candidate: w.id, confirmUnseal: `UNSEAL-CRYPTO-${w.strategyHash.slice(0, 8).toUpperCase()}` }), /candidate-not-eligible/u);
+  assert.equal(resolveCandidate({ candidate: w.id }).forwardStartUtc, "2026-12-03T00:00:00Z");
+  for (const id of [...OLD_IDS, "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors"] as string[]) assert.equal(frozenCandidate(id).forwardStartUtc, undefined, `${id} keeps the default 2026-11-21 clock`);
 });
 
 /* ------------------------------ zero drift ------------------------------ */
@@ -171,7 +189,7 @@ test("crypto_btc_trend_cash vs buy-and-hold: in a steady uptrend it is invested 
 
 /* ------------------------------ arena evaluation ------------------------------ */
 
-test("arena: four rows in roster order with every approved field, honesty stamps, benchmark multiples, deterministic", () => {
+test("arena: five rows in roster order with every approved field, honesty stamps, benchmark multiples, deterministic", () => {
   const a = arena();
   const b = arena();
   assert.deepEqual(a, b, "deterministic");
@@ -184,14 +202,31 @@ test("arena: four rows in roster order with every approved field, honesty stamps
   assert.ok(a.btcMultiple > 0 && a.ewMultiple > 0);
   assert.deepEqual([a.proven, a.liveReady, a.delistedCoverage, a.survivorshipDisclosure, a.dryRun, a.zeroLiveOrders, a.paperOnly, a.exploratory], [false, false, "MISSING", true, true, true, true, true]);
   assert.deepEqual([a.engine.costBpsPerSide, a.engine.executionDelayBars, a.engine.costSensitivityOnly], [50, 1, false]);
-  const keys = ["candidateId", "strategyHash", "regime", "investedWeightAfter", "cashWeightAfter", "heldCountAfter", "forwardReturn", "excessBtcReturn", "excessEwReturn", "maxDrawdown", "tradeCount", "rebalanceCount", "stopExitCount", "totalFeeFraction", "qualificationStatus", "proven", "liveReady", "delistedCoverage", "survivorshipDisclosure"];
+  const keys = ["candidateId", "strategyHash", "regime", "investedWeightAfter", "cashWeightAfter", "heldCountAfter", "forwardStartUtc", "forwardDaysTracked", "forwardReturn", "excessBtcReturn", "excessEwReturn", "maxDrawdown", "investedDays", "hasUpRegime", "btcMultiple", "btcMaxDrawdown", "btcTrendCashReturn", "excessReturnVsBtcTrendCash", "baseline", "bootstrap", "tradeCount", "rebalanceCount", "stopExitCount", "totalFeeFraction", "qualificationStatus", "proven", "liveReady", "delistedCoverage", "survivorshipDisclosure"];
   for (const r of a.roster) {
     assert.deepEqual(Object.keys(r).sort(), [...keys].sort());
     assert.deepEqual([r.proven, r.liveReady, r.delistedCoverage, r.survivorshipDisclosure], [false, false, "MISSING", true]);
     assert.ok(Math.abs(r.investedWeightAfter + r.cashWeightAfter - 1) < 1e-6);
     assert.ok(r.maxDrawdown >= 0 && r.totalFeeFraction >= 0);
   }
-  assert.deepEqual(a.roster.map((r) => r.strategyHash), ["crypto_v2_def_seq308", "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors"].map((id) => frozenCandidate(id).strategyHash));
+  assert.deepEqual(a.roster.map((r) => r.strategyHash), [...ARENA_ROSTER].map((id) => frozenCandidate(id).strategyHash));
+  assert.deepEqual(a.roster.map((r) => r.forwardStartUtc), ["2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-12-03T00:00:00Z"], "existing clocks unchanged; the cadence variant starts Dec 3");
+  assert.deepEqual(a.roster.map((r) => r.forwardDaysTracked), [120, 120, 120, 120, 108]);
+  assert.equal(a.holmFamilySize, ARENA_ROSTER.length);
+  assert.deepEqual(a.benchmarks.usdCashMultiple, 1);
+  assert.equal(a.benchmarks.btcBuyAndHoldMultiple, a.btcMultiple);
+  const base = a.roster.find((r) => r.candidateId === "crypto_btc_trend_cash")!;
+  assert.equal(a.benchmarks.btcTrendCashMultiple, Math.round((1 + base.forwardReturn) * 1e6) / 1e6);
+  for (const r of a.roster) {
+    assert.equal(r.bootstrap.holmFamilySize, ARENA_ROSTER.length);
+    assert.ok(r.bootstrap.nDays >= 1 && r.bootstrap.blockDays === 6 && r.bootstrap.resamples === 1000);
+    assert.ok(r.investedDays >= 0 && r.investedDays <= Math.ceil(r.forwardDaysTracked) + 1);
+    assert.ok(JSON.stringify(r).indexOf("NaN") < 0 && JSON.stringify(r).indexOf("null") < 0, "no NaN / null leaks");
+  }
+  assert.equal(base.baseline, "BTC_BUY_AND_HOLD_AND_USD_CASH");
+  assert.equal(a.roster[0]!.baseline, "crypto_btc_trend_cash");
+  assert.equal(a.roster[0]!.btcTrendCashReturn, base.forwardReturn, "same-start baseline is the baseline's own run");
+  assert.deepEqual(a.roster.map((r) => r.bootstrap.holmRank).sort(), [1, 2, 3, 4, 5]);
 });
 
 test("arena rows equal the standalone paper-picker replay of each strategy (same engine, same numbers)", async () => {
@@ -199,33 +234,114 @@ test("arena rows equal the standalone paper-picker replay of each strategy (same
   const a = arena(f);
   const { runCryptoPaperPicker } = await import("./picker");
   for (const r of a.roster) {
-    const run = runCryptoPaperPicker({ data: f.data, candidate: resolveCandidate({ candidate: r.candidateId }), asOfMs: f.asOfMs, inceptionMs: f.inceptionMs, cost: COST, engine: ENGINE, dryRun: true });
+    const run = runCryptoPaperPicker({ data: f.data, candidate: resolveCandidate({ candidate: r.candidateId }), asOfMs: f.asOfMs, inceptionMs: Date.parse(r.forwardStartUtc), cost: COST, engine: ENGINE, dryRun: true });
     assert.equal(r.forwardReturn, Math.round((run.summary.equityMultiple - 1) * 1e6) / 1e6, r.candidateId);
     assert.deepEqual([r.regime, r.heldCountAfter, r.tradeCount, r.rebalanceCount, r.stopExitCount], [run.summary.regime, run.summary.heldCountAfter, run.summary.tradeCount, run.summary.rebalanceCount, run.summary.stopExitCount]);
   }
 });
 
-test("qualification rubric: < 90 forward days is always PROVISIONAL_INSUFFICIENT_DAYS; from 90 days it needs return > 0, excess vs BTC > 0 and max drawdown <= 0.35, and is never proven", () => {
-  const good = { forwardReturn: 0.1, excessBtcReturn: 0.02, maxDrawdown: 0.2 };
-  assert.equal(qualify({ forwardDaysTracked: 89.99, ...good }), "PROVISIONAL_INSUFFICIENT_DAYS");
-  assert.equal(qualify({ forwardDaysTracked: 11, forwardReturn: 5, excessBtcReturn: 5, maxDrawdown: 0 }), "PROVISIONAL_INSUFFICIENT_DAYS");
-  assert.equal(qualify({ forwardDaysTracked: 90, ...good }), "RUBRIC_MET_PENDING_HUMAN_REVIEW");
-  assert.equal(qualify({ forwardDaysTracked: 90, ...good, maxDrawdown: 0.35 }), "RUBRIC_MET_PENDING_HUMAN_REVIEW");
-  assert.equal(qualify({ forwardDaysTracked: 90, ...good, maxDrawdown: 0.3501 }), "RUBRIC_NOT_MET");
-  assert.equal(qualify({ forwardDaysTracked: 90, ...good, forwardReturn: 0 }), "RUBRIC_NOT_MET");
-  assert.equal(qualify({ forwardDaysTracked: 90, ...good, excessBtcReturn: 0 }), "RUBRIC_NOT_MET");
-  assert.equal(qualify({ forwardDaysTracked: 400, ...good, excessBtcReturn: -0.01 }), "RUBRIC_NOT_MET");
+test("locked two-stage rubric: every transition, and nothing is ever proven or live-ready", () => {
+  const ok = { forwardDaysTracked: 100, investedDays: 40, hasUpRegime: true, excessReturnVsBtcTrendCash: 0, maxDrawdown: 0.1, btcMaxDrawdown: 0.3, holmLower95: 0.001 };
+  assert.equal(qualify({ ...ok, forwardDaysTracked: 89.99 }), "PROVISIONAL_INSUFFICIENT_DAYS");
+  assert.equal(qualify({ ...ok, forwardDaysTracked: 11, investedDays: 0, excessReturnVsBtcTrendCash: -5 }), "PROVISIONAL_INSUFFICIENT_DAYS");
+  assert.equal(qualify({ ...ok, investedDays: 19 }), "INSUFFICIENT_EXPOSURE_EXTEND");
+  assert.equal(qualify({ ...ok, investedDays: 19, forwardDaysTracked: 400 }), "INSUFFICIENT_EXPOSURE_EXTEND", "exposure is checked first at 180+ days too");
+  assert.equal(qualify({ ...ok, investedDays: 20 }), "SURVIVED_90D_TRACKING");
+  assert.equal(qualify({ ...ok, excessReturnVsBtcTrendCash: -0.1 }), "SURVIVED_90D_TRACKING", "exactly -10% is not yet eliminated");
+  assert.equal(qualify({ ...ok, excessReturnVsBtcTrendCash: -0.1001 }), "ELIMINATED_90D");
+  assert.equal(qualify({ ...ok, maxDrawdown: 0.3 }), "SURVIVED_90D_TRACKING", "equal to BTC max drawdown survives");
+  assert.equal(qualify({ ...ok, maxDrawdown: 0.3001 }), "ELIMINATED_90D");
+  assert.equal(qualify({ ...ok, forwardDaysTracked: 179.99, holmLower95: 5 }), "SURVIVED_90D_TRACKING", "no promotion before 180 days");
+  assert.equal(qualify({ ...ok, forwardDaysTracked: 180, excessReturnVsBtcTrendCash: -0.2 }), "ELIMINATED_90D");
+  assert.equal(qualify({ ...ok, forwardDaysTracked: 180, hasUpRegime: false }), "EXTEND_NEEDS_UP_REGIME");
+  assert.equal(qualify({ ...ok, forwardDaysTracked: 180 }), "PAPER_PROMOTION_ELIGIBLE");
+  assert.equal(qualify({ ...ok, forwardDaysTracked: 180, holmLower95: 0 }), "FAILED_180D_PROMOTION");
+  assert.equal(qualify({ ...ok, forwardDaysTracked: 180, holmLower95: -0.001 }), "FAILED_180D_PROMOTION");
+  // arena level: short window -> provisional for everyone; the weekly variant has fewer days than the rest
   const short = arena(syntheticArenaData({ days: 30 }));
   assert.ok(short.roster.every((r) => r.qualificationStatus === "PROVISIONAL_INSUFFICIENT_DAYS"));
-  const long = arena(syntheticArenaData({ days: 120, btcCrashDay: 100, slope: 0.0002 }));
-  assert.ok(long.roster.every((r) => r.qualificationStatus === "RUBRIC_NOT_MET"), "positive return but trailing BTC buy-and-hold fails the rubric");
-  // a late BTC crash while the strategies sit in cash: some strategy clears the rubric, but it stays proven false / liveReady false
-  const crashy = arena(syntheticArenaData({ days: 120, btcCrashDay: 105, slope: 0.0001 }));
-  const met = crashy.roster.filter((r) => r.qualificationStatus === "RUBRIC_MET_PENDING_HUMAN_REVIEW");
-  assert.equal(met.length, 4, "a late BTC crash while the strategies are defended clears the rubric");
-  for (const r of met) assert.ok(r.forwardReturn > 0 && r.excessBtcReturn > 0 && r.maxDrawdown <= 0.35 && r.proven === false && r.liveReady === false);
-  const flipped = crashy.roster[0]!.qualificationStatus === "RUBRIC_NOT_MET" ? "RUBRIC_MET_PENDING_HUMAN_REVIEW" : "RUBRIC_NOT_MET";
-  assert.throws(() => assertArenaSummary({ ...crashy, roster: crashy.roster.map((r, i) => (i === 0 ? { ...r, qualificationStatus: flipped } : r)) }), /rubric/u);
+  const long = arena(syntheticArenaData({ days: 120, btcCrashDay: 105, slope: 0.0001 }));
+  for (const r of long.roster) assert.ok(r.forwardDaysTracked >= 90 && r.qualificationStatus !== "PROVISIONAL_INSUFFICIENT_DAYS" && r.proven === false && r.liveReady === false, r.candidateId);
+  const flipped = long.roster[0]!.qualificationStatus === "ELIMINATED_90D" ? "SURVIVED_90D_TRACKING" : "ELIMINATED_90D";
+  assert.throws(() => assertArenaSummary({ ...long, roster: long.roster.map((r, i) => (i === 0 ? { ...r, qualificationStatus: flipped } : r)) }), /rubric/u);
+  assert.throws(() => assertArenaSummary({ ...long, holmFamilySize: 4 }), /benchmarks-v2/u);
+  assert.throws(() => assertArenaSummary({ ...long, roster: long.roster.map((r, i) => (i === 4 ? { ...r, forwardStartUtc: "2026-11-21T00:00:00Z" } : r)) }), /forward-start/u);
+  assert.throws(() => assertArenaSummary({ ...long, roster: long.roster.map((r, i) => (i === 0 ? { ...r, bootstrap: { ...r.bootstrap, holmLower95: Number.NaN } } : r)) }), /nan|bootstrap/u);
+});
+
+test("arena statistics: deterministic block bootstrap, Holm over ALL registered strategies, degenerate all-cash series, overlap report without NaN", () => {
+  const xs = Array.from({ length: 60 }, (_x, i) => 0.002 + 0.01 * Math.sin(i));
+  const a = blockBootstrapMeans(xs, "seed|a");
+  assert.deepEqual(Array.from(a), Array.from(blockBootstrapMeans(xs, "seed|a")));
+  assert.notDeepEqual(Array.from(a), Array.from(blockBootstrapMeans(xs, "seed|b")));
+  assert.equal(a.length, 1000);
+  assert.ok(a.every((x, i) => i === 0 || a[i - 1]! <= x), "sorted");
+  const trueMean = xs.reduce((s, x) => s + x, 0) / xs.length;
+  assert.ok(Math.abs(quantileSorted(a, 0.5) - trueMean) < 0.003);
+  // a clearly positive series: tiny p, positive CI and Holm bound
+  const pos = rawTest([{ daily: xs.map((x) => x + 0.05), seed: "pos" }]);
+  assert.ok(pos.pValue < 0.01 && pos.ci95.lower > 0 && pos.meanDailyExcess > 0.04);
+  // degenerate: both strategies in 100% cash for every day -> exactly neutral, zero NaN
+  const zero = rawTest([{ daily: new Array<number>(40).fill(0), seed: "zero" }]);
+  assert.deepEqual([zero.meanDailyExcess, zero.pValue, zero.ci95.lower, zero.ci95.upper], [0, 1, 0, 0]);
+  const hz = holmAdjust([zero]);
+  assert.deepEqual(hz[0], { holmRank: 1, holmPValue: 1, holmLower95: 0 });
+  const empty = rawTest([{ daily: [], seed: "e" }]);
+  assert.deepEqual([empty.nDays, empty.pValue, empty.meanDailyExcess], [0, 1, 0]);
+  assert.ok([zero, empty, pos].every((t) => Object.values(t.ci95).every(Number.isFinite)));
+  // two-series (beat BOTH baselines): p = max p, lower = min lower
+  const both = rawTest([{ daily: xs.map((x) => x + 0.05), seed: "b1" }, { daily: new Array<number>(60).fill(0), seed: "b2" }]);
+  assert.equal(both.pValue, 1);
+  assert.equal(both.ci95.lower, 0);
+  // Holm step-down with m = 6: adjusted p = max over ranks of (m - rank + 1) * p, capped at 1, monotone; alpha_j = 0.05 / (m - rank + 1)
+  const mk = (p: number, mean: number): RawTest => ({ nDays: 10, meanDailyExcess: mean, pValue: p, ci95: { lower: 0, upper: 0 }, means: [Float64Array.from([-1, 0, 1, 2, 3, 4, 5, 6, 7, 8])] });
+  const six = holmAdjust([mk(0.04, 1), mk(0.001, 1), mk(0.5, 1), mk(0.01, 1), mk(0.2, 1), mk(0.03, 1)]);
+  assert.deepEqual(six.map((h) => h.holmRank), [4, 1, 6, 2, 5, 3]);
+  assert.deepEqual(six.map((h) => h.holmPValue), [0.12, 0.006, 0.5, 0.05, 0.4, 0.12]);
+  assert.ok(six.every((h) => Number.isFinite(h.holmLower95)));
+  assert.equal(six[1]!.holmLower95, quantileSorted(Float64Array.from([-1, 0, 1, 2, 3, 4, 5, 6, 7, 8]), 0.05 / 6), "rank 1 uses alpha / m");
+  assert.equal(six[2]!.holmLower95, quantileSorted(Float64Array.from([-1, 0, 1, 2, 3, 4, 5, 6, 7, 8]), 0.05), "last rank uses alpha");
+  // overlap: zero-variance cash series -> correlation null + note, shared cash 100% + warning, never NaN
+  const day = (n: number, ret: number, cash: boolean): [number, number, boolean] => [n, ret, cash];
+  const rec = (rows: Array<[number, number, boolean]>): DayRecord => ({ returns: new Map(rows.map(([d, r]) => [d, r])), cash: new Map(rows.map(([d, , c]) => [d, c])) });
+  const cashRows = Array.from({ length: 10 }, (_x, i) => day(i, 0, true));
+  const movers = Array.from({ length: 10 }, (_x, i) => day(i, 0.01 * (i % 3), false));
+  const mixed = Array.from({ length: 10 }, (_x, i) => day(i + 5, 0.01 * ((i + 1) % 4), i % 2 === 0));
+  const rep = overlapReport(["a", "b", "c", "d"], [rec(cashRows), rec(cashRows), rec(movers), rec(mixed)]);
+  const ab = rep.matchups.find((p) => p.a === "a" && p.b === "b")!;
+  assert.deepEqual([ab.overlapDays, ab.sharedCashDayFraction, ab.dailyReturnCorrelation, ab.note], [10, 1, null, "ZERO_VARIANCE"]);
+  assert.match(ab.warning!, /NOT independent confirmations/u);
+  const ac = rep.matchups.find((p) => p.a === "a" && p.b === "c")!;
+  assert.deepEqual([ac.sharedCashDayFraction, ac.dailyReturnCorrelation, ac.note], [0, null, "ZERO_VARIANCE"]);
+  const cd = rep.matchups.find((p) => p.a === "c" && p.b === "d")!;
+  assert.equal(cd.overlapDays, 5);
+  assert.ok(cd.dailyReturnCorrelation !== null && cd.dailyReturnCorrelation >= -1 && cd.dailyReturnCorrelation <= 1 && cd.sharedCashDayFraction === 0);
+  assert.equal(rep.matchups.length, 6);
+  assert.deepEqual([rep.allCashDays, rep.allCashOverlapDays, rep.allCashDayFraction], [0, 5, 0]);
+  assert.equal(rep.warnings.length, 1);
+  assert.equal(JSON.stringify(rep).includes("NaN"), false);
+  const none = overlapReport(["a", "b"], [rec([day(1, 0, true)]), rec([day(2, 0, true)])]);
+  assert.deepEqual([none.matchups[0]!.note, none.matchups[0]!.sharedCashDayFraction, none.allCashDayFraction], ["NO_OVERLAP", null, null]);
+});
+
+test("arena overlap + Markdown: banner when strategies share the cash breaker; stays aggregate-only (no pair names, no prices)", () => {
+  const f = syntheticArenaData({ days: 120, btcCrashDay: 60, slope: 0.0003 });
+  const a = arena(f);
+  assert.equal(a.overlapReport.matchups.length, 10);
+  assert.equal(a.overlapReport.strategies, 5);
+  for (const p of a.overlapReport.matchups) assert.ok(p.overlapDays >= 1 && (p.sharedCashDayFraction === null || p.sharedCashDayFraction <= 1));
+  const md = renderArenaScoreboard(a);
+  assert.doesNotThrow(() => assertArenaMarkdownAggregateOnly(md));
+  assert.match(md, /### Regime \/ position overlap/u);
+  assert.match(md, /All-strategies-in-cash day fraction/u);
+  assert.match(md, /Any code or parameter edit requires a NEW strategy id and resets its forward clock/u);
+  assert.match(md, /\| crypto_v2_def_seq308_weekly \| 655c20b4 \| 2026-12-03 \|/u);
+  assert.doesNotMatch(md, /\bnull\b(?! \()|NaN/u);
+  // a long calm window with a late crash: strategies that sit out the same bear regime are flagged as NOT independent
+  const calm = arena(syntheticArenaData({ days: 120, btcCrashDay: 10, slope: 0.00005 }));
+  const warnedPairs = calm.overlapReport.matchups.filter((p) => p.warning).length;
+  assert.equal(calm.overlapReport.warnings.length, warnedPairs);
+  if (warnedPairs) assert.match(renderArenaScoreboard(calm), /WARNING: .*NOT independent confirmations/u);
 });
 
 /* ------------------------------ pre-flight refusals ------------------------------ */
@@ -271,7 +387,7 @@ test("CLI pre-flight refusals happen before any network call: cost < 50, delay <
   await assert.rejects(run(["run", "--out-dir", o, "--cost-bps", "1e2"], fake), /not-a-plain-decimal/u);
   await assert.rejects(run(["run", "--out-dir", o, "--notional-usd", "-5"], fake), /not-a-plain-decimal/u);
   await assert.rejects(run(["run", "--out-dir", o, "--as-of", "2026-11-30"], fake), /CRYPTO_PAPER/u);
-  await assert.rejects(run(["run", "--out-dir", o, "--as-of", "2026-12-02T12:00:00Z"], fake), /as-of-incomplete-hour/u);
+  await assert.rejects(run(["run", "--out-dir", o, "--as-of", "2026-12-03T12:00:00Z"], fake), /as-of-incomplete-hour/u);
   await assert.rejects(run(["run", "--out-dir", o, "--inception", "2026-11-20T23:00:00Z"], fake), /inception-before-paper-zone/u);
   await assert.rejects(run(["run", "--out-dir", o, "--v3-cache-dir", join(base, "no-such-cache")], fake), /cache-missing/u);
   for (const flag of ["--live", "--broker", "--api-key", "--place-orders", "--proven", "--live-ready", "--secret", "--promote"]) assert.throws(() => parseArenaArgs(["run", "--out-dir", "x", flag]), /live-or-promotion-flag/u, flag);
@@ -290,7 +406,7 @@ const ledgerDigest = (): string => {
   return h.digest("hex");
 };
 
-test("CLI run: ONE fetch for all four strategies, two aggregate-only 0600 files outside the repo, committed ledger untouched, stdout leaks nothing", async () => {
+test("CLI run: ONE fetch for all five strategies, two aggregate-only 0600 files outside the repo, committed ledger untouched, stdout leaks nothing", async () => {
   const before = ledgerDigest();
   const out = join(tmp(), "arena");
   const { lines, fake } = await run(["run", "--out-dir", out]);
@@ -299,7 +415,7 @@ test("CLI run: ONE fetch for all four strategies, two aggregate-only 0600 files 
   assert.ok(fake.calls.length > 0);
   assert.equal(fake.calls.length, single.calls.length, "the arena fetches the window exactly once (same requests as ONE single-strategy run)");
   const files = readdirSync(out).sort();
-  assert.deepEqual(files, ["arena-scoreboard-20261202T110000Z.md", "arena-summary-20261202T110000Z.json"]);
+  assert.deepEqual(files, ["arena-scoreboard-20261203T110000Z.md", "arena-summary-20261203T110000Z.json"]);
   for (const f of files) assert.equal(statSync(join(out, f)).mode & 0o777, 0o600, f);
   assert.equal(statSync(out).mode & 0o777, 0o700);
   const stdout = lines.join("\n");
@@ -313,10 +429,10 @@ test("CLI run: ONE fetch for all four strategies, two aggregate-only 0600 files 
     assert.doesNotMatch(text, /referenceClose|estQuantity|stopLevel|"pair"|"picks"/u);
   }
   const summary = JSON.parse(jsonText) as ArenaSummary;
-  assert.equal(summary.roster.length, 4);
+  assert.equal(summary.roster.length, 5);
   assert.equal(summary.stressReference, undefined);
   assert.equal(ledgerDigest(), before, "committed crypto-paper-ledger untouched");
-  assert.equal(existsSync(join(REPO, "crypto-paper-ledger", "arena-summary-20261202T110000Z.json")), false);
+  assert.equal(existsSync(join(REPO, "crypto-paper-ledger", "arena-summary-20261203T110000Z.json")), false);
   // gates
   const checked: string[] = [];
   assert.equal(await runArenaCli(["check", "--dir", out], { log: (l) => checked.push(l) }), 0);
@@ -347,18 +463,19 @@ test("CLI check rejects tampered output: proven true, a pair name, a mismatched 
   await assert.rejects(check(), /status-upgrade|stamps/u);
   writeFileSync(join(out, md), goodMd);
   assert.equal(await check(), 0);
-  writeFileSync(join(out, "pick-sheet-20261202T110000Z.json"), "{}");
+  writeFileSync(join(out, "pick-sheet-20261203T110000Z.json"), "{}");
   await assert.rejects(check(), /unexpected-files/u);
 });
 
-test("scoreboard Markdown: side-by-side table of all four strategies, benchmarks, honest rubric, stamps, no stress table without a v3 cache", () => {
+test("scoreboard Markdown: side-by-side table of all five strategies, benchmarks, honest rubric, stamps, no stress table without a v3 cache", () => {
   const md = renderArenaScoreboard(arena());
   assert.match(md, /^# PAPER \/ RESEARCH ONLY — NOT PROVEN — ZERO LIVE ORDERS/u);
   for (const id of ARENA_ROSTER) assert.match(md, new RegExp(`\\| ${id} \\|`, "u"));
-  assert.match(md, /BTC buy-and-hold multiple \d+\.\d{4}x; equal-weight universe multiple \d+\.\d{4}x/u);
+  assert.match(md, /BTC buy-and-hold \d+\.\d{4}x; USD cash 1\.0000x; crypto_btc_trend_cash baseline \d+\.\d{4}x; equal-weight universe \d+\.\d{4}x/u);
   assert.match(md, /Under 90 forward days every strategy is PROVISIONAL_INSUFFICIENT_DAYS/u);
-  assert.match(md, /max drawdown <= 35\.00%/u);
-  assert.match(md, /human review is required before any live consideration/u);
+  assert.match(md, /Stage 1, 90-day ELIMINATION round/u);
+  assert.match(md, /Stage 2, 180-day PAPER promotion/u);
+  assert.match(md, /explicit human governance approval/u);
   assert.match(md, /proven: false, liveReady: false/u);
   assert.doesNotMatch(md, new RegExp(STRESS_LABEL, "u"));
   assert.doesNotThrow(() => assertArenaMarkdownAggregateOnly(md));
@@ -378,7 +495,7 @@ test("--v3-cache-dir: adds a clearly labelled IN_SAMPLE_OR_SPENT_REFERENCE_ONLY 
   const { lines } = await run(["run", "--out-dir", out, "--v3-cache-dir", cache]);
   assert.equal(digest(), before, "v3 cache unchanged");
   assert.deepEqual(readdirSync(cache).map((f) => statSync(join(cache, f)).mtimeMs), mtimes);
-  const summary = JSON.parse(readFileSync(join(out, "arena-summary-20261202T110000Z.json"), "utf8")) as ArenaSummary;
+  const summary = JSON.parse(readFileSync(join(out, "arena-summary-20261203T110000Z.json"), "utf8")) as ArenaSummary;
   const s = summary.stressReference!;
   assert.equal(s.label, "IN_SAMPLE_OR_SPENT_REFERENCE_ONLY");
   assert.equal(s.referenceOnly, true);
@@ -388,7 +505,7 @@ test("--v3-cache-dir: adds a clearly labelled IN_SAMPLE_OR_SPENT_REFERENCE_ONLY 
   assert.ok(s.evalConfig.costBpsPerSide >= 50 && s.evalConfig.executionDelayBars >= 1);
   assert.deepEqual([summary.proven, summary.liveReady], [false, false]);
   assert.doesNotMatch(JSON.stringify(summary), /"decision"|SUPPORT|"proven": true/u);
-  const md = readFileSync(join(out, "arena-scoreboard-20261202T110000Z.md"), "utf8");
+  const md = readFileSync(join(out, "arena-scoreboard-20261203T110000Z.md"), "utf8");
   assert.match(md, /### Historical stress test \(IN_SAMPLE_OR_SPENT_REFERENCE_ONLY\)/u);
   assert.match(md, /already spent for crypto_v2_def_seq308/u);
   assert.doesNotMatch(lines.join("\n") + md, PAIR_ANYWHERE);
