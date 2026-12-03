@@ -3,6 +3,7 @@
  * validated + canonicalized at load; the loop evaluates every unseen template before it mutates, so the
  * search does not depend on one starting point. Template 0 is the original default seed.
  */
+import { assertDefensiveSpec, type SearchProfile } from "./defensive";
 import { canonicalizeCryptoSpec, DEFAULT_CRYPTO_SEED_SPEC, hashCryptoSpec, validateCryptoSpec, type CryptoStrategySpec } from "./spec";
 
 export interface CryptoSeedTemplate {
@@ -300,3 +301,203 @@ export function assertDistinctSeedTemplates(templates: readonly CryptoSeedTempla
   if (new Set(templates.map((t) => t.name)).size !== templates.length) throw new Error("CRYPTO_SEEDS:duplicate-name");
 }
 assertDistinctSeedTemplates(CRYPTO_SEED_TEMPLATES);
+
+/**
+ * Defensive-profile seed templates (opt-in `--profile defensive`; the standard catalog above is untouched). Every one is a
+ * bear-market-safe hypothesis: low downside risk is PREFERRED (negative weights on vol_168h / downside_vol_168h), shallow recent
+ * drawdown is preferred, risk-off is 100% cash (no BTC sleeve), a trailing / fixed stop is always on, the BTC 720h drawdown circuit
+ * breaker overrides a trend bounce, and a risk-off bar exits at the next open (`exitOnRegimeOff`). Each is validated against
+ * `assertDefensiveSpec` at module load.
+ */
+const defensiveRegime = (
+  feature: CryptoStrategySpec["regimeFilter"]["feature"],
+  threshold: number,
+  maxBtcDrawdown720h: number,
+  breadthThreshold: number | null = null,
+): CryptoStrategySpec["regimeFilter"] => ({ enabled: true, feature, threshold, breadthThreshold, maxBtcDrawdown720h, exitOnRegimeOff: true });
+
+const RAW_DEFENSIVE_TEMPLATES: readonly CryptoSeedTemplate[] = [
+  {
+    name: "def_lowdownvol_voladj_mom",
+    hypothesis: "vol-adjusted 30d momentum penalised by 7d downside semideviation, inverse-vol weights, 30d BTC trend + -15% drawdown breaker, 15% trailing stop, exit to cash on regime-off",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "vol_adj_mom_720h", weight: 1 },
+        { feature: "downside_vol_168h", weight: -0.5 },
+      ],
+      topK: 4,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 240,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 2,
+      minHoldBars: 168,
+      regimeFilter: defensiveRegime("btc_trend_720h", 0, -0.15),
+      stop: { mode: "trailing", pct: 0.15 },
+    },
+  },
+  {
+    name: "def_lowvol_trend",
+    hypothesis: "30d SMA trend with a low-realized-vol tilt, equal weight, fast 7d BTC trend + -12% breaker, 12% fixed stop",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "trend_sma_720h", weight: 1 },
+        { feature: "vol_168h", weight: -0.5 },
+      ],
+      topK: 3,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 168,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 2,
+      minHoldBars: 168,
+      regimeFilter: defensiveRegime("btc_trend_168h", 0.02, -0.12),
+      stop: { mode: "fixed", pct: 0.12 },
+    },
+  },
+  {
+    name: "def_shallow_drawdown_momentum",
+    hypothesis: "prefer pairs close to their 14d high (shallow drawdown) with positive vol-adjusted 14d momentum and low downside vol, -10% breaker",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "drawdown_336h", weight: 0.75 },
+        { feature: "vol_adj_mom_336h", weight: 0.75 },
+        { feature: "downside_vol_168h", weight: -0.5 },
+      ],
+      topK: 3,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 168,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 2,
+      minHoldBars: 72,
+      regimeFilter: defensiveRegime("btc_trend_168h", 0.02, -0.1),
+      stop: { mode: "trailing", pct: 0.12 },
+    },
+  },
+  {
+    name: "def_relative_strength_lowvol",
+    hypothesis: "one-week strength vs BTC among low-vol pairs, equal weight, drawdown regime on BTC itself (-12% threshold) plus a -10% breaker, tight 10% fixed stop",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "rel_btc_168h", weight: 0.75 },
+        { feature: "vol_168h", weight: -0.5 },
+      ],
+      topK: 4,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: false,
+      rebalanceEveryBars: 168,
+      minRebalanceDelta: 0.15,
+      rankHysteresis: 3,
+      minHoldBars: 72,
+      regimeFilter: defensiveRegime("btc_dd_720h", -0.12, -0.1),
+      stop: { mode: "fixed", pct: 0.1 },
+    },
+  },
+  {
+    name: "def_residual_quality",
+    hypothesis: "BTC-residual 30d momentum (idiosyncratic strength) with a downside-vol penalty, inverse-vol, 30d BTC trend + -18% breaker, 18% trailing stop",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "resid_mom_720h", weight: 1 },
+        { feature: "downside_vol_168h", weight: -0.5 },
+      ],
+      topK: 4,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 336,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 2,
+      minHoldBars: 168,
+      regimeFilter: defensiveRegime("btc_trend_720h", 0.02, -0.18),
+      stop: { mode: "trailing", pct: 0.18 },
+    },
+  },
+  {
+    name: "def_breadth_gated_quality",
+    hypothesis: "30d momentum + shallow-drawdown quality, risk-off unless BTC 30d trend AND breadth >= 50% and BTC drawdown above -15%, 20% trailing stop",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "mom_720h", weight: 0.75 },
+        { feature: "drawdown_336h", weight: 0.5 },
+        { feature: "vol_168h", weight: -0.25 },
+      ],
+      topK: 3,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 240,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 2,
+      minHoldBars: 168,
+      regimeFilter: defensiveRegime("btc_trend_720h", 0, -0.15, 0.5),
+      stop: { mode: "trailing", pct: 0.2 },
+    },
+  },
+  {
+    name: "def_pullback_in_uptrend",
+    hypothesis: "buy ATR pullbacks only inside a 30d uptrend of low-downside-vol pairs, weekly cadence, -10% breaker, tight 8% fixed stop",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "atr_pullback_72h", weight: 0.5 },
+        { feature: "trend_sma_720h", weight: 0.75 },
+        { feature: "downside_vol_168h", weight: -0.5 },
+      ],
+      topK: 4,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: false,
+      rebalanceEveryBars: 168,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 3,
+      minHoldBars: 72,
+      regimeFilter: defensiveRegime("btc_trend_168h", 0.02, -0.1),
+      stop: { mode: "fixed", pct: 0.08 },
+    },
+  },
+  {
+    name: "def_slow_quality_compounder",
+    hypothesis: "slow 2-week cadence on 30d/60d momentum and shallow drawdown, wide -20% breaker, 20% trailing stop (lowest turnover of the defensive set)",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "vol_adj_mom_720h", weight: 1 },
+        { feature: "mom_1440h", weight: 0.5 },
+        { feature: "drawdown_336h", weight: 0.5 },
+      ],
+      topK: 3,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.5,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 336,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 2,
+      minHoldBars: 168,
+      regimeFilter: defensiveRegime("btc_trend_720h", 0, -0.2),
+      stop: { mode: "trailing", pct: 0.2 },
+    },
+  },
+];
+
+/** Validated, canonical, pairwise-distinct defensive templates (fails closed at module load, including `assertDefensiveSpec`). */
+export const DEFENSIVE_SEED_TEMPLATES: readonly CryptoSeedTemplate[] = RAW_DEFENSIVE_TEMPLATES.map((t) => {
+  const spec = canonicalizeCryptoSpec(validateCryptoSpec(t.spec));
+  assertDefensiveSpec(spec);
+  return { ...t, spec };
+});
+assertDistinctSeedTemplates(DEFENSIVE_SEED_TEMPLATES);
+
+/** The seed catalog of a search profile (standard = the original catalog, unchanged). */
+export const seedCatalogFor = (profile: SearchProfile): readonly CryptoSeedTemplate[] => (profile === "defensive" ? DEFENSIVE_SEED_TEMPLATES : CRYPTO_SEED_TEMPLATES);

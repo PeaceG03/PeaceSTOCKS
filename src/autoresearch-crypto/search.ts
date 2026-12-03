@@ -15,8 +15,9 @@
  */
 import { GATE_MIN_ACTIVE_BAR_FRACTION, GATE_MIN_MEAN_INVESTED_WEIGHT, GATE_MIN_TOTAL_TRADES } from "./judge";
 import type { CryptoTrialRecord } from "./ledger";
+import { defensiveSpecProblems, type SearchProfile } from "./defensive";
 import { proposeCompoundChild, proposeCryptoChild, trialRng } from "./mutator";
-import { CRYPTO_SEED_TEMPLATES, type CryptoSeedTemplate } from "./seeds";
+import { seedCatalogFor, type CryptoSeedTemplate } from "./seeds";
 import { hashCryptoSpec, type CryptoStrategySpec } from "./spec";
 
 export const MAX_ELITE_PARENTS = 24;
@@ -45,10 +46,15 @@ export function planCryptoTrial(args: {
   seen: ReadonlySet<string>;
   seed: number;
   catalog?: readonly CryptoSeedTemplate[];
+  /** Search profile (default "standard" = unchanged behaviour). "defensive" seeds from the defensive catalog and only breeds defensive-compliant parents / children. */
+  profile?: SearchProfile;
 }): CryptoTrialPlan | undefined {
-  const { records, seen } = args;
-  const trialSeq = records.length;
-  const catalog = args.catalog ?? CRYPTO_SEED_TEMPLATES;
+  const profile = args.profile ?? "standard";
+  const { seen } = args;
+  const trialSeq = args.records.length;
+  // Defensive: parents are drawn only from defensive-compliant records (a ledger may also hold earlier standard-profile trials).
+  const records = profile === "defensive" ? args.records.filter((r) => defensiveSpecProblems(r.spec).length === 0) : args.records;
+  const catalog = args.catalog ?? seedCatalogFor(profile);
   const template = catalog.find((t) => !seen.has(hashCryptoSpec(t.spec)));
   if (template) return { spec: template.spec, mutationOp: trialSeq === 0 ? "seed" : "seed_restart", parentStrategyHash: null };
   const champion = [...records].reverse().find((r) => r.decision === "EXPLORATORY_KEEP");
@@ -62,7 +68,7 @@ export function planCryptoTrial(args: {
   }
   for (const r of ranked.slice(0, MAX_ELITE_PARENTS)) if (!order.includes(r)) order.push(r);
   for (const parent of order) {
-    const child = proposeCryptoChild(parent.spec, rng, seen) ?? proposeCompoundChild(parent.spec, rng, seen);
+    const child = proposeCryptoChild(parent.spec, rng, seen, profile) ?? proposeCompoundChild(parent.spec, rng, seen, profile);
     if (child) return { spec: child.spec, mutationOp: child.mutationOp, parentStrategyHash: parent.strategyHash };
   }
   return undefined;

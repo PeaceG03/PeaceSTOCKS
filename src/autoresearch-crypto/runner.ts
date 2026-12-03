@@ -8,11 +8,12 @@
  */
 import { assertCryptoColumnar, barTimeMs, type CryptoColumnar } from "./columnar-cache";
 import { DELISTED_COVERAGE, isoOf, resolveCryptoEvalConfig, assertDevMs, SURVIVORSHIP_DISCLOSURE, TRACK, UNIVERSE, VENUE, type CryptoEvalConfig } from "./config";
+import { assertDefensiveSpec, isSearchProfile, type SearchProfile } from "./defensive";
 import { computeCryptoFeatures } from "./features";
 import { judgeCryptoTrial, type TrialStatus } from "./judge";
 import { assertCryptoAggregateOnly, CryptoLedger, type CryptoLedgerProfile, type CryptoTrialRecord } from "./ledger";
 import { bestExploratoryOf, planCryptoTrial } from "./search";
-import { CRYPTO_SEED_TEMPLATES, type CryptoSeedTemplate } from "./seeds";
+import { seedCatalogFor, type CryptoSeedTemplate } from "./seeds";
 import { evaluateCryptoSpec } from "./simulator";
 import { canonicalizeCryptoSpec, hashCryptoSpec, type CryptoStrategySpec } from "./spec";
 
@@ -32,6 +33,8 @@ export interface CryptoLoopOptions {
   /** Opt-in alternative universe (v2) and its ledger profile; both default to the committed v1 12-pair universe / ledger. */
   universe?: readonly string[];
   ledgerProfile?: CryptoLedgerProfile;
+  /** Search profile (default "standard" = unchanged). "defensive" asserts `assertDefensiveSpec` on every seed and every generated candidate. */
+  profile?: SearchProfile;
   now?: () => string;
   clockMs?: () => number;
 }
@@ -61,6 +64,8 @@ export interface CryptoLoopSummary {
   heldOutEvaluated: false;
   delistedCoverage: typeof DELISTED_COVERAGE;
   survivorshipDisclosure: true;
+  /** Present only for a non-default profile (a standard run's summary is byte-identical to before). */
+  searchProfile?: SearchProfile;
 }
 
 export const cryptoChampionOf = (records: readonly CryptoTrialRecord[]): CryptoTrialRecord | undefined => [...records].reverse().find((r) => r.decision === "EXPLORATORY_KEEP");
@@ -76,12 +81,15 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
   assertDevMs(data.startMs, "loop-start");
   assertDevMs(barTimeMs(data, data.barCount - 1), "loop-end");
   const devWindow = { from: isoOf(data.startMs), to: isoOf(barTimeMs(data, data.barCount - 1)) };
+  const profile = options.profile ?? "standard";
+  if (!isSearchProfile(profile)) throw new Error(`${CRYPTO_LOOP}:profile`);
   const now = options.now ?? (() => new Date().toISOString());
   const clock = options.clockMs ?? (() => Date.now());
   const started = clock();
   const ledger = new CryptoLedger(options.ledgerDir, options.ledgerProfile);
   const features = computeCryptoFeatures(data);
-  const catalog: readonly CryptoSeedTemplate[] = options.seedCatalog ?? (options.seedSpec ? [{ name: "custom", hypothesis: "caller-supplied seed", spec: canonicalizeCryptoSpec(options.seedSpec) }] : CRYPTO_SEED_TEMPLATES);
+  const catalog: readonly CryptoSeedTemplate[] = options.seedCatalog ?? (options.seedSpec ? [{ name: "custom", hypothesis: "caller-supplied seed", spec: canonicalizeCryptoSpec(options.seedSpec) }] : seedCatalogFor(profile));
+  if (profile === "defensive") for (const t of catalog) assertDefensiveSpec(t.spec);
   let records = ledger.read();
   const startTrialSeq = records.length;
   const seen = new Set(records.map((r) => r.strategyHash));
@@ -97,12 +105,13 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
       break;
     }
     const trialSeq = records.length;
-    const plan = planCryptoTrial({ records, seen, seed: options.seed, catalog });
+    const plan = planCryptoTrial({ records, seen, seed: options.seed, catalog, profile });
     if (!plan) {
       stopReason = "mutation-space-exhausted";
       break;
     }
     const { spec, mutationOp, parentStrategyHash } = plan;
+    if (profile === "defensive") assertDefensiveSpec(spec);
     const strategyHash = hashCryptoSpec(spec);
     const cumulativeSearchTrials = trialSeq + 1;
     const { metrics } = evaluateCryptoSpec(data, features, spec, evalConfig);
@@ -176,6 +185,7 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
     heldOutEvaluated: false,
     delistedCoverage: DELISTED_COVERAGE,
     survivorshipDisclosure: true,
+    ...(profile === "standard" ? {} : { searchProfile: profile }),
   };
   assertCryptoAggregateOnly(summary, "summary");
   return summary;

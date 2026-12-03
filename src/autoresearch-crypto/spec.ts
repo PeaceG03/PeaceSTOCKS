@@ -47,6 +47,22 @@ export interface CryptoTerm {
   weight: number;
 }
 
+/**
+ * `maxBtcDrawdown720h` (optional circuit breaker, in [DD_REGIME_THRESHOLD_MIN, DD_REGIME_THRESHOLD_MAX]): AND-gate on top of the
+ * trend / breadth gate: whenever btc_dd_720h < it (or is missing) the regime is strictly risk-off, even if the trend feature bounces.
+ * `exitOnRegimeOff` (optional): a risk-off bar triggers an immediate exit to the risk-off target on the next-open fill (same delay and
+ * fee as every order), overriding rebalanceEveryBars and minHoldBars. Both are omitted from the canonical form when null / false /
+ * undefined, so every pre-existing spec keeps its exact canonical JSON and hash.
+ */
+export interface CryptoRegimeFilter {
+  enabled: boolean;
+  feature: RegimeFeature;
+  threshold: number;
+  breadthThreshold: number | null;
+  maxBtcDrawdown720h?: number | null;
+  exitOnRegimeOff?: boolean;
+}
+
 export interface CryptoStrategySpec {
   version: 1;
   terms: CryptoTerm[];
@@ -61,7 +77,7 @@ export interface CryptoStrategySpec {
   /** Routine rebalances never rotate out a pair held for fewer than minHoldBars bars. */
   minHoldBars: (typeof MIN_HOLD_BARS_VALUES)[number];
   /** Risk-off (all cash) unless BTC trend >= threshold and (breadthThreshold null or breadth_720h >= it). */
-  regimeFilter: { enabled: boolean; feature: RegimeFeature; threshold: number; breadthThreshold: number | null };
+  regimeFilter: CryptoRegimeFilter;
   stop: { mode: (typeof STOP_MODES)[number]; pct: number };
   /**
    * Optional BTC core sleeve (risk-on): this fraction of equity is held in the benchmark pair (when it is valid, past its
@@ -91,6 +107,8 @@ export const DEFAULT_CRYPTO_SEED_SPEC: CryptoStrategySpec = {
   stop: { mode: "trailing", pct: 0.2 },
 };
 const OPTIONAL_SPEC_KEYS = ["btcCoreWeight", "riskOffBtcWeight"];
+const REGIME_KEYS = ["breadthThreshold", "enabled", "feature", "threshold"];
+const OPTIONAL_REGIME_KEYS = ["exitOnRegimeOff", "maxBtcDrawdown720h"];
 const SPEC_KEYS = ["maxSingleWeight", "minHoldBars", "minRebalanceDelta", "positiveScoreOnly", "rankHysteresis", "rebalanceEveryBars", "regimeFilter", "stop", "terms", "topK", "version", "weighting"];
 const exactKeys = (o: unknown, keys: readonly string[]): boolean =>
   !!o && typeof o === "object" && !Array.isArray(o) && JSON.stringify(Object.keys(o).sort()) === JSON.stringify([...keys].sort());
@@ -124,7 +142,12 @@ export function validateCryptoSpec(input: unknown): CryptoStrategySpec {
   if (!(RANK_HYSTERESIS_VALUES as readonly number[]).includes(s.rankHysteresis)) bad("rankHysteresis");
   if (!(MIN_HOLD_BARS_VALUES as readonly number[]).includes(s.minHoldBars)) bad("minHoldBars");
   const r = s.regimeFilter;
-  if (!exactKeys(r, ["breadthThreshold", "enabled", "feature", "threshold"]) || typeof r.enabled !== "boolean") bad("regimeFilter");
+  const rKeys = r && typeof r === "object" && !Array.isArray(r) ? Object.keys(r) : [];
+  if (!rKeys.length || !REGIME_KEYS.every((k) => rKeys.includes(k)) || !rKeys.every((k) => REGIME_KEYS.includes(k) || OPTIONAL_REGIME_KEYS.includes(k)) || typeof r.enabled !== "boolean") bad("regimeFilter");
+  if (r.maxBtcDrawdown720h !== undefined && r.maxBtcDrawdown720h !== null && !num(r.maxBtcDrawdown720h, DD_REGIME_THRESHOLD_MIN, DD_REGIME_THRESHOLD_MAX)) bad("regimeFilter-maxBtcDrawdown720h");
+  if (r.exitOnRegimeOff !== undefined && typeof r.exitOnRegimeOff !== "boolean") bad("regimeFilter-exitOnRegimeOff");
+  // Both are inert without the regime gate: refuse them so equivalent strategies never get two hashes.
+  if (!r.enabled && ((r.maxBtcDrawdown720h ?? null) !== null || r.exitOnRegimeOff === true)) bad("regimeFilter-extras-need-enabled");
   if (r.breadthThreshold !== null && !num(r.breadthThreshold, BREADTH_THRESHOLD_MIN, BREADTH_THRESHOLD_MAX)) bad("regimeFilter-breadthThreshold");
   if (!(REGIME_FEATURES as readonly string[]).includes(r.feature)) bad("regimeFilter-feature");
   const [thLo, thHi] = regimeThresholdRange(r.feature);
@@ -160,6 +183,9 @@ export function canonicalizeCryptoSpec(input: CryptoStrategySpec): CryptoStrateg
       feature: s.regimeFilter.feature,
       threshold: r4(s.regimeFilter.threshold),
       breadthThreshold: s.regimeFilter.breadthThreshold === null ? null : r4(s.regimeFilter.breadthThreshold),
+      // Optional defensive keys are emitted only when set (non-null / true): every pre-existing spec keeps its exact canonical form and hash.
+      ...((s.regimeFilter.maxBtcDrawdown720h ?? null) !== null ? { maxBtcDrawdown720h: r4(s.regimeFilter.maxBtcDrawdown720h!) } : {}),
+      ...(s.regimeFilter.exitOnRegimeOff === true ? { exitOnRegimeOff: true } : {}),
     },
     stop: { mode: s.stop.mode, pct: r4(s.stop.pct) },
     // Optional BTC sleeve keys are emitted only when > 0, so every pre-existing spec keeps its exact canonical form and hash.

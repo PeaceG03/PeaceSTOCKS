@@ -12,7 +12,16 @@
  * distinct eligible ops in sequence (label `compound:<opA>+<opB>`).
  */
 import { trialRng, type Rng } from "../autoresearch/mutator";
-import { CRYPTO_FEATURES, REGIME_FEATURES } from "./features";
+import { CRYPTO_FEATURES, REGIME_FEATURES, STANDARD_SEARCH_FEATURES } from "./features";
+import {
+  DEFENSIVE_MAX_DD_STEPS,
+  DEFENSIVE_REGIME_FEATURES,
+  DEFENSIVE_STOP_PCT_MAX,
+  DEFENSIVE_STOP_PCT_MIN,
+  defensiveSpecProblems,
+  NEGATIVE_ONLY_FEATURES,
+  type SearchProfile,
+} from "./defensive";
 import {
   canonicalizeCryptoSpec,
   cloneCryptoSpec,
@@ -64,14 +73,22 @@ export const CRYPTO_MUTATION_OPS = [
   "adjust_btc_core",
   "adjust_risk_off_btc",
 ] as const;
-export type CryptoMutationOp = (typeof CRYPTO_MUTATION_OPS)[number];
+/** Op that exists only in the defensive profile (never proposed by the standard one, so its RNG stream is unchanged). */
+export const DEFENSIVE_ONLY_MUTATION_OPS = ["adjust_max_btc_drawdown"] as const;
+/** Ops the defensive profile never proposes: it keeps the regime filter on and never adds a BTC sleeve. */
+const DEFENSIVE_EXCLUDED_OPS: readonly string[] = ["toggle_regime_filter", "adjust_btc_core", "adjust_risk_off_btc"];
+export type CryptoMutationOp = (typeof CRYPTO_MUTATION_OPS)[number] | (typeof DEFENSIVE_ONLY_MUTATION_OPS)[number];
+/** The ordered op list of a profile. */
+export const mutationOpsFor = (profile: SearchProfile): readonly CryptoMutationOp[] =>
+  profile === "defensive" ? [...CRYPTO_MUTATION_OPS.filter((op) => !DEFENSIVE_EXCLUDED_OPS.includes(op)), ...DEFENSIVE_ONLY_MUTATION_OPS] : CRYPTO_MUTATION_OPS;
 export const MAX_PROPOSAL_ATTEMPTS = 64;
 export const MAX_COMPOUND_ATTEMPTS = 192;
 export const CRYPTO_MUTATOR = "CRYPTO_MUTATOR";
 
 /** True when `op` can change a spec in this state (regime-dependent ops are inert while the filter is off). */
-export function isCryptoOpEligible(spec: CryptoStrategySpec, op: CryptoMutationOp): boolean {
-  if (op === "adjust_breadth_filter" || op === "adjust_regime" || op === "adjust_risk_off_btc") return spec.regimeFilter.enabled;
+export function isCryptoOpEligible(spec: CryptoStrategySpec, op: CryptoMutationOp, profile: SearchProfile = "standard"): boolean {
+  if (profile === "defensive" ? !mutationOpsFor("defensive").includes(op) : (DEFENSIVE_ONLY_MUTATION_OPS as readonly string[]).includes(op)) return false;
+  if (op === "adjust_breadth_filter" || op === "adjust_regime" || op === "adjust_risk_off_btc" || op === "adjust_max_btc_drawdown") return spec.regimeFilter.enabled;
   return true;
 }
 
@@ -79,7 +96,7 @@ export function isCryptoOpEligible(spec: CryptoStrategySpec, op: CryptoMutationO
 export function isValidCryptoMutationOp(op: unknown): boolean {
   if (typeof op !== "string") return false;
   if (op === "seed" || op === "seed_restart") return true;
-  const ops: readonly string[] = CRYPTO_MUTATION_OPS;
+  const ops: readonly string[] = [...CRYPTO_MUTATION_OPS, ...DEFENSIVE_ONLY_MUTATION_OPS];
   if (ops.includes(op)) return true;
   const m = /^compound:([a-z_]+)\+([a-z_]+)$/u.exec(op);
   return !!m && m[1] !== m[2] && ops.includes(m[1]!) && ops.includes(m[2]!);
@@ -97,8 +114,8 @@ function stepSleeve(rng: Rng, x: number): number {
   return steps[clamp(at + (rng() < 0.5 ? -1 : 1), 0, steps.length - 1)]!;
 }
 
-export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutationOp, rng: Rng): CryptoStrategySpec {
-  if (!isCryptoOpEligible(parent, op)) throw new Error(`${CRYPTO_MUTATOR}:ineligible-op:${op}`);
+export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutationOp, rng: Rng, profile: SearchProfile = "standard"): CryptoStrategySpec {
+  if (!isCryptoOpEligible(parent, op, profile)) throw new Error(`${CRYPTO_MUTATOR}:ineligible-op:${op}`);
   const s = cloneCryptoSpec(parent);
   switch (op) {
     case "adjust_feature_weight": {
@@ -108,9 +125,14 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
       break;
     }
     case "add_or_drop_feature": {
-      const unused = CRYPTO_FEATURES.filter((f) => !s.terms.some((t) => t.feature === f));
+      const unused = (profile === "defensive" ? CRYPTO_FEATURES : STANDARD_SEARCH_FEATURES).filter((f) => !s.terms.some((t) => t.feature === f));
       if ((rng() < 0.5 && s.terms.length > 1) || s.terms.length >= MAX_TERMS || !unused.length) s.terms.splice(Math.floor(rng() * s.terms.length) % s.terms.length, 1);
-      else s.terms.push({ feature: pick(rng, unused), weight: rng() < 0.5 ? -0.5 : 0.5 });
+      else {
+        const feature = pick(rng, unused);
+        // Defensive: a raw-risk feature is only ever added as a penalty (negative weight).
+        const negative = rng() < 0.5 || (profile === "defensive" && (NEGATIVE_ONLY_FEATURES as readonly string[]).includes(feature));
+        s.terms.push({ feature, weight: negative ? -0.5 : 0.5 });
+      }
       break;
     }
     case "flip_direction": {
@@ -159,7 +181,7 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
     case "adjust_regime":
       if (rng() < 0.3) {
         const was = s.regimeFilter.feature;
-        s.regimeFilter.feature = pick(rng, REGIME_FEATURES.filter((f) => f !== was));
+        s.regimeFilter.feature = pick(rng, (profile === "defensive" ? DEFENSIVE_REGIME_FEATURES : REGIME_FEATURES).filter((f) => f !== was));
         // The drawdown regime lives on a different (negative) threshold scale: reset it when crossing scales.
         if (isDrawdownRegimeFeature(s.regimeFilter.feature) && !isDrawdownRegimeFeature(was)) s.regimeFilter.threshold = DD_REGIME_DEFAULT_THRESHOLD;
         else if (!isDrawdownRegimeFeature(s.regimeFilter.feature) && isDrawdownRegimeFeature(was)) s.regimeFilter.threshold = 0;
@@ -180,27 +202,44 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
       s.riskOffBtcWeight = stepSleeve(rng, s.riskOffBtcWeight ?? 0);
       break;
     case "adjust_stop":
-      if (s.stop.mode === "none" || rng() < 0.3) s.stop.mode = pick(rng, STOP_MODES.filter((m) => m !== s.stop.mode));
+      if (profile === "defensive") {
+        // Defensive: the stop is never switched off and stays inside its band.
+        if (s.stop.mode === "none" || rng() < 0.3) s.stop.mode = s.stop.mode === "fixed" ? "trailing" : "fixed";
+        else s.stop.pct = step(rng, s.stop.pct, 0.03, DEFENSIVE_STOP_PCT_MIN, DEFENSIVE_STOP_PCT_MAX);
+      } else if (s.stop.mode === "none" || rng() < 0.3) s.stop.mode = pick(rng, STOP_MODES.filter((m) => m !== s.stop.mode));
       else s.stop.pct = step(rng, s.stop.pct, 0.03, STOP_PCT_MIN, STOP_PCT_MAX);
       break;
+    case "adjust_max_btc_drawdown": {
+      const steps: readonly number[] = DEFENSIVE_MAX_DD_STEPS;
+      const cur = s.regimeFilter.maxBtcDrawdown720h ?? steps[2]!;
+      let at = 0;
+      for (let i = 1; i < steps.length; i += 1) if (Math.abs(steps[i]! - cur) < Math.abs(steps[at]! - cur)) at = i;
+      s.regimeFilter.maxBtcDrawdown720h = steps[clamp(at + (rng() < 0.5 ? -1 : 1), 0, steps.length - 1)]!;
+      break;
+    }
   }
   return s;
 }
 
-const eligibleOps = (spec: CryptoStrategySpec): CryptoMutationOp[] => CRYPTO_MUTATION_OPS.filter((op) => isCryptoOpEligible(spec, op));
+const eligibleOps = (spec: CryptoStrategySpec, profile: SearchProfile = "standard"): CryptoMutationOp[] => mutationOpsFor(profile).filter((op) => isCryptoOpEligible(spec, op, profile));
+
+/** Profile gate on a canonical child: the standard profile accepts anything valid; the defensive one only spec-compliant candidates. */
+const profileOk = (child: CryptoStrategySpec, profile: SearchProfile): boolean => profile !== "defensive" || defensiveSpecProblems(child).length === 0;
 
 /** One valid, canonical, never-seen child of `parent` (always different from it), or undefined when the space looks exhausted. */
-export function proposeCryptoChild(parent: CryptoStrategySpec, rng: Rng, seen: ReadonlySet<string>): { spec: CryptoStrategySpec; mutationOp: CryptoMutationOp } | undefined {
+export function proposeCryptoChild(parent: CryptoStrategySpec, rng: Rng, seen: ReadonlySet<string>, profile: SearchProfile = "standard"): { spec: CryptoStrategySpec; mutationOp: CryptoMutationOp } | undefined {
   const parentHash = hashCryptoSpec(parent);
-  const ops = eligibleOps(parent);
+  const ops = eligibleOps(parent, profile);
+  if (!ops.length) return undefined;
   for (let a = 0; a < MAX_PROPOSAL_ATTEMPTS; a += 1) {
     const op = pick(rng, ops);
     let child: CryptoStrategySpec;
     try {
-      child = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(parent, op, rng)));
+      child = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(parent, op, rng, profile)));
     } catch {
       continue;
     }
+    if (!profileOk(child, profile)) continue;
     const h = hashCryptoSpec(child);
     if (h !== parentHash && !seen.has(h)) return { spec: child, mutationOp: op };
   }
@@ -215,27 +254,31 @@ export const isGenuineCompound = (parentHash: string, midHash: string, childHash
  * Every step must really change the strategy: a first step that is a no-op (`mid === parent`, e.g. a bound-clamped
  * step) would mislabel a 1-step `<opB>` child as a compound, and a no-op second step (`child === mid`) a 1-step `<opA>`.
  */
-export function attemptCompoundChild(parent: CryptoStrategySpec, rng: Rng): { spec: CryptoStrategySpec; mutationOp: string } | undefined {
+export function attemptCompoundChild(parent: CryptoStrategySpec, rng: Rng, profile: SearchProfile = "standard"): { spec: CryptoStrategySpec; mutationOp: string } | undefined {
   const parentHash = hashCryptoSpec(parent);
-  const first = pick(rng, eligibleOps(parent));
+  const firstOps = eligibleOps(parent, profile);
+  if (!firstOps.length) return undefined;
+  const first = pick(rng, firstOps);
   let mid: CryptoStrategySpec;
   let child: CryptoStrategySpec;
   let second: CryptoMutationOp;
   try {
-    mid = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(parent, first, rng)));
-    second = pick(rng, eligibleOps(mid).filter((op) => op !== first));
-    child = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(mid, second, rng)));
+    mid = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(parent, first, rng, profile)));
+    second = pick(rng, eligibleOps(mid, profile).filter((op) => op !== first));
+    child = canonicalizeCryptoSpec(validateCryptoSpec(applyCryptoMutation(mid, second, rng, profile)));
   } catch {
     return undefined;
   }
+  // Defensive: neither the intermediate nor the final candidate may leave the profile.
+  if (!profileOk(mid, profile) || !profileOk(child, profile)) return undefined;
   if (!isGenuineCompound(parentHash, hashCryptoSpec(mid), hashCryptoSpec(child))) return undefined;
   return { spec: child, mutationOp: `compound:${first}+${second}` };
 }
 
 /** A valid, canonical, never-seen compound child of `parent`, or undefined when no attempt found one. */
-export function proposeCompoundChild(parent: CryptoStrategySpec, rng: Rng, seen: ReadonlySet<string>): { spec: CryptoStrategySpec; mutationOp: string } | undefined {
+export function proposeCompoundChild(parent: CryptoStrategySpec, rng: Rng, seen: ReadonlySet<string>, profile: SearchProfile = "standard"): { spec: CryptoStrategySpec; mutationOp: string } | undefined {
   for (let a = 0; a < MAX_COMPOUND_ATTEMPTS; a += 1) {
-    const c = attemptCompoundChild(parent, rng);
+    const c = attemptCompoundChild(parent, rng, profile);
     if (c && !seen.has(hashCryptoSpec(c.spec))) return c;
   }
   return undefined;

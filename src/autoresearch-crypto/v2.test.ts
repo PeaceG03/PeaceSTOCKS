@@ -24,6 +24,7 @@ import { rankPairsAt, simulateCryptoWindow } from "./simulator";
 import type { CryptoStrategySpec } from "./spec";
 import { fakeFetch, syntheticCandles, syntheticColumnar, wireRows } from "./test-fixtures";
 import { UNIVERSE_V2 } from "./universe";
+import { assertDefensiveSpec } from "./defensive";
 import { runV2 } from "./v2-cli";
 import { syncCryptoV2Cache } from "./v2-sync-cli";
 import { CRYPTO_V2_LEDGER_MANIFEST, CRYPTO_V2_LEDGER_PROFILE, CRYPTO_V2_LEDGER_REL, CRYPTO_V2_UNIVERSE_SIZE } from "./v2";
@@ -298,4 +299,32 @@ test("v1 files are untouched by v2: the four v1 cache-key files do not mention v
     assert.doesNotMatch(t, /UNIVERSE_V2|crypto-v2|v2-sync/u, f);
   }
   assert.equal(UNIVERSE.length, 12);
+});
+
+test("v2 CLI `--profile`: default standard (summary unchanged), defensive stamps searchProfile and logs only defensive-compliant seeds, anything else is refused", () => {
+  const cache = mkdtempSync(join(tmpdir(), "crypto-v2-cache-prof-"));
+  writeCryptoCache(cache, V2);
+  const args = (extra: Record<string, string> = {}): string[] => {
+    const a = { cache, "ledger-dir": fresh(), out: join(mkdtempSync(join(tmpdir(), "crypto-v2-out-")), "summary.json"), seed: "1", "max-trials": "2", "max-seconds": "600", "cost-bps": "50", "execution-delay-bars": "1", "run-id": "v2-prof", ...extra };
+    return Object.entries(a).flatMap(([k, v]) => [`--${k}`, v]);
+  };
+  const outOf = (a: string[]): Record<string, unknown> => JSON.parse(readFileSync(a[a.indexOf("--out") + 1]!, "utf8")) as Record<string, unknown>;
+  assert.throws(() => runV2(args({ profile: "aggressive" })), /profile-must-be-standard-or-defensive/u);
+  assert.throws(() => runV2(args({ profile: "" })), /profile-must-be-standard-or-defensive/u);
+  const std = args();
+  runV2(std);
+  assert.equal("searchProfile" in outOf(std), false);
+  const explicit = args({ profile: "standard" });
+  runV2(explicit);
+  assert.equal("searchProfile" in outOf(explicit), false);
+  const def = args({ profile: "defensive" });
+  runV2(def);
+  const s = outOf(def);
+  assert.equal(s.searchProfile, "defensive");
+  assert.equal(s.heldOutEvaluated, false);
+  assert.equal(s.delistedCoverage, "MISSING");
+  assert.doesNotMatch(readFileSync(def[def.indexOf("--out") + 1]!, "utf8"), /-USD|PROVEN/u);
+  const ledger = readFileSync(join(def[def.indexOf("--ledger-dir") + 1]!, "trials.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { spec: CryptoStrategySpec });
+  assert.equal(ledger.length, 2);
+  for (const r of ledger) assertDefensiveSpec(r.spec);
 });

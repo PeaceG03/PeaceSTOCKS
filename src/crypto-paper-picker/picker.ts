@@ -35,6 +35,7 @@ export type PaperReason =
   | "REBALANCE"
   | "STOP_EXIT"
   | "REGIME_RISK_OFF"
+  | "REGIME_RISK_OFF_EXIT"
   | "HYSTERESIS_HOLD"
   | "MIN_HOLD_LOCK"
   | "BELOW_REBALANCE_BAND"
@@ -77,6 +78,10 @@ export interface PickSheet extends CryptoPaperStamps {
   regime: Regime;
   btcTrend: { feature: string; value: number | null; threshold: number };
   btcDrawdown720h: number | null;
+  /** Only when the candidate sets `maxBtcDrawdown720h`: the circuit-breaker level and whether it is tripped at the as-of bar. */
+  drawdownBreaker?: { maxBtcDrawdown720h: number; tripped: boolean };
+  /** Only when the candidate sets `exitOnRegimeOff`: true when this bar queued an immediate risk-off exit (fills at the next open). */
+  regimeExit?: boolean;
   rebalanceDue: boolean;
   rebalanceApplied: boolean;
   nextRebalanceBarUtc: string;
@@ -234,6 +239,32 @@ export function runCryptoPaperPicker(input: PickerInput): PickerRun {
       for (const [i, p] of next) pend.set(i, p);
     }
   }
+  // exitOnRegimeOff: a risk-off as-of bar queues the risk-off target immediately (next-open fill), regardless of the rebalance
+  // cadence / minHoldBars / band. Mirrors step 5b of the simulator (which cannot act on the final bar of a replay window).
+  let regimeExit = false;
+  if (spec.regimeFilter.exitOnRegimeOff === true && riskOffNow && !rebalanceApplied) {
+    const { target } = targetWeightsAt(d, f, spec, t, { drift, ageBars, stopped });
+    for (const i of stopped) target[i] = 0;
+    const next = new Map<number, { target: number; execBar: number }>();
+    let fresh = false;
+    target.forEach((x, i) => {
+      if (stopped.has(i)) next.set(i, pend.get(i)!);
+      else if (Math.abs(x - drift[i]!) > EPS) {
+        const inFlight = pend.get(i);
+        if (inFlight && Math.abs(inFlight.target - x) <= EPS) next.set(i, inFlight);
+        else {
+          next.set(i, { target: x, execBar: t + engine.executionDelayBars });
+          fresh = true;
+        }
+      }
+    });
+    if (fresh) {
+      regimeExit = true;
+      decided = target;
+      pend.clear();
+      for (const [i, p] of next) pend.set(i, p);
+    }
+  }
   const { score, ranked } = rankPairsAt(d, f, spec, t);
   const rankOf = new Map(ranked.map((i, k) => [i, k + 1]));
   const core = spec.btcCoreWeight ?? 0;
@@ -253,7 +284,7 @@ export function runCryptoPaperPicker(input: PickerInput): PickerRun {
     } else if (order && Math.abs(tgt - cur) > EPS) {
       action = tgt > cur ? "BUY" : "SELL";
       if (!decided) reason = "CARRIED_ORDER";
-      else if (riskOffNow) reason = i === b && tgt > 0 ? "RISK_OFF_BTC" : "REGIME_RISK_OFF";
+      else if (riskOffNow) reason = i === b && tgt > 0 ? "RISK_OFF_BTC" : regimeExit ? "REGIME_RISK_OFF_EXIT" : "REGIME_RISK_OFF";
       else if (cur <= EPS) reason = i === b && core > 0 && !((rankOf.get(i) ?? Number.POSITIVE_INFINITY) <= spec.topK) ? "BTC_CORE" : "TOP_K_ENTRY";
       else reason = "REBALANCE";
     } else {
@@ -322,6 +353,10 @@ export function runCryptoPaperPicker(input: PickerInput): PickerRun {
     regime,
     btcTrend: { feature: trendFeature, value: Number.isFinite(trendValue) ? r(trendValue, 1e-4) : null, threshold: spec.regimeFilter.threshold },
     btcDrawdown720h: Number.isFinite(dd) ? r(dd, 1e-4) : null,
+    ...(spec.regimeFilter.maxBtcDrawdown720h != null
+      ? { drawdownBreaker: { maxBtcDrawdown720h: spec.regimeFilter.maxBtcDrawdown720h, tripped: !(Number.isFinite(dd) && dd >= spec.regimeFilter.maxBtcDrawdown720h) } }
+      : {}),
+    ...(spec.regimeFilter.exitOnRegimeOff === true ? { regimeExit } : {}),
     rebalanceDue,
     rebalanceApplied,
     nextRebalanceBarUtc: isoOf(d.startMs + nextRebalance * g),
@@ -409,6 +444,8 @@ export function renderPickSheetMarkdown(s: PickSheet): string {
     `- As of (completed bar, UTC): ${s.asOfBarUtc}; paper fills at the open of ${s.fillBarUtc} (${s.engine.executionDelayBars}-bar delay)`,
     `- Inception: ${s.inceptionBarUtc}; next rebalance bar: ${s.nextRebalanceBarUtc}; rebalance due now: ${s.rebalanceDue ? "yes" : "no"} (applied: ${s.rebalanceApplied ? "yes" : "no"})`,
     `- Regime: **${s.regime}** (BTC ${s.btcTrend.feature} = ${s.btcTrend.value ?? "n/a"} vs threshold ${s.btcTrend.threshold}; BTC 30d drawdown ${s.btcDrawdown720h ?? "n/a"})`,
+    ...(s.drawdownBreaker ? [`- BTC drawdown circuit breaker: ${s.drawdownBreaker.maxBtcDrawdown720h} (${s.drawdownBreaker.tripped ? "TRIPPED: strictly risk-off" : "not tripped"})`] : []),
+    ...(s.regimeExit !== undefined ? [`- Exit on regime-off: ${s.regimeExit ? "YES, immediate risk-off exit queued (fills at the next open, REGIME_RISK_OFF_EXIT)" : "armed, no exit queued this bar"}`] : []),
     `- Paper equity ${usd(s.equityUsd)} (notional ${usd(s.notionalUsd)}): invested ${usd(s.investedUsd)}, cash ${usd(s.cashUsd)} -> target invested ${usd(s.targetInvestedUsd)}, cash ${usd(s.targetCashUsd)}`,
     `- Estimated fees ${usd(s.estFeesUsd)} at ${s.engine.costBpsPerSide} bps per side${s.engine.costSensitivityOnly ? " (COST SENSITIVITY ONLY — below the 50 bps default)" : ""}`,
     "",
