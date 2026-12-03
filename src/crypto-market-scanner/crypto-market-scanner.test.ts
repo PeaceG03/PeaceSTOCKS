@@ -13,6 +13,8 @@ import { parseScannerArgs, runScannerCli } from "./cli";
 import {
   assertAllowedUrl,
   DAY_MS,
+  fetchTickers,
+  parseTicker,
   discoverLiquidUsdUniverse,
   isPeggedStableLike,
   latestDailyAsOfMs,
@@ -23,8 +25,12 @@ import {
   type Bar,
   type ScannedPair,
 } from "./discovery";
-import { assertCostBps, computeMetrics, evaluateDipRebound, scanDipRebound } from "./dip-rebound";
-import { assertScannerReport, type ScannerReport } from "./report";
+import { assertCostBps, computeMetrics, costModel, estimateSlippagePct, evaluateDipRebound, netRiskReward, repriceWithTicker, scanDipRebound } from "./dip-rebound";
+import { assertControlReport, clusterStats, fnv1a, mulberry32, runControl, SURVIVORSHIP_BIAS_NOTE, tCritical95 } from "./control";
+import type { ArenaSummary } from "../crypto-paper-picker/arena";
+import { assertScannerReport, isUnavailable, sanitizeError, type Lane1Ok, type ScannerReport } from "./report";
+const L1 = (j: ScannerReport): Lane1Ok => j.shortTermDipRebound as Lane1Ok;
+const L2 = (j: ScannerReport): ArenaSummary => j.longTermSwingArena as ArenaSummary;
 
 const REPO = process.cwd();
 const NOW = Date.parse("2026-12-03T05:30:00Z");
@@ -90,7 +96,7 @@ const SPECS: Spec[] = [
 ];
 const specOf = (id: string): Spec | undefined => SPECS.find((s) => s.id === id);
 
-function fakeMarket(opts: { rate429Once?: boolean; failOn?: string } = {}) {
+function fakeMarket(opts: { rate429Once?: boolean; failOn?: string; failProducts?: boolean; failHourly?: boolean; tickers?: Record<string, { bid: string; ask: string } | "fail" | "junk"> } = {}) {
   const hourly = fakeCoinbase({ pairs: UNIVERSE_V2 });
   const urls: string[] = [];
   let served429 = false;
@@ -98,6 +104,16 @@ function fakeMarket(opts: { rate429Once?: boolean; failOn?: string } = {}) {
     urls.push(url);
     const u = new URL(url);
     const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => ({ status, headers: { get: (n: string) => headers[n.toLowerCase()] ?? null }, text: async () => (typeof body === "string" ? body : JSON.stringify(body)) });
+    if (opts.failProducts && u.pathname === "/products") return json("", 500);
+    const tk = /^\/products\/([A-Z0-9]+-USD)\/ticker$/u.exec(u.pathname);
+    if (tk) {
+      const t = opts.tickers?.[tk[1]!];
+      if (t === "fail") return json("", 500);
+      if (t === "junk") return json({ bid: "x", ask: "0" });
+      const last = specOf(tk[1]!)?.closes?.at(-1) ?? 1;
+      return json(t ?? { bid: String(last * 0.9995), ask: String(last * 1.0005) });
+    }
+    if (opts.failHourly && u.pathname.endsWith("/candles") && u.searchParams.get("granularity") === "3600") return json("", 500);
     if (u.pathname === "/products") {
       return json(
         SPECS.map((s) => {
@@ -254,7 +270,7 @@ test("classification: stabilizing vs falling knife vs collapse / rug guardrail; 
   assert.ok(knife.ok && knife.pick.status === "WATCHLIST_FALLING_KNIFE");
   assert.deepEqual(evaluateDipRebound(pairOf("RUGX-USD", bars(RUG)), ASOF, 50, MIN_VOL), { ok: false, reason: "COLLAPSE_RUG_RISK" });
   // stabilization is not hidden by a mere green candle when the fresh low is a sharp red bar; a green last bar is stabilizing
-  assert.deepEqual(Object.keys(p).sort(), ["atr14Pct", "barsAvailable90d", "closeUsd", "costBpsPerSide", "drawdownFrom90dHigh", "entryZoneUsd", "feeHurdleNote", "guardrailNotes", "high30d", "high90d", "invalidationStopUsd", "liveReady", "low30d", "medianDollarVol30d", "netReboundRoomTo30dHighPct", "netReboundRoomToMidPct", "pctAbove30dLow", "posIn30dRange", "productId", "proven", "reboundRoom30d", "reboundRoom90d", "ret1d", "ret3d", "ret7d", "rewardToMidNetPct", "riskRewardToMidNet", "riskToStopPct", "roundTripFeePct", "status", "targetZoneUsd", "volume24hUsd"].sort());
+  assert.deepEqual(Object.keys(p).sort(), ["atr14Pct", "barsAvailable90d", "breakEvenGrossMovePct", "closeUsd", "costBpsPerSide", "drawdownFrom90dHigh", "entryZoneUsd", "feeHurdleNote", "guardrailNotes", "high30d", "high90d", "invalidationStopUsd", "liveReady", "low30d", "medianDollarVol30d", "netReboundRoomTo30dHighPct", "netReboundRoomToMidPct", "pctAbove30dLow", "posIn30dRange", "productId", "proven", "reboundRoom30d", "reboundRoom90d", "ret1d", "ret3d", "ret7d", "rewardToMidGrossPct", "rewardToMidNetPct", "riskRewardToMidNet", "riskToStopPct", "roundTripFeePct", "slippageBps", "slippagePct", "spreadBps", "spreadPct", "spreadSource", "status", "targetZoneUsd", "totalRoundTripCostPct", "volume24hUsd"].sort());
   assert.deepEqual([p.proven, p.liveReady, p.costBpsPerSide, p.roundTripFeePct], [false, false, 50, 0.01]);
   const m = computeMetrics(bars(STAB), ASOF)!;
   const mid = m.low30d + 0.5 * (m.high30d - m.low30d);
@@ -265,10 +281,13 @@ test("classification: stabilizing vs falling knife vs collapse / rug guardrail; 
   const buf = Math.min(0.08, Math.max(0.02, 0.5 * m.atr14Pct));
   assert.equal(p.invalidationStopUsd, Number((m.low30d * (1 - buf)).toPrecision(10)));
   const netMid = (mid - 60) / 60 - 0.01;
-  assert.ok(Math.abs(p.netReboundRoomToMidPct - netMid) < 1e-6 && Math.abs(p.rewardToMidNetPct - netMid) < 1e-6);
+  assert.ok(Math.abs(p.netReboundRoomToMidPct - netMid) < 1e-6 && Math.abs(p.rewardToMidGrossPct - (netMid + 0.01)) < 1e-6);
   assert.ok(Math.abs(p.netReboundRoomTo30dHighPct - (m.reboundRoom30d - 0.01)) < 1e-6);
   assert.ok(Math.abs(p.riskToStopPct - (60 - p.invalidationStopUsd) / 60) < 1e-6);
-  assert.ok(Math.abs(p.riskRewardToMidNet - netMid / p.riskToStopPct) < 1e-4);
+  const total = 0.01 + 0.002 + estimateSlippagePct(10_000, 4_000_000);
+  assert.ok(Math.abs(p.totalRoundTripCostPct - total) < 1e-6 && p.spreadSource === "FALLBACK_CONSERVATIVE" && p.spreadBps === 20);
+  assert.ok(Math.abs(p.rewardToMidNetPct - (netMid + 0.01 - total)) < 1e-6);
+  assert.ok(Math.abs(p.riskRewardToMidNet - (netMid + 0.01 - total) / (p.riskToStopPct + total)) < 1e-4, "same total cost in numerator and denominator");
   assert.ok(p.netReboundRoomToMidPct >= 0.03 && p.netReboundRoomTo30dHighPct >= 0.08);
   assert.match(p.feeHurdleNote, /1\.00%/u);
   assert.ok(p.guardrailNotes.length >= 4 && p.guardrailNotes.some((n) => /liquidity/u.test(n)) && p.guardrailNotes.some((n) => /stabiliz/u.test(n)));
@@ -361,13 +380,13 @@ test("CLI run: both lanes in one invocation, two 0600 files outside the repo, pr
   assert.deepEqual([json.proven, json.liveReady, json.delistedCoverage, json.costBps, json.executionDelayBars, json.paperOnly, json.zeroLiveOrders], [false, false, "MISSING", 50, 1, true, true]);
   assert.match(json.exploratoryDisclaimer, /not proven/u);
   assert.equal(json.asOfDailyBarUtc, "2026-12-03T00:00:00Z");
-  assert.equal(json.universeFunnel.scannedPairs, 4);
-  assert.deepEqual(json.shortTermDipRebound.candidates.map((p) => p.productId), ["STAB-USD"]);
-  assert.deepEqual(json.shortTermDipRebound.fallingKnifeWatchlist.map((p) => p.productId), ["KNIFE-USD"]);
-  assert.ok(json.shortTermDipRebound.screenedOutCounts.COLLAPSE_RUG_RISK === 1 && json.shortTermDipRebound.screenedOutCounts.NOT_NEAR_30D_LOW === 1);
-  assert.deepEqual(json.longTermSwingArena.roster.map((r) => r.candidateId), ["crypto_v2_def_seq308", "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors"]);
-  assert.ok(json.longTermSwingArena.roster.every((r) => r.proven === false && r.liveReady === false));
-  assert.deepEqual([json.longTermSwingArena.engine.costBpsPerSide, json.longTermSwingArena.engine.executionDelayBars, json.longTermSwingArena.dryRun], [50, 1, true]);
+  assert.equal(json.universeFunnel!.scannedPairs, 4);
+  assert.deepEqual(L1(json).candidates.map((p) => p.productId), ["STAB-USD"]);
+  assert.deepEqual(L1(json).fallingKnifeWatchlist.map((p) => p.productId), ["KNIFE-USD"]);
+  assert.ok(L1(json).screenedOutCounts.COLLAPSE_RUG_RISK === 1 && L1(json).screenedOutCounts.NOT_NEAR_30D_LOW === 1);
+  assert.deepEqual(L2(json).roster.map((r) => r.candidateId), ["crypto_v2_def_seq308", "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors"]);
+  assert.ok(L2(json).roster.every((r) => r.proven === false && r.liveReady === false));
+  assert.deepEqual([L2(json).engine.costBpsPerSide, L2(json).engine.executionDelayBars, L2(json).dryRun], [50, 1, true]);
   assert.doesNotThrow(() => assertScannerReport(json));
   assert.match(md, /^# PAPER \/ RESEARCH ONLY — NOT PROVEN — ZERO LIVE ORDERS/u);
   for (const h of ["### Universe discovery funnel", "## Lane 1: short-term dip-rebound", "### Stabilizing candidates (1 found, showing 1)", "### Falling-knife watchlist, WAIT_FOR_STABILIZATION (1 found", "## Lane 2: long-term patient hold / swing arena", "### Screened out"]) assert.ok(md.includes(h), h);
@@ -397,8 +416,8 @@ test("higher cost shrinks Lane 1 through the fee hurdle in the same run; the are
   await run(["run", "--out-dir", out, "--cost-bps", "500"]);
   const json = JSON.parse(readFileSync(join(out, "scanner-report-20261203T000000Z.json"), "utf8")) as ScannerReport;
   assert.equal(json.costBps, 500);
-  assert.equal(json.longTermSwingArena.engine.costBpsPerSide, 500);
-  for (const p of [...json.shortTermDipRebound.candidates, ...json.shortTermDipRebound.fallingKnifeWatchlist]) assert.ok(p.roundTripFeePct === 0.1 && p.netReboundRoomToMidPct >= 0.03);
+  assert.equal(L2(json).engine.costBpsPerSide, 500);
+  for (const p of [...L1(json).candidates, ...L1(json).fallingKnifeWatchlist]) assert.ok(p.roundTripFeePct === 0.1 && p.netReboundRoomToMidPct >= 0.03);
 });
 
 /* ------------------------------ workflow static policy ------------------------------ */
@@ -457,4 +476,237 @@ test("crypto-market-scanner.yml: inputs, floors, runner-temp output, step summar
   assert.ok(c.indexOf("cli.ts check --dir") < c.indexOf("GITHUB_STEP_SUMMARY"));
   const sched = readFileSync(new URL("../workflow-schedule-policy.test.ts", import.meta.url), "utf8");
   assert.match(sched, /"crypto-market-scanner\.yml"/u);
+});
+
+/* ------------------------------ cost model (Item 3) ------------------------------ */
+
+test("cost model: net R:R uses the same total cost in numerator and denominator; slippage is size/volume dependent; break-even is exact", () => {
+  assert.equal(netRiskReward(0.2, 0.1, 0.02), 0.18 / 0.12);
+  assert.throws(() => netRiskReward(0.2, 0, 0), /non-positive-denominator/u);
+  const base = estimateSlippagePct(10_000, 1_000_000);
+  assert.equal(base, 0.0005);
+  assert.ok(Math.abs(estimateSlippagePct(40_000, 1_000_000) - 0.001) < 1e-12, "x4 notional = x2 slippage");
+  assert.ok(estimateSlippagePct(10_000, 250_000) > estimateSlippagePct(10_000, 4_000_000) && estimateSlippagePct(10_000, 1) === estimateSlippagePct(10_000, 250_000), "thin volume costs more, floored at $250k");
+  assert.equal(estimateSlippagePct(1, 1e12), 0.0002);
+  assert.equal(estimateSlippagePct(1e7, 250_000), 0.01);
+  const live = costModel({ costBpsPerSide: 50, volume24hUsd: 1_000_000, notionalUsd: 10_000, ticker: { bid: 99, ask: 101 } });
+  assert.equal(live.spreadSource, "COINBASE_TICKER");
+  assert.ok(Math.abs(live.spreadPct - 0.02) < 1e-12, "(ask - bid) / mid");
+  assert.ok(Math.abs(live.totalRoundTripCostPct - (0.01 + 0.02 + 0.0005)) < 1e-12);
+  assert.ok(Math.abs((1 + live.breakEvenGrossMovePct) * (1 - live.totalRoundTripCostPct) - 1) < 1e-12, "(1 + move) * (1 - cost) = 1");
+  for (const bad of [{ bid: 0, ask: 1 }, { bid: 2, ask: 1 }, { bid: Number.NaN, ask: 1 }, undefined]) {
+    const f = costModel({ costBpsPerSide: 50, volume24hUsd: 1_000_000, notionalUsd: 10_000, ticker: bad });
+    assert.deepEqual([f.spreadSource, f.spreadPct], ["FALLBACK_CONSERVATIVE", 0.002]);
+  }
+  assert.throws(() => costModel({ costBpsPerSide: 49, volume24hUsd: 1e6, notionalUsd: 1e4 }), /cost-bps-below-50/u);
+  // a wide live spread lowers R:R but never changes the screen result
+  const e = evaluateDipRebound(pairOf("STAB-USD", bars(STAB)), ASOF, 50, MIN_VOL);
+  assert.ok(e.ok);
+  const wide = repriceWithTicker(e.ok ? e.pick : undefined!, { bid: 59, ask: 61 }, 10_000);
+  const narrow = repriceWithTicker(e.ok ? e.pick : undefined!, { bid: 59.99, ask: 60.01 }, 10_000);
+  assert.ok(wide.riskRewardToMidNet < narrow.riskRewardToMidNet && wide.breakEvenGrossMovePct > narrow.breakEvenGrossMovePct);
+  assert.equal(wide.spreadSource, "COINBASE_TICKER");
+  assert.deepEqual([wide.status, wide.netReboundRoomToMidPct, wide.netReboundRoomTo30dHighPct], [e.ok ? e.pick.status : "", e.ok ? e.pick.netReboundRoomToMidPct : 0, e.ok ? e.pick.netReboundRoomTo30dHighPct : 0]);
+  assert.match(wide.feeHurdleNote, /COINBASE_TICKER/u);
+  assert.match(wide.feeHurdleNote, /break-even gross move/u);
+  assert.ok(wide.spreadBps > 300 && wide.slippageBps > 0);
+});
+
+test("ticker: bid/ask parsing, strict URL allowlist, non-fatal conservative fallback, only the shown picks are requested", async () => {
+  assert.deepEqual(parseTicker('{"bid":"1.5","ask":"1.6","price":"1.55"}'), { bid: 1.5, ask: 1.6 });
+  for (const bad of ["nope", "[]", '{"bid":"0","ask":"1"}', '{"bid":"2","ask":"1"}', '{"bid":"x","ask":"1"}', '{"bid":"-1","ask":"1"}', "{}"]) assert.equal(parseTicker(bad), undefined, bad);
+  assert.doesNotThrow(() => assertAllowedUrl("https://api.exchange.coinbase.com/products/BTC-USD/ticker"));
+  for (const bad of ["https://api.exchange.coinbase.com/products/BTC-USD/ticker?x=1", "https://api.exchange.coinbase.com/products/BTC-EUR/ticker", "https://api.exchange.coinbase.com/products/btc-USD/ticker", "https://api.exchange.coinbase.com/products/BTC-USD/ticker/x", "https://api.exchange.coinbase.com/products/BTC-USD/book", "http://api.exchange.coinbase.com/products/BTC-USD/ticker"]) assert.throws(() => assertAllowedUrl(bad), /url-not-allowlisted/u, bad);
+  const fm = fakeMarket({ tickers: { "KNIFE-USD": "fail", "RUGX-USD": "junk", "STAB-USD": { bid: "59.9", ask: "60.1" } } });
+  const r = await fetchTickers(["STAB-USD", "KNIFE-USD", "RUGX-USD", "STAB-USD"], { fetchImpl: fm.fetchImpl, sleep: fm.sleep, minIntervalMs: 0, maxRetries: 1 });
+  assert.deepEqual([r.requested, r.fallbacks], [3, 2]);
+  assert.deepEqual([...r.tickers.keys()], ["STAB-USD"]);
+  assert.ok(fm.urls.filter((u) => u.includes("/ticker")).every((u) => /\/products\/(STAB|KNIFE|RUGX)-USD\/ticker$/u.test(u)));
+});
+
+test("CLI: tickers only for shown picks; live spread vs fallback land in JSON and Markdown; ticker failure is non-fatal", async () => {
+  const out = join(tmp(), "scan");
+  const fm = fakeMarket({ tickers: { "KNIFE-USD": "fail", "STAB-USD": { bid: "59.7", ask: "60.3" } } });
+  await run(["run", "--out-dir", out], fm);
+  const json = JSON.parse(readFileSync(join(out, "scanner-report-20261203T000000Z.json"), "utf8")) as ScannerReport;
+  const stab = L1(json).candidates[0]!;
+  const knife = L1(json).fallingKnifeWatchlist[0]!;
+  assert.equal(stab.spreadSource, "COINBASE_TICKER");
+  assert.ok(Math.abs(stab.spreadPct - 0.01) < 1e-6 && stab.spreadBps === 100);
+  assert.equal(knife.spreadSource, "FALLBACK_CONSERVATIVE");
+  assert.equal(knife.spreadBps, 20);
+  assert.deepEqual(L1(json).tickers, { requested: 2, fallbackConservative: 1 });
+  assert.deepEqual([...new Set(fm.urls.filter((u) => u.includes("/ticker")))].sort(), ["https://api.exchange.coinbase.com/products/KNIFE-USD/ticker", "https://api.exchange.coinbase.com/products/STAB-USD/ticker"]);
+  const md = readFileSync(join(out, "scanner-report-20261203T000000Z.md"), "utf8");
+  assert.match(md, /Break-even gross/u);
+  assert.match(md, /\| STAB-USD \|.*\| 1\.00% \|/u);
+  assert.match(md, /\| KNIFE-USD \|.*\| 0\.20%\* \|/u);
+});
+
+/* ------------------------------ lane isolation (Item 4) ------------------------------ */
+
+test("lane isolation: Lane 1 failure keeps Lane 2; Lane 2 failure keeps Lane 1; both failing writes the error report and exits non-zero", async () => {
+  const args = (o: string): string[] => ["run", "--out-dir", o];
+  const read = (o: string): { json: ScannerReport; md: string } => ({ json: JSON.parse(readFileSync(join(o, "scanner-report-20261203T000000Z.json"), "utf8")) as ScannerReport, md: readFileSync(join(o, "scanner-report-20261203T000000Z.md"), "utf8") });
+  // Lane 1 down (products endpoint 500)
+  const o1 = join(tmp(), "a");
+  const a = await run(args(o1), fakeMarket({ failProducts: true }));
+  const r1 = read(o1);
+  assert.ok(isUnavailable(r1.json.shortTermDipRebound) && /http-500/u.test((r1.json.shortTermDipRebound as { error: string }).error));
+  assert.equal(r1.json.universeFunnel, null);
+  assert.equal(r1.json.partialFailure, true);
+  assert.equal(L2(r1.json).roster.length, 4);
+  assert.match(r1.md, /LANE 1 UNAVAILABLE: .*http-500/u);
+  assert.match(r1.md, /\| crypto_btc_trend_cash \|/u);
+  assert.doesNotMatch(r1.md, /LANE 2 UNAVAILABLE/u);
+  assert.match(a.lines.join("\n"), /lane1 UNAVAILABLE/u);
+  assert.equal(await runScannerCli(["check", "--dir", o1], { log: () => undefined }), 0, "partial report is valid");
+  // Lane 2 down (hourly candles 500)
+  const o2 = join(tmp(), "b");
+  await run(args(o2), fakeMarket({ failHourly: true }));
+  const r2 = read(o2);
+  assert.ok(isUnavailable(r2.json.longTermSwingArena));
+  assert.equal(r2.json.partialFailure, true);
+  assert.deepEqual(L1(r2.json).candidates.map((p) => p.productId), ["STAB-USD"]);
+  assert.match(r2.md, /LANE 2 UNAVAILABLE/u);
+  assert.match(r2.md, /\| STAB-USD \|/u);
+  assert.doesNotMatch(r2.md, /LANE 1 UNAVAILABLE/u);
+  assert.equal(await runScannerCli(["check", "--dir", o2], { log: () => undefined }), 0);
+  for (const r of [r1, r2]) assert.deepEqual([r.json.proven, r.json.liveReady, r.json.delistedCoverage, r.json.costBps, r.json.executionDelayBars], [false, false, "MISSING", 50, 1]);
+  // both down: error report is written, exit code 1
+  const o3 = join(tmp(), "c");
+  const lines: string[] = [];
+  const fm = fakeMarket({ failProducts: true, failHourly: true });
+  const code = await runScannerCli(args(o3), { fetchImpl: fm.fetchImpl, sleep: fm.sleep, nowMs: NOW, repoRoot: REPO, log: (l) => lines.push(l), minIntervalMs: 0 });
+  assert.equal(code, 1);
+  const r3 = read(o3);
+  assert.ok(isUnavailable(r3.json.shortTermDipRebound) && isUnavailable(r3.json.longTermSwingArena) && r3.json.partialFailure);
+  assert.equal(await runScannerCli(["check", "--dir", o3], { log: () => undefined }), 0, "the error report itself is well formed");
+  // tampering: a partial report must keep its stamps, error text and flag
+  const t = JSON.parse(readFileSync(join(o1, "scanner-report-20261203T000000Z.json"), "utf8")) as Record<string, unknown>;
+  assert.throws(() => assertScannerReport({ ...t, partialFailure: false }), /partial-failure-flag/u);
+  assert.throws(() => assertScannerReport({ ...t, liveReady: true }), /report:stamps/u);
+  assert.throws(() => assertScannerReport({ ...t, shortTermDipRebound: { status: "UNAVAILABLE", error: "" } }), /unavailable-error/u);
+  assert.throws(() => assertScannerReport({ ...t, universeFunnel: L1(JSON.parse(readFileSync(join(o2, "scanner-report-20261203T000000Z.json"), "utf8")) as ScannerReport) }), /funnel-with-unavailable/u);
+  assert.equal(sanitizeError(new Error("boom https://x.example/a?k=v\nline\u0000two")), "boom <url> line two");
+  assert.equal(sanitizeError("x".repeat(500)).length, 200);
+});
+
+/* ------------------------------ random-selection control (Items 1 and 2) ------------------------------ */
+
+test("control: deterministic PRNG, t quantiles and cluster statistics", () => {
+  assert.equal(fnv1a("a"), 0xe40c292c);
+  const g = mulberry32(42);
+  const h = mulberry32(42);
+  const xs = Array.from({ length: 5 }, () => g());
+  assert.deepEqual(xs, Array.from({ length: 5 }, () => h()));
+  assert.ok(xs.every((x) => x >= 0 && x < 1));
+  assert.ok(Math.abs(tCritical95(1) - 12.7062) < 1e-4 && Math.abs(tCritical95(2) - 4.3027) < 1e-4);
+  assert.ok(Math.abs(tCritical95(5) - 2.5706) < 0.005 && Math.abs(tCritical95(30) - 2.0423) < 0.001 && Math.abs(tCritical95(1000) - 1.9623) < 0.001);
+  const c = clusterStats([0.01, 0.03, 0.02, 0.0, 0.04]);
+  assert.deepEqual([c.n, c.mean], [5, 0.02]);
+  const sd = Math.sqrt((1e-4 + 1e-4 + 0 + 4e-4 + 4e-4) / 4);
+  assert.ok(Math.abs(c.stdError! - sd / Math.sqrt(5)) < 1e-6 && Math.abs(c.tStat! - 0.02 / (sd / Math.sqrt(5))) < 1e-3);
+  assert.ok(Math.abs(c.ci95!.high - (0.02 + tCritical95(4) * (sd / Math.sqrt(5)))) < 1e-5);
+  assert.deepEqual(clusterStats([]), { n: 0, mean: null, stdError: null, tStat: null, ci95: null });
+  assert.equal(clusterStats([0.1]).ci95, null);
+});
+
+/** Synthetic universe: `n` pairs that dip then bounce, with different phases so screened-in sets vary by date. */
+function controlUniverse(): ScannedPair[] {
+  const out: ScannedPair[] = [];
+  for (let k = 0; k < 8; k += 1) {
+    const closes: number[] = [];
+    let px = 100;
+    for (let i = 0; i < 280; i += 1) {
+      const cyc = (i + k * 11) % 45; // 45-day cycle: 30 days of decline then 15 days of recovery
+      px *= cyc < 30 ? 0.992 - (k % 3) * 0.002 : 1.012 + (k % 2) * 0.004;
+      closes.push(px);
+    }
+    out.push(pairOf(`C${k}-USD`, bars(closes, { dollarVol: 8_000_000 }), 8_000_000));
+  }
+  return out;
+}
+
+test("control: causal, matched-count random draws, date-clustered stats, non-overlapping subset, survivorship stamp", () => {
+  const pairs = controlUniverse();
+  const input = { pairs, asOfMs: ASOF, costBps: 50, minVolume24hUsd: MIN_VOL, seed: 42, draws: 50, horizons: [5, 10, 14] };
+  const rep = runControl(input);
+  assert.deepEqual([rep.proven, rep.liveReady, rep.delistedCoverage, rep.survivorshipBiasNote, rep.executionDelayBars, rep.costBps], [false, false, "MISSING", SURVIVORSHIP_BIAS_NOTE, 1, 50]);
+  assert.match(rep.survivorshipBiasNote, /^UPPER_BOUND_ONLY: historical Lane 1 tests on currently listed Coinbase pairs omit delisted\/failed coins/u);
+  assert.doesNotThrow(() => assertControlReport(rep));
+  assert.deepEqual(runControl(input), rep, "same seed, same result");
+  assert.notDeepEqual(runControl({ ...input, seed: 43 }).results.map((x) => x.meanRandomControlNetReturn), rep.results.map((x) => x.meanRandomControlNetReturn), "different seed, different draws");
+  assert.deepEqual(rep.results.map((x) => x.horizonDays), [5, 10, 14]);
+  for (const h of rep.results) {
+    assert.ok(h.scanDateCount > 20 && h.nonTrivialDateCount >= 1 && h.nonTrivialDateCount <= h.scanDateCount, `H${h.horizonDays}`);
+    assert.ok(h.nonOverlapping.effectiveN >= 1 && h.nonOverlapping.effectiveN < h.scanDateCount);
+    assert.ok(h.nonOverlapping.effectiveN <= Math.ceil(h.scanDateCount / 1) && h.strideDaysNonOverlapping === h.horizonDays + 1);
+    assert.ok(h.stabilizingPickCount >= h.scanDateCount && h.screenedInPickCount >= h.stabilizingPickCount);
+    assert.ok(h.ci95 !== null && h.dateStdError !== null && h.dateTStat !== null);
+    assert.ok(Math.abs(h.meanDateExcessReturn! - (h.meanStabilizingNetReturn! - h.meanRandomControlNetReturn!)) < 3e-6, "mean of date excess = difference of date means");
+    assert.ok(Math.abs(((h.ci95!.low + h.ci95!.high) / 2) - h.meanDateExcessReturn!) < 3e-6);
+    const d = h.randomControlDrawDistribution;
+    assert.equal(d.draws, 50);
+    assert.ok(d.p05! <= d.p25! && d.p25! <= d.p50! && d.p50! <= d.p75! && d.p75! <= d.p95!);
+    assert.ok(Math.abs(d.mean! - h.meanRandomControlNetReturn!) < 3e-6, "draw-distribution mean equals the mean control return");
+  }
+  // net of cost: raising the cost lowers BOTH arms by the same amount, so the excess is unchanged only when the screened set is unchanged
+  const dear = runControl({ ...input, costBps: 100 });
+  assert.ok(dear.results[0]!.meanStabilizingNetReturn! < rep.results[0]!.meanStabilizingNetReturn!);
+});
+
+test("control: strictly causal (future bars never change an earlier scan) and no look-ahead entry", () => {
+  const pairs = controlUniverse();
+  const base = runControl({ pairs, asOfMs: ASOF, costBps: 50, minVolume24hUsd: MIN_VOL, seed: 7, draws: 20, horizons: [5] });
+  // tamper with the LAST 10 bars of every pair: only scans whose holding window reaches them may change
+  const tampered = pairs.map((p) => ({ ...p, bars: p.bars.map((b, i) => (i >= p.bars.length - 10 ? { ...b, o: b.o * 3, h: b.h * 3, c: b.c * 3 } : b)) }));
+  const alt = runControl({ pairs: tampered, asOfMs: ASOF, costBps: 50, minVolume24hUsd: MIN_VOL, seed: 7, draws: 20, horizons: [5] });
+  assert.ok(alt.results[0]!.scanDateCount >= base.results[0]!.scanDateCount - 8, "only the last scans are affected");
+  assert.notEqual(alt.results[0]!.meanStabilizingNetReturn, base.results[0]!.meanStabilizingNetReturn);
+  // a series too short for 30 lookback bars + H forward bars yields no scan dates and null statistics, not NaN
+  const short = runControl({ pairs: [pairOf("S-USD", bars(flat(34, 10)))], asOfMs: ASOF, costBps: 50, minVolume24hUsd: MIN_VOL, seed: 1, draws: 5, horizons: [5] });
+  assert.deepEqual([short.results[0]!.scanDateCount, short.results[0]!.meanDateExcessReturn, short.results[0]!.ci95], [0, null, null]);
+  assert.throws(() => runControl({ pairs, asOfMs: ASOF, costBps: 49, minVolume24hUsd: MIN_VOL, seed: 1, draws: 5, horizons: [5] }), /cost-bps-below-50/u);
+  for (const [draws, seed, horizons] of [[0, 1, [5]], [5001, 1, [5]], [5, -1, [5]], [5, 1, []], [5, 1, [0]], [5, 1, [5, 5]], [5, 1, [61]]] as const) assert.throws(() => runControl({ pairs, asOfMs: ASOF, costBps: 50, minVolume24hUsd: MIN_VOL, seed, draws, horizons: [...horizons] }), /range/u);
+});
+
+test("control: k == n dates are trivial (random equals stabilizing exactly) and excluded from nonTrivialDateCount", () => {
+  // two identical stabilizing-only pairs: every screened date has k == n
+  const a = controlUniverse().slice(0, 1)[0]!;
+  const rep = runControl({ pairs: [a, { ...a, productId: "TWIN-USD" }], asOfMs: ASOF, costBps: 50, minVolume24hUsd: MIN_VOL, seed: 3, draws: 10, horizons: [5] });
+  const h = rep.results[0]!;
+  assert.ok(h.scanDateCount > 0);
+  assert.ok(h.nonTrivialDateCount < h.scanDateCount);
+});
+
+test("CLI control: refusals before any network call, outputs outside the repo, valid JSON + Markdown, check accepts it", async () => {
+  const fm = fakeMarket();
+  const o = join(tmp(), "ctl");
+  await assert.rejects(run(["control", "--out-dir", join(REPO, "ctl-out")], fm), /inside-repo/u);
+  await assert.rejects(run(["control", "--out-dir", o, "--cost-bps", "49"], fm), /cost-bps-below-50/u);
+  await assert.rejects(run(["control", "--out-dir", o, "--min-volume-24h-usd", "1"], fm), /below-250000/u);
+  await assert.rejects(run(["control", "--out-dir", o, "--draws", "0"], fm), /draws-range/u);
+  await assert.rejects(run(["control", "--out-dir", o, "--seed", "-1"], fm), /not-a-plain-decimal/u);
+  await assert.rejects(run(["control", "--out-dir", o, "--horizons", "5,x"], fm), /not-a-plain-decimal/u);
+  await assert.rejects(run(["control", "--out-dir", o, "--execution-delay-bars", "1"], fm), /unknown-flag/u);
+  assert.equal(fm.urls.length, 0);
+  const { lines } = await run(["control", "--out-dir", o, "--draws", "20", "--seed", "42", "--horizons", "5,10"], fm);
+  assert.deepEqual(readdirSync(o).sort(), ["scanner-control-20261203T000000Z.json", "scanner-control-20261203T000000Z.md"]);
+  for (const f of readdirSync(o)) assert.equal(statSync(join(o, f)).mode & 0o777, 0o600);
+  const json = JSON.parse(readFileSync(join(o, "scanner-control-20261203T000000Z.json"), "utf8")) as ReturnType<typeof runControl>;
+  const md = readFileSync(join(o, "scanner-control-20261203T000000Z.md"), "utf8");
+  assert.deepEqual([json.proven, json.liveReady, json.delistedCoverage, json.draws, json.seed, json.horizonsDays], [false, false, "MISSING", 20, 42, [5, 10]]);
+  assert.equal(json.survivorshipBiasNote, SURVIVORSHIP_BIAS_NOTE);
+  assert.match(md, /^# PAPER \/ RESEARCH ONLY — NOT PROVEN — ZERO LIVE ORDERS/u);
+  assert.match(md, /UPPER_BOUND_ONLY/u);
+  assert.match(md, /Non-overlap N/u);
+  assert.match(md, /proven: false, liveReady: false/u);
+  assert.match(lines.join("\n"), /^PAPER \/ RESEARCH ONLY/u);
+  // control used ONLY the daily candles discovery already fetched: no ticker, no hourly, no extra candle calls
+  assert.ok(fm.urls.every((u) => /\/products(\/volume-summary)?$/u.test(u) || /\/candles\?granularity=86400/u.test(u)));
+  assert.equal(fm.urls.filter((u) => u.includes("/candles")).length, SPECS.filter((s) => (s.quote ?? "USD") === "USD" && !s.flags && !["USDC-USD", "DAI-USD"].includes(s.id)).length);
+  assert.equal(await runScannerCli(["check", "--dir", o], { log: () => undefined }), 0);
+  writeFileSync(join(o, "scanner-control-20261203T000000Z.json"), readFileSync(join(o, "scanner-control-20261203T000000Z.json"), "utf8").replace('"liveReady": false', '"liveReady": true'));
+  await assert.rejects(runScannerCli(["check", "--dir", o], { log: () => undefined }), /control:stamps/u);
 });

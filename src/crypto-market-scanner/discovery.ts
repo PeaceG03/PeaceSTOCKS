@@ -1,6 +1,6 @@
 /**
  * Dynamic Coinbase liquid USD spot universe discovery, PAPER / RESEARCH ONLY. Read-only PUBLIC Coinbase Exchange REST (no API key, no auth header,
- * no cookies, no secrets): `GET /products`, `GET /products/volume-summary`, `GET /products/<ID>-USD/candles?granularity=86400`. Strict URL allowlist,
+ * no cookies, no secrets): `GET /products`, `GET /products/volume-summary`, `GET /products/<ID>-USD/candles?granularity=86400`, and (live Lane 1 picks only) `GET /products/<ID>-USD/ticker`. Strict URL allowlist,
  * `redirect: "error"`, polite concurrency behind a global request gate, 429 / 5xx retries that honour Retry-After.
  *
  * Causality: only COMPLETED daily bars are ever used. `asOfMs` is the latest 00:00 UTC (the close of the last completed daily bar); the in-progress
@@ -23,7 +23,8 @@ export const USER_AGENT = "peacestocks-crypto-market-scanner/1 (read-only, publi
 export const DAY_MS = 86_400_000;
 export const DEFAULT_MIN_VOLUME_24H_USD = 1_000_000;
 export const MIN_VOLUME_24H_USD_FLOOR = 250_000;
-export const HISTORY_DAYS = 120;
+/** One daily-candle request returns at most 300 bars: 300 days of history feeds Lane 1 and the historical control with NO extra calls. */
+export const HISTORY_DAYS = 300;
 export const MIN_BARS_30D = 25;
 export const MAX_STALE_HOURS = 48;
 export const PEG_RANGE_MAX = 0.015;
@@ -223,7 +224,10 @@ export function assertMinVolume(x: unknown): number {
 export function assertAllowedUrl(url: string): string {
   const u = new URL(url);
   if (u.protocol !== "https:" || u.host !== "api.exchange.coinbase.com" || u.username || u.password || u.hash) return refuse("url-not-allowlisted");
-  const ok = u.pathname === "/products" ? u.search === "" : u.pathname === "/products/volume-summary" ? u.search === "" : /^\/products\/[A-Z0-9]{1,20}-USD\/candles$/u.test(u.pathname) && u.searchParams.get("granularity") === "86400";
+  const ok =
+    u.pathname === "/products" || u.pathname === "/products/volume-summary" || /^\/products\/[A-Z0-9]{1,20}-USD\/ticker$/u.test(u.pathname)
+      ? u.search === ""
+      : /^\/products\/[A-Z0-9]{1,20}-USD\/candles$/u.test(u.pathname) && u.searchParams.get("granularity") === "86400";
   if (!ok) return refuse("url-not-allowlisted");
   return url;
 }
@@ -234,19 +238,17 @@ const retryAfter = (header: string | null, maxMs: number): number | undefined =>
   return Number.isFinite(s) && s >= 0 ? Math.min(maxMs, Math.round(s * 1000)) : undefined;
 };
 
-export async function discoverLiquidUsdUniverse(opts: DiscoveryOptions): Promise<DiscoveryResult> {
-  const minVolume = assertMinVolume(opts.minVolume24hUsd ?? DEFAULT_MIN_VOLUME_24H_USD);
-  const asOfMs = latestDailyAsOfMs(opts.nowMs);
-  const lastOpen = asOfMs - DAY_MS;
+type HttpOpts = Pick<DiscoveryOptions, "fetchImpl" | "sleep" | "minIntervalMs" | "maxRetries" | "backoffBaseMs" | "maxBackoffMs">;
+
+/** Polite public GET: allowlisted URL, `redirect: "error"`, global request gate, 429 / 5xx retry honouring Retry-After. */
+function createHttp(opts: HttpOpts) {
   const fetchImpl = opts.fetchImpl ?? ((url: string, init?: Parameters<FetchLike>[1]) => fetch(url, init) as unknown as ReturnType<FetchLike>);
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const minInterval = opts.minIntervalMs ?? 120;
   const maxRetries = opts.maxRetries ?? 6;
   const backoffBase = opts.backoffBaseMs ?? 500;
   const maxBackoff = opts.maxBackoffMs ?? 30_000;
-  const concurrency = Math.max(1, Math.min(8, opts.concurrency ?? 4));
-  let requests = 0;
-  let retries = 0;
+  const stats = { requests: 0, retries: 0 };
   let nextSlot = 0;
   const gate = async (): Promise<void> => {
     const now = Date.now();
@@ -258,11 +260,11 @@ export async function discoverLiquidUsdUniverse(opts: DiscoveryOptions): Promise
     assertAllowedUrl(url);
     for (let attempt = 0; ; attempt += 1) {
       await gate();
-      requests += 1;
+      stats.requests += 1;
       const res = await fetchImpl(url, { headers: { "User-Agent": USER_AGENT, Accept: "application/json" }, redirect: "error" });
       if (res.status === 200) return { status: 200, body: await res.text() };
       if ((res.status === 429 || res.status >= 500) && attempt < maxRetries) {
-        retries += 1;
+        stats.retries += 1;
         await sleep(retryAfter(res.headers.get("retry-after"), maxBackoff) ?? Math.min(maxBackoff, backoffBase * 2 ** attempt));
         continue;
       }
@@ -270,6 +272,68 @@ export async function discoverLiquidUsdUniverse(opts: DiscoveryOptions): Promise
       return refuse(`http-${res.status}`);
     }
   };
+  return { get, stats };
+}
+
+export interface Ticker {
+  bid: number;
+  ask: number;
+}
+
+/** Valid only when `0 < bid <= ask` (string or number); anything else is undefined (callers fall back to the conservative spread). */
+export function parseTicker(body: string): Ticker | undefined {
+  let x: unknown;
+  try {
+    x = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  const r = x as Record<string, unknown> | null;
+  if (!r || typeof r !== "object") return undefined;
+  const num = (v: unknown): number => (typeof v === "string" && /^\d+(?:\.\d+)?$/u.test(v) ? Number(v) : typeof v === "number" ? v : Number.NaN);
+  const bid = num(r.bid);
+  const ask = num(r.ask);
+  return Number.isFinite(bid) && Number.isFinite(ask) && bid > 0 && bid <= ask ? { bid, ask } : undefined;
+}
+
+export interface TickerResult {
+  tickers: Map<string, Ticker>;
+  requested: number;
+  /** Products without a valid live bid/ask (failed call, bad body): they get the conservative fallback spread. */
+  fallbacks: number;
+  requests: number;
+  retries: number;
+}
+
+/** Live ticker for the given (already screened) products ONLY. Never fatal: any failure per product means a conservative fallback. */
+export async function fetchTickers(productIds: readonly string[], opts: HttpOpts & { concurrency?: number }): Promise<TickerResult> {
+  const http = createHttp(opts);
+  const ids = [...new Set(productIds)].sort();
+  const tickers = new Map<string, Ticker>();
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const id = ids[cursor++];
+      if (id === undefined) return;
+      try {
+        const r = await http.get(`${API_ORIGIN}/products/${id}/ticker`);
+        const t = r.status === 200 ? parseTicker(r.body) : undefined;
+        if (t) tickers.set(id, t);
+      } catch {
+        // non-fatal by design: conservative fallback
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, Math.min(8, opts.concurrency ?? 4)), Math.max(1, ids.length)) }, () => worker()));
+  return { tickers, requested: ids.length, fallbacks: ids.length - tickers.size, requests: http.stats.requests, retries: http.stats.retries };
+}
+
+export async function discoverLiquidUsdUniverse(opts: DiscoveryOptions): Promise<DiscoveryResult> {
+  const minVolume = assertMinVolume(opts.minVolume24hUsd ?? DEFAULT_MIN_VOLUME_24H_USD);
+  const asOfMs = latestDailyAsOfMs(opts.nowMs);
+  const lastOpen = asOfMs - DAY_MS;
+  const concurrency = Math.max(1, Math.min(8, opts.concurrency ?? 4));
+  const { get, stats } = createHttp(opts);
   const productsRes = await get(`${API_ORIGIN}/products`);
   const { all, usd } = parseProducts(productsRes.body);
   const volumeRes = await get(`${API_ORIGIN}/products/volume-summary`);
@@ -358,5 +422,5 @@ export async function discoverLiquidUsdUniverse(opts: DiscoveryOptions): Promise
   });
   funnel.scannedPairs = pairs.length;
   if (candidates.length >= 20 && funnel.candleFetchFailed > candidates.length * 0.25) return refuse("too-many-candle-fetch-failures");
-  return { asOfMs, minVolume24hUsd: minVolume, funnel, pairs, requests, retries };
+  return { asOfMs, minVolume24hUsd: minVolume, funnel, pairs, requests: stats.requests, retries: stats.retries };
 }

@@ -26,6 +26,49 @@ export function assertCostBps(x: unknown): number {
   return x;
 }
 
+/** Conservative spread used whenever no valid live bid/ask is available: 20 bps of mid, round trip. */
+export const FALLBACK_SPREAD_PCT = 0.002;
+export const DEFAULT_NOTIONAL_USD = 10_000;
+const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
+
+/**
+ * Transparent size-dependent round-trip slippage estimate (both sides combined):
+ * `clamp(0.0005 * sqrt(notionalUsd / 10000) * sqrt(1e6 / max(volume24hUsd, 250000)), 0.0002, 0.01)`.
+ * Bigger orders and thinner 24h volume cost more; it is an estimate, never a quote.
+ */
+export const estimateSlippagePct = (notionalUsd: number, volume24hUsd: number): number =>
+  clamp(0.0005 * Math.sqrt(notionalUsd / 10_000) * Math.sqrt(1_000_000 / Math.max(volume24hUsd, 250_000)), 0.0002, 0.01);
+
+export type SpreadSource = "COINBASE_TICKER" | "FALLBACK_CONSERVATIVE";
+export interface CostModel {
+  roundTripFeePct: number;
+  spreadPct: number;
+  spreadSource: SpreadSource;
+  slippagePct: number;
+  totalRoundTripCostPct: number;
+  /** Gross % move needed so that (1 + move) * (1 - totalRoundTripCostPct) = 1. */
+  breakEvenGrossMovePct: number;
+}
+
+/** Round-trip cost: fee (2 x cost bps) + full bid/ask spread (valid ticker, else the conservative fallback) + size-dependent slippage. */
+export function costModel(input: { costBpsPerSide: number; volume24hUsd: number; notionalUsd: number; ticker?: { bid: number; ask: number } | undefined }): CostModel {
+  const fee = (2 * assertCostBps(input.costBpsPerSide)) / 10_000;
+  const t = input.ticker;
+  const valid = t !== undefined && Number.isFinite(t.bid) && Number.isFinite(t.ask) && t.bid > 0 && t.bid <= t.ask;
+  const spread = valid ? (t.ask - t.bid) / ((t.ask + t.bid) / 2) : FALLBACK_SPREAD_PCT;
+  const slip = estimateSlippagePct(input.notionalUsd, input.volume24hUsd);
+  const total = fee + spread + slip;
+  if (!(total > 0 && total < 1)) return refuse("cost-model:total-out-of-range");
+  return { roundTripFeePct: fee, spreadPct: spread, spreadSource: valid ? "COINBASE_TICKER" : "FALLBACK_CONSERVATIVE", slippagePct: slip, totalRoundTripCostPct: total, breakEvenGrossMovePct: total / (1 - total) };
+}
+
+/** Net risk/reward with the SAME total round-trip cost in numerator and denominator: (reward - cost) / (stop distance + cost). */
+export function netRiskReward(rewardGrossPct: number, stopDistancePct: number, totalCostPct: number): number {
+  const den = stopDistancePct + totalCostPct;
+  if (!(den > 0)) return refuse("net-rr:non-positive-denominator");
+  return (rewardGrossPct - totalCostPct) / den;
+}
+
 export interface DipMetrics {
   closeUsd: number;
   openUsd: number;
@@ -117,10 +160,18 @@ export interface DipRebound {
   targetZoneUsd: { midRetrace30d: number; priorHigh30d: number; priorHigh90d: number };
   invalidationStopUsd: number;
   riskToStopPct: number;
+  rewardToMidGrossPct: number;
   rewardToMidNetPct: number;
   riskRewardToMidNet: number;
   costBpsPerSide: number;
   roundTripFeePct: number;
+  spreadPct: number;
+  spreadBps: number;
+  spreadSource: SpreadSource;
+  slippagePct: number;
+  slippageBps: number;
+  totalRoundTripCostPct: number;
+  breakEvenGrossMovePct: number;
   netReboundRoomToMidPct: number;
   netReboundRoomTo30dHighPct: number;
   feeHurdleNote: string;
@@ -131,9 +182,41 @@ export interface DipRebound {
 
 export type Evaluation = { ok: true; pick: DipRebound } | { ok: false; reason: ScreenReason };
 
-const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
+type PricedFields = Pick<DipRebound, "rewardToMidNetPct" | "riskRewardToMidNet" | "roundTripFeePct" | "spreadPct" | "spreadBps" | "spreadSource" | "slippagePct" | "slippageBps" | "totalRoundTripCostPct" | "breakEvenGrossMovePct">;
 
-export function evaluateDipRebound(pair: ScannedPair, asOfMs: number, costBpsPerSide: number, minVolume24hUsd: number): Evaluation {
+function pricedFields(cm: CostModel, grossMid: number, risk: number, _notional: number): PricedFields {
+  return {
+    rewardToMidNetPct: r6(grossMid - cm.totalRoundTripCostPct),
+    riskRewardToMidNet: r6(netRiskReward(grossMid, risk, cm.totalRoundTripCostPct)),
+    roundTripFeePct: r6(cm.roundTripFeePct),
+    spreadPct: r6(cm.spreadPct),
+    spreadBps: Math.round(cm.spreadPct * 1e5) / 10,
+    spreadSource: cm.spreadSource,
+    slippagePct: r6(cm.slippagePct),
+    slippageBps: Math.round(cm.slippagePct * 1e5) / 10,
+    totalRoundTripCostPct: r6(cm.totalRoundTripCostPct),
+    breakEvenGrossMovePct: r6(cm.breakEvenGrossMovePct),
+  };
+}
+
+const feeNote = (cost: number, roundTrip: number, netMid: number, net30: number, cm: CostModel, notionalUsd: number): string =>
+  `screen (fee only): round trip fee ${(roundTrip * 100).toFixed(2)}% (${cost} bps per side x2); net room to the 50% retrace ${(netMid * 100).toFixed(2)}% (needs >= 3.00%), to the 30d high ${(net30 * 100).toFixed(2)}% (needs >= 8.00%). ` +
+  `Full cost (R:R and break-even): fee + spread ${(cm.spreadPct * 100).toFixed(2)}% (${cm.spreadSource}) + est. slippage ${(cm.slippagePct * 100).toFixed(2)}% at $${notionalUsd.toLocaleString("en-US")} = ${(cm.totalRoundTripCostPct * 100).toFixed(2)}%; break-even gross move ${(cm.breakEvenGrossMovePct * 100).toFixed(2)}%`;
+
+/** Re-price a pick with a live bid/ask (or the conservative fallback when `ticker` is undefined/invalid). The screen itself is never changed. */
+export function repriceWithTicker(p: DipRebound, ticker: { bid: number; ask: number } | undefined, notionalUsd: number): DipRebound {
+  const cm = costModel({ costBpsPerSide: p.costBpsPerSide, volume24hUsd: p.volume24hUsd, notionalUsd, ticker });
+  return {
+    ...p,
+    ...pricedFields(cm, p.rewardToMidGrossPct, p.riskToStopPct, notionalUsd),
+    feeHurdleNote: feeNote(p.costBpsPerSide, cm.roundTripFeePct, p.netReboundRoomToMidPct, p.netReboundRoomTo30dHighPct, cm, notionalUsd),
+  };
+}
+
+/** Re-rank (same deterministic order rule as the scan) after re-pricing. */
+export const rankPicks = (picks: readonly DipRebound[]): DipRebound[] => [...picks].sort(rankCmp);
+
+export function evaluateDipRebound(pair: ScannedPair, asOfMs: number, costBpsPerSide: number, minVolume24hUsd: number, notionalUsd = DEFAULT_NOTIONAL_USD): Evaluation {
   const cost = assertCostBps(costBpsPerSide);
   const m = computeMetrics(pair.bars, asOfMs);
   if (!m) return { ok: false, reason: "INSUFFICIENT_HISTORY" };
@@ -154,6 +237,8 @@ export function evaluateDipRebound(pair: ScannedPair, asOfMs: number, costBpsPer
   const stopBuffer = clamp(0.5 * m.atr14Pct, 0.02, 0.08);
   const stop = m.low30d * (1 - stopBuffer);
   const risk = (m.closeUsd - stop) / m.closeUsd;
+  const grossMid = (mid - m.closeUsd) / m.closeUsd;
+  const cm = costModel({ costBpsPerSide: cost, volume24hUsd: pair.volume24hUsd, notionalUsd });
   const notes: string[] = [
     `liquidity: 24h volume about $${Math.round(pair.volume24hUsd).toLocaleString("en-US")}, 30d median daily dollar volume about $${Math.round(m.medianDollarVol30d).toLocaleString("en-US")} (floor ${(0.25 * minVolume24hUsd).toLocaleString("en-US")})`,
     status === "STABILIZING_CANDIDATE"
@@ -188,13 +273,12 @@ export function evaluateDipRebound(pair: ScannedPair, asOfMs: number, costBpsPer
       targetZoneUsd: { midRetrace30d: sig(mid), priorHigh30d: sig(m.high30d), priorHigh90d: sig(m.high90d) },
       invalidationStopUsd: sig(stop),
       riskToStopPct: r6(risk),
-      rewardToMidNetPct: r6(netMid),
-      riskRewardToMidNet: risk > 0 ? r6(netMid / risk) : 0,
+      rewardToMidGrossPct: r6(grossMid),
+      ...pricedFields(cm, grossMid, risk, notionalUsd),
       costBpsPerSide: cost,
-      roundTripFeePct: r6(roundTrip),
       netReboundRoomToMidPct: r6(netMid),
       netReboundRoomTo30dHighPct: r6(net30),
-      feeHurdleNote: `round trip costs ${(roundTrip * 100).toFixed(2)}% (${cost} bps per side x2); net room to the 50% retrace is ${(netMid * 100).toFixed(2)}% (needs >= 3.00%) and to the 30d high ${(net30 * 100).toFixed(2)}% (needs >= 8.00%)`,
+      feeHurdleNote: feeNote(cost, roundTrip, netMid, net30, cm, notionalUsd),
       guardrailNotes: notes,
       proven: false,
       liveReady: false,
@@ -214,17 +298,19 @@ const REASONS: readonly ScreenReason[] = ["INSUFFICIENT_HISTORY", "NOT_NEAR_30D_
 /** Score for ranking inside one status: net risk-reward weighted by log10 liquidity. */
 const score = (p: DipRebound): number => p.riskRewardToMidNet * Math.log10(Math.max(10, p.medianDollarVol30d));
 
-export function scanDipRebound(pairs: readonly ScannedPair[], asOfMs: number, costBpsPerSide: number, minVolume24hUsd: number, maxCandidates: number): DipReboundResult {
+const rankCmp = (a: DipRebound, b: DipRebound): number => score(b) - score(a) || (a.productId < b.productId ? -1 : a.productId > b.productId ? 1 : 0);
+
+export function scanDipRebound(pairs: readonly ScannedPair[], asOfMs: number, costBpsPerSide: number, minVolume24hUsd: number, maxCandidates: number, notionalUsd = DEFAULT_NOTIONAL_USD): DipReboundResult {
   assertCostBps(costBpsPerSide);
   if (!Number.isInteger(maxCandidates) || maxCandidates < 1 || maxCandidates > 50) refuse("max-candidates-range");
   const counts = Object.fromEntries(REASONS.map((r) => [r, 0])) as Record<ScreenReason, number>;
   const picks: DipRebound[] = [];
   for (const p of pairs) {
-    const e = evaluateDipRebound(p, asOfMs, costBpsPerSide, minVolume24hUsd);
+    const e = evaluateDipRebound(p, asOfMs, costBpsPerSide, minVolume24hUsd, notionalUsd);
     if (e.ok) picks.push(e.pick);
     else counts[e.reason] += 1;
   }
-  const rank = (a: DipRebound, b: DipRebound): number => score(b) - score(a) || (a.productId < b.productId ? -1 : a.productId > b.productId ? 1 : 0);
+  const rank = rankCmp;
   const stab = picks.filter((p) => p.status === "STABILIZING_CANDIDATE").sort(rank);
   const knife = picks.filter((p) => p.status === "WATCHLIST_FALLING_KNIFE").sort(rank);
   return {
