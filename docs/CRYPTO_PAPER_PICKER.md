@@ -227,3 +227,50 @@ warm-up that starts `2020-11-01T00:00:00Z` (all 720h / 1,440h features are 100% 
   `EXPLORATORY_BACK_HOLDOUT_NO_SUPPORT`. Always `proven: false`, `liveReady: false`, `delistedCoverage: "MISSING"`, `survivorshipDisclosure: true`.
 * **One-shot policy.** Once this window has been opened for a candidate (`spentForTuning: true` in the report) `2021-01-01..2024-05-31` is **spent for tuning**: it may never be used to select, tune, re-seed or
   mutate anything. Another candidate may only be added to the allowlist by a reviewed PR, and a positive result is a hypothesis for continued paper tracking only. The daily `crypto_v2_def_seq308` paper tracker is untouched.
+
+## Built-in 4-strategy roster and the forward paper arena (PAPER / RESEARCH ONLY)
+
+PeaceSTOCKS holds several strategy families and stress-tests and forward-tracks all of them with the same unchanged engine. Nothing here is proven,
+nothing is live-ready, there are zero live orders, and delisted coverage stays MISSING (the 26-pair universe is survivorship-biased).
+
+### Roster (`ARENA_ROSTER`)
+
+| Candidate | Hash | Idea | Risk-on book | Bear regime |
+| --- | --- | --- | --- | --- |
+| `crypto_v2_def_seq308` | `77b6f920…57a8` (unchanged) | dev-search winner (breakout, low vol, defensive profile) | top-3 equal-weight sleeve | 100% cash |
+| `crypto_btc_trend_cash` | `be8dae3d…d9d0` | simple BTC trend + cash-safe | 100% BTC (`btcCoreWeight` 1), no alts | 100% cash (`btc_dd_720h` -0.15, breaker -0.15, exit buffer 0.05, cooldown 72, 15% trailing stop) |
+| `crypto_btc_core_def_alts` | `2c2151f4…39a1` | BTC core + defensive low-vol / breakout alts | 50% BTC + 50% in 3 alts (`breakout_336h` +0.75, `vol_168h` -0.5, inverse-vol, cap 0.4) | 100% cash (`btc_dd_720h` -0.12, breaker -0.12, exit buffer 0.04, cooldown 48, 12% trailing stop) |
+| `crypto_dual_mom_majors` | `2fb96eae…42c3` | slow dual momentum (absolute + relative to BTC), downside-vol aware | positive-score top-3 (`breakout_720h` +0.5, `rel_btc_720h` +0.5, `downside_vol_168h` -0.5, inverse-vol, cap 0.4) | 100% cash (`btc_dd_720h` -0.15, breaker -0.15, breadth gate 0.4, 15% trailing stop) |
+
+The three new candidates are fixed a-priori (`origin: "PRINCIPLED_PRIOR"`, `devDecision: "NOT_DEV_TUNED"`, `trialSeq`/`sourceRunId` null): no dev search ever scored or selected them,
+all rebalance every 336 bars with `minHoldBars` 240 and `minRebalanceDelta` 0.2 (low turnover), `defaultUniverse: "v2"`, `proven: false`, `delistedCoverage: "MISSING"` and
+`holdoutEligible: false` (the 2026-08-27..2026-11-20 holdout is spent; `crypto-paper-picker.yml` can still run each one individually via its `candidate` choice).
+
+**Opt-in `btcCoreWeight` 1.** `spec.ts` accepts `btcCoreWeight` in [0, 0.5] **or exactly 1** (`BTC_ONLY_CORE_WEIGHT`); everything in (0.5, 1) and above 1 is still refused and `riskOffBtcWeight` stays capped at 0.5. With a
+core of exactly 1 the simulator's `targetWeightsAt` returns 100% benchmark pair (or flat cash while BTC is stopped or the regime is off) and never ranks alts. The branch is unreachable for every
+pre-existing spec, so all five pre-existing candidates keep their exact hash, canonical form and simulation output (pinned in `arena.test.ts` against digests captured on origin/main `e7f4823e`).
+
+### Arena (`arena.ts`, `arena-cli.ts`, `.github/workflows/crypto-paper-arena.yml`)
+
+`arena-cli.ts run --out-dir <outside-repo dir>` fetches the public Coinbase 26-pair v2 forward window (paper inception 2026-11-21 plus warm-up, up to the latest completed hour) **once**, then replays all four
+roster strategies side-by-side through `runCryptoPaperPicker` (dry run: no ledger, no orders, no committed ledger mutation) and `simulateCryptoWindow`. Pre-flight refusals (before any network call):
+cost < 50 bps per side (no sensitivity view), execution delay < 1 (the paper replay pins it to 1), `--out-dir` / `--v3-cache-dir` inside the repo, any live / broker / key / promotion flag, `--dry-run false`.
+
+Output (only under `--out-dir`, 0700 dir / 0600 files, aggregate-only: no pair names, no prices, no private pick sheet):
+
+* `arena-summary-<asOf>.json`: `asOfBarUtc`, `inceptionBarUtc`, `forwardDaysTracked`, `btcMultiple`, `ewMultiple` and one row per strategy (`candidateId`, `strategyHash`, `regime`, `investedWeightAfter`, `cashWeightAfter`,
+  `heldCountAfter`, `forwardReturn`, `excessBtcReturn`, `excessEwReturn`, `maxDrawdown`, `tradeCount`, `rebalanceCount`, `stopExitCount`, `totalFeeFraction`, `qualificationStatus`, `proven: false`,
+  `liveReady: false`, `delistedCoverage: "MISSING"`, `survivorshipDisclosure: true`).
+* `arena-scoreboard-<asOf>.md`: the same numbers as a side-by-side table plus the rubric below.
+* `arena-cli.ts check --dir <dir>` re-runs the aggregate-only gates on both files (the workflow also runs the shared and crypto artifact checkers on the JSON).
+
+**Qualification rubric.** Under 90 forward days every strategy is `PROVISIONAL_INSUFFICIENT_DAYS`, whatever its return. From 90 days a strategy needs `forwardReturn > 0`, `excessBtcReturn > 0` and
+`maxDrawdown <= 0.35` to reach `RUBRIC_MET_PENDING_HUMAN_REVIEW` (otherwise `RUBRIC_NOT_MET`), and that still needs human review before any live consideration; the arena never sets `proven` or `liveReady`.
+
+**Optional stress table.** `--v3-cache-dir <dir>` (outside the repo, read-only, hash-verified, never modified) adds a historical stress table of the roster on the warm v3 pre-2024 cache, labelled
+`IN_SAMPLE_OR_SPENT_REFERENCE_ONLY`: what-if history on a survivorship-biased universe, not out-of-sample evidence (the window is already spent for `crypto_v2_def_seq308`), no verdict and no status upgrade.
+The workflow does not pass it (the cache is not on the runner); run it locally.
+
+**Workflow.** `crypto-paper-arena.yml` is `workflow_dispatch`-only (no schedule), `permissions: contents: read`, `environment: site`, main-only, zero secrets and zero `${{ }}` inside `run:` bodies.
+Inputs: `cost_bps` (default `50`, refused < 50), `execution_delay_bars` (default `1`, refused < 1 or > 1), `notional_usd` (default `10000`). It runs `arena-cli.ts` into `$RUNNER_TEMP/crypto-paper-arena`, runs the
+aggregate-only checks, appends the Markdown scoreboard to `$GITHUB_STEP_SUMMARY` and uploads the two aggregate files.

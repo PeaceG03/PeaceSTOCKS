@@ -43,6 +43,7 @@ test("only Health check (not scanner, backfill, fallback, or paper) keeps a sche
     "intraday-paper-picker.yml",
     "delisted-survivorship-pull.yml",
     "crypto-paper-picker.yml",
+    "crypto-paper-arena.yml",
     "autoresearch-crypto-holdout.yml",
     "autoresearch-crypto.yml",
     "autoresearch-crypto-v2.yml",

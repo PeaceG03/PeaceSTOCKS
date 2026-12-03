@@ -123,7 +123,7 @@ test("crypto_v2_seq390: both workflows list it and the holdout token; dispatch-o
     }
   }
   assert.match(readFileSync(new URL("autoresearch-crypto-holdout.yml", dir), "utf8"), new RegExp(`crypto_v2_seq390\\) want="${TOKEN390}" ;;`, "u"));
-  assert.match(readFileSync(new URL("crypto-paper-picker.yml", dir), "utf8"), /crypto_seq364\|crypto_seq100\|crypto_seq387\|crypto_v2_seq390\|crypto_v2_def_seq308\)/u);
+  assert.match(readFileSync(new URL("crypto-paper-picker.yml", dir), "utf8"), /crypto_seq364\|crypto_seq100\|crypto_seq387\|crypto_v2_seq390\|crypto_v2_def_seq308\|/u);
   // workflows do not pass --universe: the CLI / holdout use the candidate's defaultUniverse
   assert.doesNotMatch(workflowCode(readFileSync(new URL("crypto-paper-picker.yml", dir), "utf8")), /--universe/u);
   assert.doesNotMatch(workflowCode(readFileSync(new URL("autoresearch-crypto-holdout.yml", dir), "utf8")), /--universe/u);

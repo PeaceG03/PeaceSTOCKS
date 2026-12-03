@@ -46,6 +46,12 @@ export const TERM_WEIGHT_MAX = 1;
 export const MAX_TERMS = 4;
 /** BTC core sleeve / partial risk-off BTC weight: optional, in [0, BTC_SLEEVE_MAX]; 0 (= omitted) keeps the original all-sleeve / all-cash behaviour. */
 export const BTC_SLEEVE_MAX = 0.5;
+/**
+ * Opt-in "BTC-only risk-on" core: `btcCoreWeight` may be EXACTLY 1 (100% of the risk-on book in the benchmark pair, 0 in the ranked sleeve; cash when the
+ * regime gate is off). Nothing in (BTC_SLEEVE_MAX, 1) is valid and `riskOffBtcWeight` stays capped at BTC_SLEEVE_MAX, so every pre-existing spec,
+ * hash and simulation is unchanged (the search mutator still steps within [0, BTC_SLEEVE_MAX]).
+ */
+export const BTC_ONLY_CORE_WEIGHT = 1;
 export const BTC_SLEEVE_STEPS = [0, 0.1, 0.2, 0.3, 0.4, 0.5] as const;
 
 export interface CryptoTerm {
@@ -185,7 +191,7 @@ export function validateCryptoSpec(input: unknown): CryptoStrategySpec {
   const st = s.stop;
   if (!exactKeys(st, ["mode", "pct"]) || !(STOP_MODES as readonly string[]).includes(st.mode)) bad("stop");
   if (!num(st.pct, STOP_PCT_MIN, STOP_PCT_MAX)) bad("stop-pct");
-  if (s.btcCoreWeight !== undefined && !num(s.btcCoreWeight, 0, BTC_SLEEVE_MAX)) bad("btcCoreWeight");
+  if (s.btcCoreWeight !== undefined && s.btcCoreWeight !== BTC_ONLY_CORE_WEIGHT && !num(s.btcCoreWeight, 0, BTC_SLEEVE_MAX)) bad("btcCoreWeight");
   if (s.riskOffBtcWeight !== undefined && !num(s.riskOffBtcWeight, 0, BTC_SLEEVE_MAX)) bad("riskOffBtcWeight");
   // A partial risk-off weight is inert without the regime gate: refuse it so equivalent strategies never get two hashes.
   if ((s.riskOffBtcWeight ?? 0) > 0 && !r.enabled) bad("riskOffBtcWeight-needs-regimeFilter");

@@ -8,6 +8,8 @@
  * `--universe` may still override the default. `crypto_v2_def_seq308` (hash 77b6f920..., run 47007048557 trialSeq 308) is the best trial of the first
  * post-whipsaw-controls `profile=defensive` v2 dev search: 100% cash risk-off (no BTC sleeve), mandatory stop, drawdown regime; it defaults to v2,
  * is paper-forward-only (inception >= 2026-11-21) and is NOT eligible for the already-spent 2026-08-27..2026-11-20 sealed holdout.
+ * `crypto_btc_trend_cash`, `crypto_btc_core_def_alts` and `crypto_dual_mom_majors` are fixed a-priori specifications (`origin: "PRINCIPLED_PRIOR"`,
+ * `devDecision: "NOT_DEV_TUNED"`, no trialSeq / source run): no dev search ever scored or selected them. Same v2 / paper-only / not-holdout-eligible stamps.
  */
 import { readFileSync } from "node:fs";
 import { DEFAULT_COST_BPS_PER_SIDE, DELISTED_COVERAGE, SURVIVORSHIP_DISCLOSURE, VENUE } from "../autoresearch-crypto/config";
@@ -15,14 +17,24 @@ import { canonicalizeCryptoSpec, hashCryptoSpec, validateCryptoSpec, type Crypto
 import { UNIVERSE_IDS, type UniverseId } from "../autoresearch-crypto/universe";
 import { refuse } from "./stamps";
 
-export const CANDIDATE_IDS = ["crypto_seq364", "crypto_seq100", "crypto_seq387", "crypto_v2_seq390", "crypto_v2_def_seq308"] as const;
+export const CANDIDATE_IDS = [
+  "crypto_seq364",
+  "crypto_seq100",
+  "crypto_seq387",
+  "crypto_v2_seq390",
+  "crypto_v2_def_seq308",
+  "crypto_btc_trend_cash",
+  "crypto_btc_core_def_alts",
+  "crypto_dual_mom_majors",
+] as const;
 export type CandidateId = (typeof CANDIDATE_IDS)[number];
 export const DEFAULT_CANDIDATE: CandidateId = "crypto_seq364";
 
 export interface FrozenCandidate {
   id: CandidateId;
-  trialSeq: number;
-  sourceRunId: string;
+  /** The dev-search trial this spec was copied from; `null` for the principled-prior candidates (never dev-searched, zero dev tuning). */
+  trialSeq: number | null;
+  sourceRunId: string | null;
   strategyHash: string;
   spec: CryptoStrategySpec;
   /** The universe the candidate was researched on (v1 = the 12-pair dev universe). */
@@ -32,7 +44,10 @@ export interface FrozenCandidate {
   /** `false`: the sealed 2026-08-27..2026-11-20 holdout is spent and this candidate may never be evaluated on it (paper-forward tracking only). Omitted = as before. */
   holdoutEligible?: false;
   devEvalConfig: { granularity: 3600; costBpsPerSide: number; executionDelayBars: number; untradedEndPenaltyBps: number };
-  devDecision: "EXPLORATORY_REJECT_GATE";
+  /** `NOT_DEV_TUNED`: a fixed a-priori specification that no dev search ever scored or selected. */
+  devDecision: "EXPLORATORY_REJECT_GATE" | "NOT_DEV_TUNED";
+  /** Only the principled-prior candidates set this; omitted = a frozen dev-search winner (as before). */
+  origin?: "PRINCIPLED_PRIOR";
   paperOnly: true;
   exploratory: true;
   proven: false;
@@ -201,6 +216,126 @@ const RAW: readonly FrozenCandidate[] = [
     holdoutEligible: false,
     devEvalConfig: DEV_CFG,
     devDecision: "EXPLORATORY_REJECT_GATE",
+    ...STAMPS,
+  },
+  {
+    id: "crypto_btc_trend_cash",
+    trialSeq: null,
+    sourceRunId: null,
+    strategyHash: "be8dae3d92865c64a41ae0e21eb6f07bee1eef8936a1c31bc5a947c695c5d9d0",
+    spec: {
+      version: 1,
+      terms: [{ feature: "mom_720h", weight: 1 }],
+      topK: 3,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: false,
+      rebalanceEveryBars: 336,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 0,
+      minHoldBars: 240,
+      regimeFilter: {
+        enabled: true,
+        feature: "btc_dd_720h",
+        threshold: -0.15,
+        breadthThreshold: null,
+        maxBtcDrawdown720h: -0.15,
+        exitOnRegimeOff: true,
+        regimeExitBuffer: 0.05,
+        regimeCooldownBars: 72,
+      },
+      stop: { mode: "trailing", pct: 0.15 },
+      btcCoreWeight: 1,
+      stopCooldownBars: 72,
+    },
+    universe: "v2",
+    defaultUniverse: "v2",
+    holdoutEligible: false,
+    devEvalConfig: DEV_CFG,
+    devDecision: "NOT_DEV_TUNED",
+    origin: "PRINCIPLED_PRIOR",
+    ...STAMPS,
+  },
+  {
+    id: "crypto_btc_core_def_alts",
+    trialSeq: null,
+    sourceRunId: null,
+    strategyHash: "2c2151f49885b850d51db611a6dce466d097c5a71b83d2a375cae95402bb39a1",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "breakout_336h", weight: 0.75 },
+        { feature: "vol_168h", weight: -0.5 },
+      ],
+      topK: 3,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: false,
+      rebalanceEveryBars: 336,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 0,
+      minHoldBars: 240,
+      regimeFilter: {
+        enabled: true,
+        feature: "btc_dd_720h",
+        threshold: -0.12,
+        breadthThreshold: null,
+        maxBtcDrawdown720h: -0.12,
+        exitOnRegimeOff: true,
+        regimeExitBuffer: 0.04,
+        regimeCooldownBars: 48,
+      },
+      stop: { mode: "trailing", pct: 0.12 },
+      btcCoreWeight: 0.5,
+      stopCooldownBars: 72,
+    },
+    universe: "v2",
+    defaultUniverse: "v2",
+    holdoutEligible: false,
+    devEvalConfig: DEV_CFG,
+    devDecision: "NOT_DEV_TUNED",
+    origin: "PRINCIPLED_PRIOR",
+    ...STAMPS,
+  },
+  {
+    id: "crypto_dual_mom_majors",
+    trialSeq: null,
+    sourceRunId: null,
+    strategyHash: "2fb96eae16e78c4ea81cefd09578517b7d11c2576d083557a1e70627b2f342c3",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "breakout_720h", weight: 0.5 },
+        { feature: "downside_vol_168h", weight: -0.5 },
+        { feature: "rel_btc_720h", weight: 0.5 },
+      ],
+      topK: 3,
+      weighting: "inverse_vol",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: true,
+      rebalanceEveryBars: 336,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 0,
+      minHoldBars: 240,
+      regimeFilter: {
+        enabled: true,
+        feature: "btc_dd_720h",
+        threshold: -0.15,
+        breadthThreshold: 0.4,
+        maxBtcDrawdown720h: -0.15,
+        exitOnRegimeOff: true,
+        regimeExitBuffer: 0.05,
+        regimeCooldownBars: 72,
+      },
+      stop: { mode: "trailing", pct: 0.15 },
+      stopCooldownBars: 72,
+    },
+    universe: "v2",
+    defaultUniverse: "v2",
+    holdoutEligible: false,
+    devEvalConfig: DEV_CFG,
+    devDecision: "NOT_DEV_TUNED",
+    origin: "PRINCIPLED_PRIOR",
     ...STAMPS,
   },
 ];
