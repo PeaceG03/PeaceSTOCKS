@@ -80,24 +80,72 @@ export interface RebalanceContext {
 }
 
 /**
- * Regime gate at completed bar t: BTC trend >= threshold and, when set, breadth_720h >= breadthThreshold and, when set,
- * the circuit breaker btc_dd_720h >= maxBtcDrawdown720h (a missing value is risk-off, like every other gate).
+ * One evaluation of the (memoryless) regime gates at completed bar t with the re-entry `buffer` added to the two indicator thresholds:
+ * BTC trend >= threshold + buffer, breadth_720h >= breadthThreshold (never buffered), and, when set, the circuit breaker
+ * btc_dd_720h >= maxBtcDrawdown720h + buffer. A missing value is risk-off, like every other gate. With buffer 0 this is exactly the original gate.
  */
-export function regimeRiskOff(f: CryptoFeatureSet, spec: CryptoStrategySpec, t: number): boolean {
-  if (!spec.regimeFilter.enabled) return false;
-  const reg = f.regime[spec.regimeFilter.feature][t]!;
-  if (!(Number.isFinite(reg) && reg >= spec.regimeFilter.threshold)) return true;
-  const bt = spec.regimeFilter.breadthThreshold;
+function gatesOff(f: CryptoFeatureSet, rf: CryptoStrategySpec["regimeFilter"], t: number, buffer: number): boolean {
+  const reg = f.regime[rf.feature][t]!;
+  if (!(Number.isFinite(reg) && reg >= rf.threshold + buffer)) return true;
+  const bt = rf.breadthThreshold;
   if (bt !== null) {
     const br = f.breadth_720h[t]!;
     if (!(Number.isFinite(br) && br >= bt)) return true;
   }
-  const maxDd = spec.regimeFilter.maxBtcDrawdown720h;
+  const maxDd = rf.maxBtcDrawdown720h;
   if (maxDd !== undefined && maxDd !== null) {
     const dd = f.regime.btc_dd_720h[t]!;
-    if (!(Number.isFinite(dd) && dd >= maxDd)) return true;
+    if (!(Number.isFinite(dd) && dd >= maxDd + buffer)) return true;
   }
   return false;
+}
+
+/** True when the spec carries regime memory (a re-entry buffer and / or a post-exit cooldown); otherwise the gate is memoryless and bit-identical to the original. */
+const hasRegimeMemory = (rf: CryptoStrategySpec["regimeFilter"]): boolean => (rf.regimeExitBuffer ?? 0) > 0 || (rf.regimeCooldownBars ?? 0) > 0;
+
+const REGIME_SERIES_CACHE = new WeakMap<CryptoFeatureSet, Map<string, Uint8Array>>();
+
+/**
+ * Stateful regime series (1 = risk-OFF) for a spec with a re-entry buffer and / or cooldown. Strictly causal: bar t reads only the gates at bars <= t
+ * and the state at t - 1, folded forward from bar 0 of the feature grid (the state starts OFF; a NaN warm-up is OFF anyway).
+ *  - risk-OFF is instant: gatesOff(t, 0) turns the state OFF; an ON -> OFF flip at bar t arms the cooldown, so bars t .. t + cooldown - 1 stay OFF;
+ *  - risk-ON again needs the prior bar OFF, the gates ON at the BUFFERED thresholds and the cooldown elapsed.
+ */
+export function regimeOffSeries(f: CryptoFeatureSet, rf: CryptoStrategySpec["regimeFilter"]): Uint8Array {
+  const buffer = rf.regimeExitBuffer ?? 0;
+  const cooldown = rf.regimeCooldownBars ?? 0;
+  const key = JSON.stringify([rf.feature, rf.threshold, rf.breadthThreshold, rf.maxBtcDrawdown720h ?? null, buffer, cooldown]);
+  let byKey = REGIME_SERIES_CACHE.get(f);
+  if (!byKey) REGIME_SERIES_CACHE.set(f, (byKey = new Map()));
+  const hit = byKey.get(key);
+  if (hit) return hit;
+  const n = f.breadth_720h.length;
+  const out = new Uint8Array(n);
+  let on = false;
+  let allowedFrom = Number.NEGATIVE_INFINITY;
+  for (let t = 0; t < n; t += 1) {
+    if (gatesOff(f, rf, t, 0)) {
+      if (on) {
+        on = false;
+        allowedFrom = t + cooldown;
+      }
+    } else if (!on && t >= allowedFrom && !gatesOff(f, rf, t, buffer)) on = true;
+    out[t] = on ? 0 : 1;
+  }
+  byKey.set(key, out);
+  return out;
+}
+
+/**
+ * Regime gate at completed bar t: BTC trend >= threshold and, when set, breadth_720h >= breadthThreshold and, when set, the circuit breaker
+ * btc_dd_720h >= maxBtcDrawdown720h (a missing value is risk-off, like every other gate). With a re-entry buffer / cooldown the gate has
+ * memory (see `regimeOffSeries`); without them it is the original memoryless gate, bit-identical to before.
+ */
+export function regimeRiskOff(f: CryptoFeatureSet, spec: CryptoStrategySpec, t: number): boolean {
+  const rf = spec.regimeFilter;
+  if (!rf.enabled) return false;
+  if (hasRegimeMemory(rf)) return regimeOffSeries(f, rf)[t] === 1;
+  return gatesOff(f, rf, t, 0);
 }
 
 /** Cross-sectional ranking at completed bar t (pure; reads only index t of features): eligible pairs, z-scored composite, ranked order. */
@@ -244,6 +292,8 @@ export interface SimBarState {
   rebalanceSignal: boolean;
   rebalanced: boolean;
   riskOff: boolean | null;
+  /** Present only when `stopCooldownBars` > 0: pairs still inside their post-stop cooldown after bar t (never re-bought on a signal at t). */
+  stopCooldown?: number[];
   /** Present (true) only when `exitOnRegimeOff` queued an immediate risk-off exit on this bar. */
   regimeExit?: boolean;
 }
@@ -283,6 +333,15 @@ export function simulateCryptoWindow(
   let pend = new Map<number, Pending>();
   /** Pairs whose pending exit was queued by a stop: a rebalance can neither cancel nor overwrite it. */
   const stopPending = new Set<number>();
+  /** Post-stop cooldown: pair i may not be re-bought on a signal at bar t' < cooldownUntil[i] (only used when spec.stopCooldownBars > 0). */
+  const stopCd = spec.stopCooldownBars ?? 0;
+  const cooldownUntil = new Array<number>(n).fill(Number.NEGATIVE_INFINITY);
+  const blockedAt = (t: number): ReadonlySet<number> => {
+    if (!(stopCd > 0)) return stopPending;
+    const u = new Set<number>(stopPending);
+    for (let i = 0; i < n; i += 1) if (t < cooldownUntil[i]!) u.add(i);
+    return u;
+  };
   const weightLog: number[][] = [];
   const cashLog: number[] = [];
   let trades = 0;
@@ -374,6 +433,7 @@ export function simulateCryptoWindow(
         if (c <= ref * (1 - spec.stop.pct)) {
           pend.set(i, { target: 0, execBar: t + delay });
           stopPending.add(i);
+          if (stopCd > 0) cooldownUntil[i] = t + stopCd;
         }
       }
     }
@@ -384,7 +444,7 @@ export function simulateCryptoWindow(
     if ((t - fromBar) % spec.rebalanceEveryBars === 0 && t + delay <= toBar) {
       signalled = true;
       const drift = h.map((x) => x / V);
-      const { target, riskOff } = targetWeightsAt(d, f, spec, t, { drift, ageBars: entryBar.map((e) => (Number.isFinite(e) ? t - e : Number.NaN)), stopped: stopPending });
+      const { target, riskOff } = targetWeightsAt(d, f, spec, t, { drift, ageBars: entryBar.map((e) => (Number.isFinite(e) ? t - e : Number.NaN)), stopped: blockedAt(t) });
       // Pairs with an in-flight stop exit are not re-targeted (no re-entry, no cancellation); the exit
       // still executes, so their weight is excluded from the rebalance. Other targets keep sum <= 1.
       for (const i of stopPending) target[i] = 0;
@@ -410,7 +470,7 @@ export function simulateCryptoWindow(
     let regimeExitNow = false;
     if (spec.regimeFilter.exitOnRegimeOff === true && !rebalancedNow && t + delay <= toBar && regimeRiskOff(f, spec, t)) {
       const drift = h.map((x) => x / V);
-      const { target } = targetWeightsAt(d, f, spec, t, { drift, ageBars: entryBar.map((e) => (Number.isFinite(e) ? t - e : Number.NaN)), stopped: stopPending });
+      const { target } = targetWeightsAt(d, f, spec, t, { drift, ageBars: entryBar.map((e) => (Number.isFinite(e) ? t - e : Number.NaN)), stopped: blockedAt(t) });
       for (const i of stopPending) target[i] = 0;
       const next = new Map<number, Pending>();
       let fresh = false;
@@ -425,10 +485,15 @@ export function simulateCryptoWindow(
           }
         }
       });
-      if (fresh) {
-        rebalances += 1;
-        regimeExitNow = true;
-        riskOffNow = true;
+      // Orders still in flight for a pair the risk-off target does not move (an all-cash book with a pending buy at delay >= 2) are dropped:
+      // a stale buy must never fill into a risk-off regime. Stop exits are always kept. At delay 1 nothing but stop exits can be pending here.
+      const cancelled = [...pend.keys()].some((i) => !next.has(i));
+      if (fresh || cancelled) {
+        if (fresh) {
+          rebalances += 1;
+          regimeExitNow = true;
+          riskOffNow = true;
+        }
         pend = next;
       }
     }
@@ -445,6 +510,7 @@ export function simulateCryptoWindow(
         rebalanced: rebalancedNow,
         riskOff: riskOffNow,
         ...(regimeExitNow ? { regimeExit: true } : {}),
+        ...(stopCd > 0 ? { stopCooldown: [...blockedAt(t)].filter((i) => t < cooldownUntil[i]!).sort((a, b) => a - b) } : {}),
       });
     if (opts.keepWeights) {
       weightLog.push(h.map((x) => x / V));

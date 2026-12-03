@@ -14,10 +14,14 @@
 import { trialRng, type Rng } from "../autoresearch/mutator";
 import { CRYPTO_FEATURES, REGIME_FEATURES, STANDARD_SEARCH_FEATURES } from "./features";
 import {
+  DEFENSIVE_COOLDOWN_BARS_STEPS,
   DEFENSIVE_MAX_DD_STEPS,
+  DEFENSIVE_MIN_HOLD_VALUES,
+  DEFENSIVE_MIN_REBALANCE_DELTA_STEPS,
+  DEFENSIVE_REBALANCE_VALUES,
+  DEFENSIVE_REGIME_EXIT_BUFFER_STEPS,
+  DEFENSIVE_STOP_PCT_STEPS,
   DEFENSIVE_REGIME_FEATURES,
-  DEFENSIVE_STOP_PCT_MAX,
-  DEFENSIVE_STOP_PCT_MIN,
   defensiveSpecProblems,
   NEGATIVE_ONLY_FEATURES,
   type SearchProfile,
@@ -74,7 +78,7 @@ export const CRYPTO_MUTATION_OPS = [
   "adjust_risk_off_btc",
 ] as const;
 /** Op that exists only in the defensive profile (never proposed by the standard one, so its RNG stream is unchanged). */
-export const DEFENSIVE_ONLY_MUTATION_OPS = ["adjust_max_btc_drawdown"] as const;
+export const DEFENSIVE_ONLY_MUTATION_OPS = ["adjust_max_btc_drawdown", "adjust_regime_exit_buffer", "adjust_regime_cooldown", "adjust_stop_cooldown"] as const;
 /** Ops the defensive profile never proposes: it keeps the regime filter on and never adds a BTC sleeve. */
 const DEFENSIVE_EXCLUDED_OPS: readonly string[] = ["toggle_regime_filter", "adjust_btc_core", "adjust_risk_off_btc"];
 export type CryptoMutationOp = (typeof CRYPTO_MUTATION_OPS)[number] | (typeof DEFENSIVE_ONLY_MUTATION_OPS)[number];
@@ -88,7 +92,8 @@ export const CRYPTO_MUTATOR = "CRYPTO_MUTATOR";
 /** True when `op` can change a spec in this state (regime-dependent ops are inert while the filter is off). */
 export function isCryptoOpEligible(spec: CryptoStrategySpec, op: CryptoMutationOp, profile: SearchProfile = "standard"): boolean {
   if (profile === "defensive" ? !mutationOpsFor("defensive").includes(op) : (DEFENSIVE_ONLY_MUTATION_OPS as readonly string[]).includes(op)) return false;
-  if (op === "adjust_breadth_filter" || op === "adjust_regime" || op === "adjust_risk_off_btc" || op === "adjust_max_btc_drawdown") return spec.regimeFilter.enabled;
+  if (op === "adjust_breadth_filter" || op === "adjust_regime" || op === "adjust_risk_off_btc" || op === "adjust_max_btc_drawdown" || op === "adjust_regime_exit_buffer" || op === "adjust_regime_cooldown") return spec.regimeFilter.enabled;
+  if (op === "adjust_stop_cooldown") return spec.stop.mode !== "none";
   return true;
 }
 
@@ -105,6 +110,13 @@ export function isValidCryptoMutationOp(op: unknown): boolean {
 const pick = <T>(rng: Rng, xs: readonly T[]): T => xs[Math.floor(rng() * xs.length) % xs.length]!;
 const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
 const step = (rng: Rng, x: number, by: number, lo: number, hi: number): number => clamp(x + (rng() < 0.5 ? -by : by), lo, hi);
+
+/** One step along an ascending grid from the nearest grid value (clamped at both ends). */
+function stepGrid(rng: Rng, x: number, grid: readonly number[]): number {
+  let at = 0;
+  for (let i = 1; i < grid.length; i += 1) if (Math.abs(grid[i]! - x) < Math.abs(grid[at]! - x)) at = i;
+  return grid[clamp(at + (rng() < 0.5 ? -1 : 1), 0, grid.length - 1)]!;
+}
 
 /** One step along BTC_SLEEVE_STEPS from the nearest step (0 <-> 0.1 <-> ... <-> 0.5). */
 function stepSleeve(rng: Rng, x: number): number {
@@ -153,11 +165,19 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
       s.positiveScoreOnly = !s.positiveScoreOnly;
       break;
     case "adjust_rebalance_every": {
+      if (profile === "defensive") {
+        s.rebalanceEveryBars = stepGrid(rng, s.rebalanceEveryBars, DEFENSIVE_REBALANCE_VALUES) as CryptoStrategySpec["rebalanceEveryBars"];
+        break;
+      }
       const k = REBALANCE_EVERY_BARS.indexOf(s.rebalanceEveryBars);
       s.rebalanceEveryBars = REBALANCE_EVERY_BARS[clamp(k + (rng() < 0.5 ? -1 : 1), 0, REBALANCE_EVERY_BARS.length - 1)]!;
       break;
     }
     case "adjust_min_rebalance_delta": {
+      if (profile === "defensive") {
+        s.minRebalanceDelta = stepGrid(rng, s.minRebalanceDelta, DEFENSIVE_MIN_REBALANCE_DELTA_STEPS);
+        break;
+      }
       const steps: readonly number[] = MIN_REBALANCE_DELTA_STEPS;
       const k = steps.findIndex((x) => x >= s.minRebalanceDelta - 1e-9);
       const at = k < 0 ? steps.length - 1 : k;
@@ -168,7 +188,7 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
       s.rankHysteresis = pick(rng, RANK_HYSTERESIS_VALUES.filter((x) => x !== s.rankHysteresis));
       break;
     case "adjust_min_hold":
-      s.minHoldBars = pick(rng, MIN_HOLD_BARS_VALUES.filter((x) => x !== s.minHoldBars));
+      s.minHoldBars = profile === "defensive" ? pick(rng, DEFENSIVE_MIN_HOLD_VALUES.filter((x) => x !== s.minHoldBars)) : pick(rng, MIN_HOLD_BARS_VALUES.filter((x) => x !== s.minHoldBars));
       break;
     case "adjust_breadth_filter":
       if (s.regimeFilter.breadthThreshold === null) s.regimeFilter.breadthThreshold = 0.5;
@@ -205,9 +225,18 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
       if (profile === "defensive") {
         // Defensive: the stop is never switched off and stays inside its band.
         if (s.stop.mode === "none" || rng() < 0.3) s.stop.mode = s.stop.mode === "fixed" ? "trailing" : "fixed";
-        else s.stop.pct = step(rng, s.stop.pct, 0.03, DEFENSIVE_STOP_PCT_MIN, DEFENSIVE_STOP_PCT_MAX);
+        else s.stop.pct = stepGrid(rng, s.stop.pct, DEFENSIVE_STOP_PCT_STEPS);
       } else if (s.stop.mode === "none" || rng() < 0.3) s.stop.mode = pick(rng, STOP_MODES.filter((m) => m !== s.stop.mode));
       else s.stop.pct = step(rng, s.stop.pct, 0.03, STOP_PCT_MIN, STOP_PCT_MAX);
+      break;
+    case "adjust_regime_exit_buffer":
+      s.regimeFilter.regimeExitBuffer = stepGrid(rng, s.regimeFilter.regimeExitBuffer ?? 0, DEFENSIVE_REGIME_EXIT_BUFFER_STEPS);
+      break;
+    case "adjust_regime_cooldown":
+      s.regimeFilter.regimeCooldownBars = stepGrid(rng, s.regimeFilter.regimeCooldownBars ?? 0, DEFENSIVE_COOLDOWN_BARS_STEPS);
+      break;
+    case "adjust_stop_cooldown":
+      s.stopCooldownBars = stepGrid(rng, s.stopCooldownBars ?? 0, DEFENSIVE_COOLDOWN_BARS_STEPS);
       break;
     case "adjust_max_btc_drawdown": {
       const steps: readonly number[] = DEFENSIVE_MAX_DD_STEPS;

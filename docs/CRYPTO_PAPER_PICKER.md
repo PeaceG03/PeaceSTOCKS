@@ -139,3 +139,23 @@ bit-identical to before):
   `btc_trend_168h` / `btc_trend_720h` (or `btc_dd_720h`) with `maxBtcDrawdown720h` in `[-0.20, -0.10]` and `exitOnRegimeOff: true`; any `vol_168h` / `downside_vol_168h` term has a
   **negative** weight. Eight defensive seed templates live in `seeds.ts` (`DEFENSIVE_SEED_TEMPLATES`). `v2-cli.ts run --profile <standard|defensive>` and a `profile` choice input in
   `autoresearch-crypto-v2.yml` (default `standard`; passed through `env:`, zero secrets, still `workflow_dispatch` only) select it. **Not dispatched in this PR.**
+
+### Whipsaw and fee-drag controls (opt-in, strictly causal, zero-drift defaults)
+
+The first defensive 26-pair v2 dev search (run 47002943887, 400 trials, 0 keep / 0 revert / 400 reject) paid a **median fee drag of 31.97%** of equity across all 400 trials
+(`totalCostFraction`), so the defensive profile now has anti-whipsaw controls. Every one is optional; omitted / `0` / `null` is canonically dropped, so every existing spec hash
+(all four frozen candidates included) and every simulator output is bit-identical to before:
+
+* `regimeFilter.regimeExitBuffer` (Schmitt trigger, `[0, 0.1]`): risk-OFF stays instant (`indicator < threshold`, or `btc_dd_720h < maxBtcDrawdown720h`, or the breadth gate); coming back
+  risk-ON from a risk-off prior bar needs `indicator >= threshold + buffer` and, with the breaker set, `btc_dd_720h >= maxBtcDrawdown720h + buffer`.
+* `regimeFilter.regimeCooldownBars` (integer, `[0, 720]`): after an ON -> OFF flip at bar `t` the regime stays OFF for bars `t .. t + N - 1` (a re-flip inside the cooldown does not extend it).
+  Both regime controls fold forward from the start of the feature grid (state starts OFF), so bar `t` reads only bars `<= t`; the picker and the simulator share the same series.
+* `stopCooldownBars` (integer, `[0, 720]`, needs a stop): a pair stopped out at bar `t` is not re-bought on any rebalance signal at bars `t .. t + N - 1`; other pairs trade normally.
+* The defensive profile may explore `regimeExitBuffer` {0, .02, .04, .06}, `regimeCooldownBars` / `stopCooldownBars` {0, 24, 48, 72, 120, 168}, stops {.08, .10, .12, .15, .18, .20} (still mandatory,
+  never `none`), cadence {168, 240, 336}, `minHoldBars` {72, 120, 168, 240} and `minRebalanceDelta` {.10, .15, .20, .25} via the new defensive-only ops `adjust_regime_exit_buffer`,
+  `adjust_regime_cooldown`, `adjust_stop_cooldown`. The standard profile never proposes or mutates them (its RNG stream is unchanged). All `assertDefensiveSpec` invariants are unchanged.
+* `exitOnRegimeOff: true` together with `riskOffBtcWeight > 0` is now refused at validation (a partial BTC sleeve would churn on every risk-off bar).
+* With `exitOnRegimeOff`, orders still in flight that the risk-off target no longer wants (a stale pending buy of an all-cash book at `executionDelayBars >= 2`) are cancelled; stop exits are never
+  cancelled. At the default delay of 1 nothing but stop exits can be pending on that bar, so behaviour there is unchanged.
+
+No gate, cost floor or delay floor changed (`judge.ts` is untouched). Nothing here re-opens the spent `2026-08-27..2026-11-20` holdout.

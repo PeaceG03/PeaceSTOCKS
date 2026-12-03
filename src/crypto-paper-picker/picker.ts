@@ -212,7 +212,9 @@ export function runCryptoPaperPicker(input: PickerInput): PickerRun {
   const b = d.benchmarkIndex;
   if (d.pairs[b] !== BENCHMARK_PAIR) refuse("benchmark");
   const drift = st.weights;
+  // In-flight stop exits plus (stopCooldownBars) pairs inside their post-stop cooldown: neither is ever re-bought at the as-of bar.
   const stopped = new Set(st.stopPending);
+  const blocked = new Set([...stopped, ...(st.stopCooldown ?? [])]);
   const ageBars = st.entryBar.map((e) => (Number.isFinite(e) ? t - e : Number.NaN));
   // 2. the engine's step-5 decision at the as-of bar
   const rebalanceDue = (t - fromBar) % spec.rebalanceEveryBars === 0;
@@ -222,7 +224,7 @@ export function runCryptoPaperPicker(input: PickerInput): PickerRun {
   const pend = new Map<number, { target: number; execBar: number }>(st.pending.map(([i, x, e]) => [i, { target: x, execBar: e }]));
   let decided: number[] | undefined;
   if (rebalanceDue) {
-    const { target, riskOff } = targetWeightsAt(d, f, spec, t, { drift, ageBars, stopped });
+    const { target, riskOff } = targetWeightsAt(d, f, spec, t, { drift, ageBars, stopped: blocked });
     for (const i of stopped) target[i] = 0;
     const delta = target.reduce((a, x, i) => a + (stopped.has(i) ? 0 : Math.abs(x - drift[i]!)), 0);
     const exitToCash = riskOff || target.every((x) => x === 0);
@@ -243,7 +245,7 @@ export function runCryptoPaperPicker(input: PickerInput): PickerRun {
   // cadence / minHoldBars / band. Mirrors step 5b of the simulator (which cannot act on the final bar of a replay window).
   let regimeExit = false;
   if (spec.regimeFilter.exitOnRegimeOff === true && riskOffNow && !rebalanceApplied) {
-    const { target } = targetWeightsAt(d, f, spec, t, { drift, ageBars, stopped });
+    const { target } = targetWeightsAt(d, f, spec, t, { drift, ageBars, stopped: blocked });
     for (const i of stopped) target[i] = 0;
     const next = new Map<number, { target: number; execBar: number }>();
     let fresh = false;
@@ -258,9 +260,13 @@ export function runCryptoPaperPicker(input: PickerInput): PickerRun {
         }
       }
     });
-    if (fresh) {
-      regimeExit = true;
-      decided = target;
+    // mirror of the simulator: a pending buy that the risk-off target no longer wants is cancelled (stop exits are always kept)
+    const cancelled = [...pend.keys()].some((i) => !next.has(i));
+    if (fresh || cancelled) {
+      if (fresh) {
+        regimeExit = true;
+        decided = target;
+      }
       pend.clear();
       for (const [i, p] of next) pend.set(i, p);
     }
