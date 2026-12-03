@@ -10,6 +10,7 @@ import { assertArenaSummary, runArena, renderArenaScoreboard, type ArenaSummary 
 import { resolveCost, resolveEngine, DEFAULT_PAPER_INCEPTION, latestCompletedBarMs, PAPER_HEADER } from "../crypto-paper-picker/stamps";
 import { assertFreshSnapshot, barIndexOf, buildWindowColumnar, planPaperWindow, scanPublicCandles } from "../crypto-paper-picker/scanner";
 import { resolveRoster } from "../crypto-paper-picker/arena";
+import { fetchWeeklyBtcBars, weeklyBtcNeedsData } from "../crypto-paper-picker/weekly-btc";
 import { refuse, type UniverseFunnel } from "./discovery";
 import type { DipRebound, DipReboundResult } from "./dip-rebound";
 
@@ -97,7 +98,8 @@ export async function runLongTermSwingArena(input: { costBps: number; executionD
   });
   const data = buildWindowColumnar({ startMs, endMs, candlesByPair });
   assertFreshSnapshot(data, barIndexOf(data, asOfMs), Math.max(...roster.map((c) => c.spec.topK)) + 1);
-  return runArena({ data, features: computeCryptoFeatures(data), asOfMs, inceptionMs, notionalUsd: input.notionalUsd, cost, engine });
+  const weeklyBtcBars = weeklyBtcNeedsData(asOfMs, inceptionMs) ? await fetchWeeklyBtcBars(asOfMs, { ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}), ...(deps.sleep ? { sleep: deps.sleep } : {}) }) : undefined;
+  return runArena({ data, features: computeCryptoFeatures(data), asOfMs, inceptionMs, notionalUsd: input.notionalUsd, cost, engine, ...(weeklyBtcBars ? { weeklyBtcBars } : {}) });
 }
 
 export function buildReport(input: {

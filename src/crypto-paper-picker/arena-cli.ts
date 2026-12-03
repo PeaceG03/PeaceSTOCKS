@@ -25,6 +25,7 @@ import { DEFAULT_NOTIONAL_USD } from "./picker";
 import { ensureNewPrivateDir } from "./private-fs";
 import { assertFreshSnapshot, barIndexOf, buildWindowColumnar, planPaperWindow, scanPublicCandles } from "./scanner";
 import { assertNoLiveOptions, DEFAULT_PAPER_INCEPTION, latestCompletedBarMs, PAPER_ZONE_FROM_MS, parseHourUtc, refuse, resolveCost, resolveEngine } from "./stamps";
+import { fetchWeeklyBtcBars, weeklyBtcNeedsData } from "./weekly-btc";
 
 const REPO_TOP = fileURLToPath(new URL("../..", import.meta.url));
 const ALLOWED: Record<string, readonly string[]> = {
@@ -125,6 +126,8 @@ export async function runArenaCli(args: readonly string[], deps: ArenaCliDeps = 
     ...(deps.sleep ? { sleep: deps.sleep, minIntervalMs: 0 } : {}),
     ...(cacheDir !== undefined ? { cacheDir } : {}),
   });
+  // the weekly BTC strategies use ONE polite public GET of completed daily bars, and only once their forward clock has started
+  const weeklyBtcBars = weeklyBtcNeedsData(asOfMs, inceptionMs) ? await fetchWeeklyBtcBars(asOfMs, { ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}), ...(deps.sleep ? { sleep: deps.sleep } : {}) }) : undefined;
   const data: CryptoColumnar = buildWindowColumnar({ startMs, endMs, candlesByPair });
   assertFreshSnapshot(data, barIndexOf(data, asOfMs), Math.max(...roster.map((c) => c.spec.topK)) + 1);
   const summary = runArena({
@@ -135,6 +138,7 @@ export async function runArenaCli(args: readonly string[], deps: ArenaCliDeps = 
     notionalUsd: notional,
     cost,
     engine,
+    ...(weeklyBtcBars ? { weeklyBtcBars } : {}),
     ...(stress ? { stress: { data: stress.d, coverage: stress.coverage } } : {}),
   });
   const markdown = renderArenaScoreboard(summary);

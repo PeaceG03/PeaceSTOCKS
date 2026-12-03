@@ -738,7 +738,8 @@ test("Lane 1 demotion: laneStatus is stamped in JSON, required by the check, and
 
 test("stablecoin blocklist also excludes EUR / gold / other fiat-pegged tokens", () => {
   for (const b of ["EURC", "EURQ", "PAXG", "XAUT", "EURT", "EUROC", "USDQ", "USDR"]) assert.ok(STABLECOIN_BLOCKLIST.includes(b), b);
-  assert.equal(new Set(STABLECOIN_BLOCKLIST).size, new Set(STABLECOIN_BLOCKLIST.map((x) => x.toUpperCase())).size);
+  assert.equal(new Set(STABLECOIN_BLOCKLIST).size, STABLECOIN_BLOCKLIST.length, "no duplicate entries (XSGD was listed twice)");
+  assert.equal(STABLECOIN_BLOCKLIST.filter((x) => x === "XSGD").length, 1);
 });
 
 test("--log-path: refused before any network call inside the repo / via symlink; appends exactly one JSONL line per run and never overwrites", async () => {

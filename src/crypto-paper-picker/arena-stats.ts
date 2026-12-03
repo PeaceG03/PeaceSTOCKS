@@ -76,6 +76,8 @@ export interface RawTest {
 /** A strategy "beats" its baseline only if it beats ALL constituent series: p = max p, raw CI = element-wise min of the constituent CIs. */
 export function rawTest(series: readonly SeriesTest[], resamples = BOOTSTRAP_RESAMPLES, block = BOOTSTRAP_BLOCK_DAYS): RawTest {
   const nDays = series[0]?.daily.length ?? 0;
+  // fail closed: any non-finite input makes the whole test neutral (p = 1, mean / bounds 0) so NaN can never look significant
+  if (series.some((s) => s.daily.some((x) => !Number.isFinite(x)))) return { nDays, meanDailyExcess: 0, pValue: 1, ci95: { lower: 0, upper: 0 }, means: [new Float64Array(0)] };
   const means = series.map((s) => blockBootstrapMeans(s.daily, s.seed, resamples, block));
   const ps = means.map((m) => {
     let le = 0;
@@ -85,7 +87,11 @@ export function rawTest(series: readonly SeriesTest[], resamples = BOOTSTRAP_RES
   const mean = series.length ? Math.min(...series.map((s) => (s.daily.length ? s.daily.reduce((a, b) => a + b, 0) / s.daily.length : 0))) : 0;
   const lows = means.map((m) => quantileSorted(m, 0.025));
   const highs = means.map((m) => quantileSorted(m, 0.975));
-  return { nDays, meanDailyExcess: r6(mean), pValue: series.length ? Math.max(...ps) : 1, ci95: { lower: r6(lows.length ? Math.min(...lows) : 0), upper: r6(highs.length ? Math.min(...highs) : 0) }, means };
+  const pValue = series.length ? Math.max(...ps) : 1;
+  const lower = lows.length ? Math.min(...lows) : 0;
+  const upper = highs.length ? Math.min(...highs) : 0;
+  if (![mean, pValue, lower, upper].every(Number.isFinite)) return { nDays, meanDailyExcess: 0, pValue: 1, ci95: { lower: 0, upper: 0 }, means: [new Float64Array(0)] };
+  return { nDays, meanDailyExcess: r6(mean), pValue, ci95: { lower: r6(lower), upper: r6(upper) }, means };
 }
 
 export interface HolmResult {
@@ -123,7 +129,7 @@ export interface OverlapPair {
   overlapDays: number;
   sharedCashDayFraction: number | null;
   dailyReturnCorrelation: number | null;
-  note?: "ZERO_VARIANCE" | "NO_OVERLAP";
+  note?: "ZERO_VARIANCE" | "NO_OVERLAP" | "NOT_STARTED_YET";
   warning?: string;
 }
 
@@ -158,7 +164,7 @@ const pearson = (x: readonly number[], y: readonly number[]): number | null => {
 };
 
 /** Pairwise shared-cash fraction and daily-return correlation over aligned overlapping forward UTC days, plus the all-strategies-in-cash fraction. */
-export function overlapReport(ids: readonly string[], recs: readonly DayRecord[]): OverlapReport {
+export function overlapReport(ids: readonly string[], recs: readonly DayRecord[], notStarted: ReadonlySet<string> = new Set()): OverlapReport {
   const matchups: OverlapPair[] = [];
   const warnings: string[] = [];
   for (let i = 0; i < ids.length; i += 1)
@@ -167,7 +173,8 @@ export function overlapReport(ids: readonly string[], recs: readonly DayRecord[]
       const B = recs[j]!;
       const days = [...A.returns.keys()].filter((d) => B.returns.has(d)).sort((x, y) => x - y);
       const base: OverlapPair = { a: ids[i]!, b: ids[j]!, overlapDays: days.length, sharedCashDayFraction: null, dailyReturnCorrelation: null };
-      if (!days.length) matchups.push({ ...base, note: "NO_OVERLAP" });
+      if (notStarted.has(ids[i]!) || notStarted.has(ids[j]!)) matchups.push({ ...base, overlapDays: 0, note: "NOT_STARTED_YET" });
+      else if (!days.length) matchups.push({ ...base, note: "NO_OVERLAP" });
       else {
         const shared = days.filter((d) => A.cash.get(d) === true && B.cash.get(d) === true).length / days.length;
         const corr = pearson(days.map((d) => A.returns.get(d)!), days.map((d) => B.returns.get(d)!));
@@ -179,7 +186,8 @@ export function overlapReport(ids: readonly string[], recs: readonly DayRecord[]
         matchups.push(p);
       }
     }
-  const common = recs.length ? [...recs[0]!.returns.keys()].filter((d) => recs.every((r) => r.returns.has(d))) : [];
-  const allCash = common.filter((d) => recs.every((r) => r.cash.get(d) === true)).length;
+  const live = recs.filter((_r, i) => !notStarted.has(ids[i]!));
+  const common = live.length ? [...live[0]!.returns.keys()].filter((d) => live.every((r) => r.returns.has(d))) : [];
+  const allCash = common.filter((d) => live.every((r) => r.cash.get(d) === true)).length;
   return { strategies: ids.length, warnThreshold: OVERLAP_WARN_FRACTION, matchups, allCashDays: allCash, allCashOverlapDays: common.length, allCashDayFraction: common.length ? r6(allCash / common.length) : null, warnings };
 }

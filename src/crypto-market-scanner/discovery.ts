@@ -36,7 +36,7 @@ export const STABLECOIN_BLOCKLIST: readonly string[] = [
   "MIM", "FRAX", "LUSD", "CRVUSD", "GHO", "UST", "USTC", "AEUR", "XSGD", "AUD", "CAD", "CHF", "JPY", "USDD", "SUSD", "EURT", "EUROC", "BIDR", "BRL", "TRY", "MXN", "USDX",
   "USDB", "USDY", "USDM", "USDTB", "USDF", "USDO", "AUSD", "BUIDL", "USYC", "XUSD", "XAUT", "PAXG",
   // EUR / gold / other fiat-pegged and dollar-pegged tokens (a peg is not a dip to buy)
-  "EURQ", "USDQ", "USDR", "EURR", "EURS", "EURI", "EURE", "EURCV", "AGEUR", "XEUR", "GBPT", "GBPC", "CNHT", "XCHF", "XAU", "KAU", "KAG", "DGLD", "XAUM", "USDU", "USDH", "USDL", "USDA", "USDC.E", "USDT0", "EURA", "TGBP", "ZCHF", "BRZ", "XSGD", "NZDS", "AUDD", "AUDF",
+  "EURQ", "USDQ", "USDR", "EURR", "EURS", "EURI", "EURE", "EURCV", "AGEUR", "XEUR", "GBPT", "GBPC", "CNHT", "XCHF", "XAU", "KAU", "KAG", "DGLD", "XAUM", "USDU", "USDH", "USDL", "USDA", "USDC.E", "USDT0", "EURA", "TGBP", "ZCHF", "BRZ", "NZDS", "AUDD", "AUDF",
 ];
 const BLOCKED = new Set(STABLECOIN_BLOCKLIST);
 

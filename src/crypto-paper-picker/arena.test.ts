@@ -16,15 +16,17 @@ import { BTC_ONLY_CORE_WEIGHT, BTC_SLEEVE_MAX, canonicalizeCryptoSpec, hashCrypt
 import { syntheticCandles } from "../autoresearch-crypto/test-fixtures";
 import { UNIVERSE_V2 } from "../autoresearch-crypto/universe";
 import { buildV3Columnar, writeV3Cache } from "../autoresearch-crypto/v3-sync-cli";
+import { NOT_STARTED } from "./arena";
 import { blockBootstrapMeans, holmAdjust, overlapReport, quantileSorted, rawTest, type DayRecord, type RawTest } from "./arena-stats";
-import { HOLM_FAMILY_SIZE, assertArenaFloors, assertArenaMarkdownAggregateOnly, assertArenaSummary, ARENA_ROSTER, qualify, renderArenaScoreboard, runArena, STRESS_LABEL, type ArenaSummary } from "./arena";
+import { HOLM_FAMILY_SIZE, HOURLY_ROSTER_IDS, assertArenaFloors, assertArenaMarkdownAggregateOnly, assertArenaSummary, ARENA_ROSTER, qualify, renderArenaScoreboard, runArena, STRESS_LABEL, type ArenaSummary } from "./arena";
 import { parseArenaArgs, runArenaCli } from "./arena-cli";
 import { FIXTURE_INCEPTION_MS, syntheticArenaData } from "./arena-fixtures";
 import { CANDIDATE_IDS, FROZEN_CANDIDATES, frozenCandidate, resolveCandidate } from "./candidates";
 import { runCli } from "./cli";
 import { assertHoldoutRequest } from "./holdout";
 import { HOUR_MS, resolveCost, resolveEngine } from "./stamps";
-import { fakeCoinbase } from "./test-fixtures";
+import { fakeCoinbase, syntheticWeeklyBars } from "./test-fixtures";
+import { isWeeklyBtcId, WEEKLY_BTC_HASHES } from "./weekly-btc";
 
 const REPO = process.cwd();
 const NOW = Date.parse("2026-12-03T12:30:00Z");
@@ -63,12 +65,13 @@ const simDigest = (id: string, fx = syntheticArenaData()): string => {
 
 let FX: ReturnType<typeof syntheticArenaData> | undefined;
 const fx = (): ReturnType<typeof syntheticArenaData> => (FX ??= syntheticArenaData());
-const arena = (f = fx()): ArenaSummary => runArena({ data: f.data, asOfMs: f.asOfMs, inceptionMs: f.inceptionMs, cost: COST, engine: ENGINE });
+const arena = (f = fx()): ArenaSummary => runArena({ data: f.data, asOfMs: f.asOfMs, inceptionMs: f.inceptionMs, cost: COST, engine: ENGINE, weeklyBtcBars: syntheticWeeklyBars(f.asOfMs) });
 
 /* ------------------------------ roster + candidates ------------------------------ */
 
 test("roster: exactly the five strategies in order; the three new candidates are principled, never dev-tuned, v2, paper-only, never holdout-eligible", () => {
-  assert.deepEqual([...ARENA_ROSTER], ["crypto_v2_def_seq308", "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors", "crypto_v2_def_seq308_weekly"]);
+  assert.deepEqual([...ARENA_ROSTER], ["crypto_v2_def_seq308", "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors", "crypto_v2_def_seq308_weekly", "crypto_btc_tiered_weekly", "crypto_btc_voltarget_weekly"]);
+  assert.equal(ARENA_ROSTER.length, 7);
   assert.equal(HOLM_FAMILY_SIZE, ARENA_ROSTER.length);
   assert.deepEqual([...CANDIDATE_IDS], [...OLD_IDS, "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors", "crypto_v2_def_seq308_weekly"]);
   assert.equal(FROZEN_CANDIDATES.length, 9);
@@ -204,20 +207,20 @@ test("arena: five rows in roster order with every approved field, honesty stamps
   assert.deepEqual([a.engine.costBpsPerSide, a.engine.executionDelayBars, a.engine.costSensitivityOnly], [50, 1, false]);
   const keys = ["candidateId", "strategyHash", "regime", "investedWeightAfter", "cashWeightAfter", "heldCountAfter", "forwardStartUtc", "forwardDaysTracked", "forwardReturn", "excessBtcReturn", "excessEwReturn", "maxDrawdown", "investedDays", "hasUpRegime", "btcMultiple", "btcMaxDrawdown", "btcTrendCashReturn", "excessReturnVsBtcTrendCash", "baseline", "bootstrap", "tradeCount", "rebalanceCount", "stopExitCount", "totalFeeFraction", "qualificationStatus", "proven", "liveReady", "delistedCoverage", "survivorshipDisclosure"];
   for (const r of a.roster) {
-    assert.deepEqual(Object.keys(r).sort(), [...keys].sort());
+    assert.deepEqual(Object.keys(r).sort(), (isWeeklyBtcId(r.candidateId) ? [...keys, "costBpsPerSide", "feeBpsPerSide", "slippageBpsPerSide"] : keys).sort());
     assert.deepEqual([r.proven, r.liveReady, r.delistedCoverage, r.survivorshipDisclosure], [false, false, "MISSING", true]);
     assert.ok(Math.abs(r.investedWeightAfter + r.cashWeightAfter - 1) < 1e-6);
     assert.ok(r.maxDrawdown >= 0 && r.totalFeeFraction >= 0);
   }
-  assert.deepEqual(a.roster.map((r) => r.strategyHash), [...ARENA_ROSTER].map((id) => frozenCandidate(id).strategyHash));
-  assert.deepEqual(a.roster.map((r) => r.forwardStartUtc), ["2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-12-03T00:00:00Z"], "existing clocks unchanged; the cadence variant starts Dec 3");
-  assert.deepEqual(a.roster.map((r) => r.forwardDaysTracked), [120, 120, 120, 120, 108]);
+  assert.deepEqual(a.roster.map((r) => r.strategyHash), [...ARENA_ROSTER].map((id) => (isWeeklyBtcId(id) ? WEEKLY_BTC_HASHES[id] : frozenCandidate(id).strategyHash)));
+  assert.deepEqual(a.roster.map((r) => r.forwardStartUtc), ["2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-12-03T00:00:00Z", "2026-12-06T00:00:00Z", "2026-12-06T00:00:00Z"], "existing clocks unchanged; the cadence variant starts Dec 3; the weekly BTC strategies Dec 6");
+  assert.deepEqual(a.roster.map((r) => r.forwardDaysTracked), [120, 120, 120, 120, 108, 105, 105]);
   assert.equal(a.holmFamilySize, ARENA_ROSTER.length);
   assert.deepEqual(a.benchmarks.usdCashMultiple, 1);
   assert.equal(a.benchmarks.btcBuyAndHoldMultiple, a.btcMultiple);
   const base = a.roster.find((r) => r.candidateId === "crypto_btc_trend_cash")!;
   assert.equal(a.benchmarks.btcTrendCashMultiple, Math.round((1 + base.forwardReturn) * 1e6) / 1e6);
-  for (const r of a.roster) {
+  for (const r of a.roster.filter((x) => !isWeeklyBtcId(x.candidateId))) {
     assert.equal(r.bootstrap.holmFamilySize, ARENA_ROSTER.length);
     assert.ok(r.bootstrap.nDays >= 1 && r.bootstrap.blockDays === 6 && r.bootstrap.resamples === 1000);
     assert.ok(r.investedDays >= 0 && r.investedDays <= Math.ceil(r.forwardDaysTracked) + 1);
@@ -226,14 +229,14 @@ test("arena: five rows in roster order with every approved field, honesty stamps
   assert.equal(base.baseline, "BTC_BUY_AND_HOLD_AND_USD_CASH");
   assert.equal(a.roster[0]!.baseline, "crypto_btc_trend_cash");
   assert.equal(a.roster[0]!.btcTrendCashReturn, base.forwardReturn, "same-start baseline is the baseline's own run");
-  assert.deepEqual(a.roster.map((r) => r.bootstrap.holmRank).sort(), [1, 2, 3, 4, 5]);
+  assert.deepEqual(a.roster.map((r) => r.bootstrap.holmRank).sort(), [1, 2, 3, 4, 5, 6, 7]);
 });
 
 test("arena rows equal the standalone paper-picker replay of each strategy (same engine, same numbers)", async () => {
   const f = fx();
   const a = arena(f);
   const { runCryptoPaperPicker } = await import("./picker");
-  for (const r of a.roster) {
+  for (const r of a.roster.filter((x) => !isWeeklyBtcId(x.candidateId))) {
     const run = runCryptoPaperPicker({ data: f.data, candidate: resolveCandidate({ candidate: r.candidateId }), asOfMs: f.asOfMs, inceptionMs: Date.parse(r.forwardStartUtc), cost: COST, engine: ENGINE, dryRun: true });
     assert.equal(r.forwardReturn, Math.round((run.summary.equityMultiple - 1) * 1e6) / 1e6, r.candidateId);
     assert.deepEqual([r.regime, r.heldCountAfter, r.tradeCount, r.rebalanceCount, r.stopExitCount], [run.summary.regime, run.summary.heldCountAfter, run.summary.tradeCount, run.summary.rebalanceCount, run.summary.stopExitCount]);
@@ -327,8 +330,8 @@ test("arena statistics: deterministic block bootstrap, Holm over ALL registered 
 test("arena overlap + Markdown: banner when strategies share the cash breaker; stays aggregate-only (no pair names, no prices)", () => {
   const f = syntheticArenaData({ days: 120, btcCrashDay: 60, slope: 0.0003 });
   const a = arena(f);
-  assert.equal(a.overlapReport.matchups.length, 10);
-  assert.equal(a.overlapReport.strategies, 5);
+  assert.equal(a.overlapReport.matchups.length, 21);
+  assert.equal(a.overlapReport.strategies, 7);
   for (const p of a.overlapReport.matchups) assert.ok(p.overlapDays >= 1 && (p.sharedCashDayFraction === null || p.sharedCashDayFraction <= 1));
   const md = renderArenaScoreboard(a);
   assert.doesNotThrow(() => assertArenaMarkdownAggregateOnly(md));
@@ -429,7 +432,7 @@ test("CLI run: ONE fetch for all five strategies, two aggregate-only 0600 files 
     assert.doesNotMatch(text, /referenceClose|estQuantity|stopLevel|"pair"|"picks"/u);
   }
   const summary = JSON.parse(jsonText) as ArenaSummary;
-  assert.equal(summary.roster.length, 5);
+  assert.equal(summary.roster.length, ARENA_ROSTER.length);
   assert.equal(summary.stressReference, undefined);
   assert.equal(ledgerDigest(), before, "committed crypto-paper-ledger untouched");
   assert.equal(existsSync(join(REPO, "crypto-paper-ledger", "arena-summary-20261203T110000Z.json")), false);
@@ -499,7 +502,7 @@ test("--v3-cache-dir: adds a clearly labelled IN_SAMPLE_OR_SPENT_REFERENCE_ONLY 
   const s = summary.stressReference!;
   assert.equal(s.label, "IN_SAMPLE_OR_SPENT_REFERENCE_ONLY");
   assert.equal(s.referenceOnly, true);
-  assert.deepEqual(s.rows.map((r) => r.candidateId), [...ARENA_ROSTER]);
+  assert.deepEqual(s.rows.map((r) => r.candidateId), [...HOURLY_ROSTER_IDS], "the weekly BTC strategies have no 1h stress row");
   assert.deepEqual(s.window, { from: "2021-01-01T00:00:00Z", to: "2024-05-31T23:00:00Z" });
   for (const r of s.rows) assert.deepEqual(r.annual.map((a) => a.period), ["2021", "2022", "2023", "2024"]);
   assert.ok(s.evalConfig.costBpsPerSide >= 50 && s.evalConfig.executionDelayBars >= 1);
@@ -525,4 +528,121 @@ test("--v3-cache-dir: adds a clearly labelled IN_SAMPLE_OR_SPENT_REFERENCE_ONLY 
 test("the fixture inception is the paper inception (guards the synthetic window)", () => {
   assert.equal(FIXTURE_INCEPTION_MS, Date.parse("2026-11-21T00:00:00Z"));
   mkdirSync(tmp(), { recursive: true });
+});
+
+/* ------------------------------ weekly BTC strategies in the arena: mixed clocks, NOT_STARTED_YET, NaN fail-closed ------------------------------ */
+
+const FIVE = ["crypto_v2_def_seq308", "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors", "crypto_v2_def_seq308_weekly"] as const;
+
+test("zero drift: the five existing arena strategies keep ids, hash prefixes, specs, clocks and cost keys; rows equal the pre-change engine output", () => {
+  assert.deepEqual([...ARENA_ROSTER].slice(0, 5), [...FIVE]);
+  const prefixes = ["77b6f920", "be8dae3d", "2c2151f4", "2fb96eae", "655c20b4"];
+  FIVE.forEach((id, i) => {
+    const c = frozenCandidate(id);
+    assert.ok(c.strategyHash.startsWith(prefixes[i]!), id);
+    assert.equal(hashCryptoSpec(c.spec), c.strategyHash);
+    assert.equal(c.forwardStartUtc, id === "crypto_v2_def_seq308_weekly" ? "2026-12-03T00:00:00Z" : undefined, `${id} keeps its clock`);
+  });
+  assert.equal(frozenCandidate("crypto_v2_def_seq308_weekly").spec.rebalanceEveryBars, 168);
+  const a = arena();
+  for (const id of FIVE) {
+    const r = a.roster.find((x) => x.candidateId === id)!;
+    assert.deepEqual([r.costBpsPerSide, r.feeBpsPerSide, r.slippageBpsPerSide], [undefined, undefined, undefined], "1h-engine rows carry no weekly cost keys");
+    assert.notEqual(r.qualificationStatus, NOT_STARTED);
+  }
+  assert.deepEqual(a.roster.slice(0, 5).map((r) => r.forwardStartUtc), ["2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", "2026-12-03T00:00:00Z"]);
+});
+
+test("weekly BTC rows: registered with frozen hashes, Dec 6 clock, 60 bps (50 fee + 10 slippage), never proven, never holdout-eligible, in the Holm family of 7", () => {
+  const a = arena();
+  assert.equal(a.holmFamilySize, 7);
+  for (const id of ["crypto_btc_tiered_weekly", "crypto_btc_voltarget_weekly"] as const) {
+    const r = a.roster.find((x) => x.candidateId === id)!;
+    assert.equal(r.strategyHash, WEEKLY_BTC_HASHES[id]);
+    assert.deepEqual([r.forwardStartUtc, r.costBpsPerSide, r.feeBpsPerSide, r.slippageBpsPerSide, r.proven, r.liveReady, r.delistedCoverage, r.survivorshipDisclosure, r.baseline], ["2026-12-06T00:00:00Z", 60, 50, 10, false, false, "MISSING", true, "crypto_btc_trend_cash"]);
+    assert.equal(r.bootstrap.holmFamilySize, 7);
+    assert.equal(r.bootstrap.nDays, 105);
+    assert.equal(r.forwardDaysTracked, 105);
+    assert.ok(Number.isFinite(r.bootstrap.holmLower95) && r.bootstrap.pValue > 0 && r.qualificationStatus !== NOT_STARTED);
+    assert.ok(r.cashWeightAfter + r.investedWeightAfter > 0.999999 && r.cashWeightAfter + r.investedWeightAfter < 1.000001);
+    assert.equal((CANDIDATE_IDS as readonly string[]).includes(id), false, "not a 1h-engine candidate: never in crypto-paper-picker.yml");
+  }
+  assert.equal(a.overlapReport.strategies, 7);
+  assert.equal(a.overlapReport.matchups.length, 21);
+  assert.equal(a.overlapReport.matchups.filter((p) => p.a === "crypto_btc_trend_cash" || p.b === "crypto_btc_trend_cash").length, 6, "H1 and H2 are compared with the baseline and every other strategy");
+  assert.ok(a.overlapReport.matchups.some((p) => (p.a === "crypto_btc_tiered_weekly" || p.b === "crypto_btc_tiered_weekly") && p.overlapDays > 0));
+  // a higher CLI cost lifts the weekly cost (cost + 10), the 60 floor never drops
+  const f = fx();
+  const cost80 = resolveCost(80, false);
+  const hi = runArena({ data: f.data, asOfMs: f.asOfMs, inceptionMs: f.inceptionMs, cost: cost80, engine: resolveEngine(cost80, 1), weeklyBtcBars: syntheticWeeklyBars(f.asOfMs) });
+  assert.deepEqual(hi.roster.filter((r) => isWeeklyBtcId(r.candidateId)).map((r) => [r.costBpsPerSide, r.feeBpsPerSide, r.slippageBpsPerSide]), [[90, 80, 10], [90, 80, 10]]);
+  assert.throws(() => runArena({ data: f.data, asOfMs: f.asOfMs, inceptionMs: f.inceptionMs, cost: COST, engine: ENGINE }), /arena-weekly-btc-bars-missing/u);
+  // aggregate-only: no pair names or prices anywhere in the JSON or the Markdown, and the CLI gate agrees
+  assert.doesNotThrow(() => assertArenaSummary(JSON.parse(JSON.stringify(a))));
+  const md = renderArenaScoreboard(a);
+  assert.doesNotThrow(() => assertArenaMarkdownAggregateOnly(md));
+  assert.match(md, /\| crypto_btc_tiered_weekly \| 05788128 \| 2026-12-06 \|/u);
+  assert.match(md, /\| crypto_btc_voltarget_weekly \| 485fe914 \| 2026-12-06 \|/u);
+  assert.match(md, /60 bps per side \(50 fee \+ 10 slippage\)/u);
+  assert.doesNotMatch(md, /NaN|undefined/u);
+});
+
+test("mixed forward clocks: before 2026-12-06 the weekly BTC strategies are NOT_STARTED_YET (no crash, no data needed); the rest run normally; Holm family stays 7", () => {
+  const f = syntheticArenaData({ days: 13 }); // as-of 2026-12-04: seq308_weekly (Dec 3) started, the weekly BTC strategies (Dec 6) not
+  const a = runArena({ data: f.data, asOfMs: f.asOfMs, inceptionMs: f.inceptionMs, cost: COST, engine: ENGINE }); // no weeklyBtcBars supplied
+  assert.equal(a.asOfBarUtc, "2026-12-04T00:00:00Z");
+  assert.equal(a.roster.length, 7);
+  for (const id of ["crypto_btc_tiered_weekly", "crypto_btc_voltarget_weekly"]) {
+    const r = a.roster.find((x) => x.candidateId === id)!;
+    assert.deepEqual(
+      [r.qualificationStatus, r.regime, r.forwardDaysTracked, r.investedDays, r.forwardReturn, r.maxDrawdown, r.cashWeightAfter, r.investedWeightAfter, r.tradeCount, r.proven, r.liveReady, r.costBpsPerSide, r.heldCountAfter, r.totalFeeFraction],
+      ["NOT_STARTED_YET", "NOT_STARTED_YET", 0, 0, 0, 0, 1, 0, 0, false, false, 60, 0, 0],
+    );
+    assert.deepEqual([r.bootstrap.nDays, r.bootstrap.pValue, r.bootstrap.holmPValue, r.bootstrap.holmLower95, r.bootstrap.meanDailyExcess, r.bootstrap.holmFamilySize], [0, 1, 1, 0, 0, 7]);
+    assert.equal(r.strategyHash, WEEKLY_BTC_HASHES[id as "crypto_btc_tiered_weekly"]);
+    for (const p of a.overlapReport.matchups.filter((m) => m.a === id || m.b === id)) assert.deepEqual([p.overlapDays, p.sharedCashDayFraction, p.dailyReturnCorrelation, p.note], [0, null, null, "NOT_STARTED_YET"]);
+  }
+  for (const id of FIVE) assert.notEqual(a.roster.find((x) => x.candidateId === id)!.qualificationStatus, NOT_STARTED, id);
+  assert.equal(a.roster.filter((r) => r.qualificationStatus === NOT_STARTED).length, 2);
+  assert.equal(a.holmFamilySize, 7);
+  assert.equal(a.overlapReport.matchups.length, 21);
+  assert.ok(a.overlapReport.allCashDayFraction === null || Number.isFinite(a.overlapReport.allCashDayFraction), "aggregate ignores strategies that have not started");
+  assert.equal(JSON.stringify(a).includes("NaN"), false);
+  assert.doesNotThrow(() => assertArenaSummary(JSON.parse(JSON.stringify(a))));
+  const md = renderArenaScoreboard(a);
+  assert.doesNotThrow(() => assertArenaMarkdownAggregateOnly(md));
+  assert.match(md, /NOT_STARTED_YET/u);
+  // as-of exactly on the clock is still not started; the next completed day starts it
+  const on = syntheticArenaData({ days: 15 }); // 2026-12-06T00:00:00Z
+  assert.equal(runArena({ data: on.data, asOfMs: on.asOfMs, inceptionMs: on.inceptionMs, cost: COST, engine: ENGINE }).roster.filter((r) => r.qualificationStatus === NOT_STARTED).length, 2);
+  const day1 = syntheticArenaData({ days: 16 }); // 2026-12-07: Dec 6 is complete
+  const d1 = runArena({ data: day1.data, asOfMs: day1.asOfMs, inceptionMs: day1.inceptionMs, cost: COST, engine: ENGINE, weeklyBtcBars: syntheticWeeklyBars(day1.asOfMs) });
+  assert.ok(d1.roster.filter((r) => isWeeklyBtcId(r.candidateId)).every((r) => r.qualificationStatus === "PROVISIONAL_INSUFFICIENT_DAYS" && r.forwardDaysTracked === 1 && r.bootstrap.nDays === 1));
+  // tampered NOT_STARTED rows fail closed
+  const bad = JSON.parse(JSON.stringify(a)) as ArenaSummary;
+  bad.roster[5]!.forwardReturn = 0.1;
+  assert.throws(() => assertArenaSummary(bad), /not-started-values/u);
+  const bad2 = JSON.parse(JSON.stringify(a)) as ArenaSummary;
+  bad2.roster[0]!.qualificationStatus = NOT_STARTED;
+  assert.throws(() => assertArenaSummary(bad2), /not-started/u);
+});
+
+test("NaN fails closed: rawTest, Holm and qualify() can never turn a non-finite value into a pass", () => {
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const t = rawTest([{ daily: [0.01, bad, 0.02, 0.03], seed: "nan" }]);
+    assert.deepEqual([t.pValue, t.meanDailyExcess, t.ci95.lower, t.ci95.upper], [1, 0, 0, 0], String(bad));
+    assert.deepEqual(holmAdjust([t, rawTest([{ daily: [0.05, 0.06, 0.07], seed: "ok" }])])[0], { holmRank: 2, holmPValue: 1, holmLower95: 0 });
+    const both = rawTest([{ daily: [0.01, 0.02, 0.03], seed: "a" }, { daily: [0.01, bad], seed: "b" }]);
+    assert.deepEqual([both.pValue, both.ci95.lower], [1, 0], "ANY non-finite constituent neutralises the whole test");
+  }
+  const ok = { forwardDaysTracked: 200, investedDays: 100, hasUpRegime: true, excessReturnVsBtcTrendCash: 0.05, maxDrawdown: 0.1, btcMaxDrawdown: 0.3, holmLower95: 0.001 };
+  assert.equal(qualify(ok), "PAPER_PROMOTION_ELIGIBLE");
+  const NaNv = Number.NaN;
+  assert.equal(qualify({ ...ok, forwardDaysTracked: NaNv }), "PROVISIONAL_INSUFFICIENT_DAYS");
+  assert.equal(qualify({ ...ok, investedDays: NaNv }), "INSUFFICIENT_EXPOSURE_EXTEND");
+  assert.equal(qualify({ ...ok, excessReturnVsBtcTrendCash: NaNv }), "ELIMINATED_90D");
+  assert.equal(qualify({ ...ok, maxDrawdown: NaNv }), "ELIMINATED_90D");
+  assert.equal(qualify({ ...ok, btcMaxDrawdown: NaNv }), "ELIMINATED_90D");
+  assert.equal(qualify({ ...ok, holmLower95: NaNv }), "FAILED_180D_PROMOTION");
+  assert.equal(qualify({ ...ok, holmLower95: Number.POSITIVE_INFINITY }), "FAILED_180D_PROMOTION", "only a FINITE positive bound promotes");
 });
