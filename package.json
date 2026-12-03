@@ -14,7 +14,7 @@
     "typecheck:scanner": "tsc -p tsconfig.scanner.json --noEmit",
     "typecheck:lib": "tsc -p tsconfig.lib.json --noEmit",
     "typecheck:worker": "tsc -p tsconfig.worker.json --noEmit",
-    "test": "tsx --test src/*.test.ts src/autoresearch/*.test.ts src/autoresearch-intraday/*.test.ts src/autoresearch-crypto/*.test.ts src/crypto-paper-picker/*.test.ts src/crypto-market-scanner/*.test.ts src/delisted-survivorship/*.test.ts src/eq-dip-rebound/*.test.ts src/eq-intraday-10m/*.test.ts",
+    "test": "tsx --test src/*.test.ts src/autoresearch/*.test.ts src/autoresearch-intraday/*.test.ts src/autoresearch-crypto/*.test.ts src/crypto-paper-picker/*.test.ts src/crypto-market-scanner/*.test.ts src/delisted-survivorship/*.test.ts src/eq-dip-rebound/*.test.ts src/eq-intraday-10m/*.test.ts src/etf-trend-rot/*.test.ts",
     "scheduler": "tsx src/host.ts",
     "backfill": "tsx src/backfill-job-cli.ts",
     "research": "tsx src/research-harness-cli.ts",
