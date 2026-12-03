@@ -4,7 +4,7 @@ import test from "node:test";
 import { UNIVERSE } from "../autoresearch-crypto/config";
 import type { CryptoColumnar } from "../autoresearch-crypto/columnar-cache";
 import { computeCryptoFeatures, type CryptoFeatureSet } from "../autoresearch-crypto/features";
-import { simulateCryptoWindow } from "../autoresearch-crypto/simulator";
+import { regimeRiskOff, simulateCryptoWindow } from "../autoresearch-crypto/simulator";
 import { canonicalizeCryptoSpec, hashCryptoSpec, type CryptoStrategySpec } from "../autoresearch-crypto/spec";
 import { CANDIDATE_IDS, FROZEN_CANDIDATES, resolveCandidate, type ResolvedCandidate } from "./candidates";
 import { assertPaperSummary, renderPickSheetMarkdown, runCryptoPaperPicker, type PickerRun } from "./picker";
@@ -113,4 +113,41 @@ test("zero drift on the four frozen candidates: exact hashes, canonical specs wi
     assert.ok(!("maxBtcDrawdown720h" in c.spec.regimeFilter) && !("exitOnRegimeOff" in c.spec.regimeFilter), c.id);
     assert.equal(resolveCandidate({ candidate: c.id }).strategyHash, c.strategyHash);
   }
+});
+
+test("picker + anti-whipsaw controls: the sheet regime is the engine's stateful regime, and a stop-cooled pair is never BUY-ed inside its cooldown", () => {
+  const g = (INCEPTION - START) / HOUR_MS;
+  // regime memory: sheet regime === regimeRiskOff (buffer + cooldown) at every as-of bar, and the memory really bites somewhere
+  const mem = withRegime({ regimeExitBuffer: 0.04, regimeCooldownBars: 48 });
+  const plain = withRegime({});
+  let differs = 0;
+  for (let bar = 1; bar <= 600; bar += 7) {
+    const r = run(mem, bar);
+    assert.equal(r.sheet.regime === "RISK_OFF_CASH", regimeRiskOff(features, mem, g + bar), `bar ${bar}`);
+    if (regimeRiskOff(features, mem, g + bar) !== regimeRiskOff(features, plain, g + bar)) differs += 1;
+  }
+  assert.ok(differs > 0, "the buffer / cooldown change the regime on this fixture");
+  // stop cooldown: a pair with STOP_EXIT at as-of bar b is not BUY-ed at any as-of bar in (b, b + 96)
+  const stopSpec = (cd: number): CryptoStrategySpec => ({
+    ...BASE,
+    terms: [{ feature: "mom_24h", weight: -1 }],
+    rebalanceEveryBars: 24,
+    minHoldBars: 0,
+    regimeFilter: { enabled: false, feature: "btc_trend_168h", threshold: 0, breadthThreshold: null },
+    stop: { mode: "fixed", pct: 0.1 },
+    ...(cd ? { stopCooldownBars: cd } : {}),
+  });
+  const firstStops = new Map<string, number>();
+  for (let bar = 1; bar <= 800; bar += 1)
+    for (const p of run(stopSpec(96), bar).sheet.picks) if (p.action === "STOP_EXIT" && !firstStops.has(p.pair)) firstStops.set(p.pair, bar);
+  assert.ok(firstStops.size > 0, "fixture produces stop exits");
+  let rebuyWithoutCooldown = 0;
+  for (const [pair, b] of firstStops)
+    for (let bar = b + 1; bar < b + 96 && bar <= 800; bar += 1) {
+      const withCd = run(stopSpec(96), bar).sheet.picks.find((p) => p.pair === pair);
+      assert.ok(!withCd || withCd.action !== "BUY", `${pair} cooled at ${bar}`);
+      const without = run(stopSpec(0), bar).sheet.picks.find((p) => p.pair === pair);
+      if (without?.action === "BUY") rebuyWithoutCooldown += 1;
+    }
+  assert.ok(rebuyWithoutCooldown > 0, "without the cooldown the same pair is bought again (the check is not vacuous)");
 });

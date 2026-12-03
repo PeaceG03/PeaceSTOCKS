@@ -307,19 +307,21 @@ assertDistinctSeedTemplates(CRYPTO_SEED_TEMPLATES);
  * bear-market-safe hypothesis: low downside risk is PREFERRED (negative weights on vol_168h / downside_vol_168h), shallow recent
  * drawdown is preferred, risk-off is 100% cash (no BTC sleeve), a trailing / fixed stop is always on, the BTC 720h drawdown circuit
  * breaker overrides a trend bounce, and a risk-off bar exits at the next open (`exitOnRegimeOff`). Each is validated against
- * `assertDefensiveSpec` at module load.
+ * `assertDefensiveSpec` at module load. They also exercise the anti-whipsaw controls (re-entry buffer, regime cooldown, per-pair stop cooldown) and
+ * the slower, fee-lighter cadences (weekly / 10-day / 2-week) with 12-18% stops.
  */
 const defensiveRegime = (
   feature: CryptoStrategySpec["regimeFilter"]["feature"],
   threshold: number,
   maxBtcDrawdown720h: number,
   breadthThreshold: number | null = null,
-): CryptoStrategySpec["regimeFilter"] => ({ enabled: true, feature, threshold, breadthThreshold, maxBtcDrawdown720h, exitOnRegimeOff: true });
+  whipsaw: { regimeExitBuffer?: number; regimeCooldownBars?: number } = {},
+): CryptoStrategySpec["regimeFilter"] => ({ enabled: true, feature, threshold, breadthThreshold, maxBtcDrawdown720h, exitOnRegimeOff: true, ...whipsaw });
 
 const RAW_DEFENSIVE_TEMPLATES: readonly CryptoSeedTemplate[] = [
   {
     name: "def_lowdownvol_voladj_mom",
-    hypothesis: "vol-adjusted 30d momentum penalised by 7d downside semideviation, inverse-vol weights, 30d BTC trend + -15% drawdown breaker, 15% trailing stop, exit to cash on regime-off",
+    hypothesis: "vol-adjusted 30d momentum penalised by 7d downside semideviation, inverse-vol, slow 10-day cadence, 30d BTC trend + -15% drawdown breaker with a 2% re-entry buffer and 2-day cash cooldown, 15% trailing stop with a 3-day per-pair cooldown",
     spec: {
       version: 1,
       terms: [
@@ -334,13 +336,14 @@ const RAW_DEFENSIVE_TEMPLATES: readonly CryptoSeedTemplate[] = [
       minRebalanceDelta: 0.2,
       rankHysteresis: 2,
       minHoldBars: 168,
-      regimeFilter: defensiveRegime("btc_trend_720h", 0, -0.15),
+      regimeFilter: defensiveRegime("btc_trend_720h", 0, -0.15, null, { regimeExitBuffer: 0.02, regimeCooldownBars: 48 }),
       stop: { mode: "trailing", pct: 0.15 },
+      stopCooldownBars: 72,
     },
   },
   {
     name: "def_lowvol_trend",
-    hypothesis: "30d SMA trend with a low-realized-vol tilt, equal weight, fast 7d BTC trend + -12% breaker, 12% fixed stop",
+    hypothesis: "30d SMA trend with a low-realized-vol tilt, equal weight, weekly cadence with a 25% turnover band, fast 7d BTC trend + -12% breaker, 12% fixed stop, 1-day regime cooldown",
     spec: {
       version: 1,
       terms: [
@@ -352,16 +355,16 @@ const RAW_DEFENSIVE_TEMPLATES: readonly CryptoSeedTemplate[] = [
       maxSingleWeight: 0.4,
       positiveScoreOnly: true,
       rebalanceEveryBars: 168,
-      minRebalanceDelta: 0.2,
+      minRebalanceDelta: 0.25,
       rankHysteresis: 2,
       minHoldBars: 168,
-      regimeFilter: defensiveRegime("btc_trend_168h", 0.02, -0.12),
+      regimeFilter: defensiveRegime("btc_trend_168h", 0.02, -0.12, null, { regimeCooldownBars: 24 }),
       stop: { mode: "fixed", pct: 0.12 },
     },
   },
   {
     name: "def_shallow_drawdown_momentum",
-    hypothesis: "prefer pairs close to their 14d high (shallow drawdown) with positive vol-adjusted 14d momentum and low downside vol, -10% breaker",
+    hypothesis: "prefer pairs close to their 14d high (shallow drawdown) with positive vol-adjusted 14d momentum and low downside vol, 10-day cadence, 5-day minimum hold, -10% breaker with 2% buffer and 3-day cooldown, 12% trailing stop",
     spec: {
       version: 1,
       terms: [
@@ -373,17 +376,18 @@ const RAW_DEFENSIVE_TEMPLATES: readonly CryptoSeedTemplate[] = [
       weighting: "inverse_vol",
       maxSingleWeight: 0.4,
       positiveScoreOnly: true,
-      rebalanceEveryBars: 168,
+      rebalanceEveryBars: 240,
       minRebalanceDelta: 0.2,
       rankHysteresis: 2,
-      minHoldBars: 72,
-      regimeFilter: defensiveRegime("btc_trend_168h", 0.02, -0.1),
+      minHoldBars: 120,
+      regimeFilter: defensiveRegime("btc_trend_168h", 0.02, -0.1, null, { regimeExitBuffer: 0.02, regimeCooldownBars: 72 }),
       stop: { mode: "trailing", pct: 0.12 },
+      stopCooldownBars: 48,
     },
   },
   {
     name: "def_relative_strength_lowvol",
-    hypothesis: "one-week strength vs BTC among low-vol pairs, equal weight, drawdown regime on BTC itself (-12% threshold) plus a -10% breaker, tight 10% fixed stop",
+    hypothesis: "one-week strength vs BTC among low-vol pairs, equal weight, 10-day cadence with a 25% band, drawdown regime on BTC itself (-12% threshold, 4% re-entry buffer) plus a -10% breaker, 12% fixed stop with a 3-day per-pair cooldown",
     spec: {
       version: 1,
       terms: [
@@ -394,17 +398,18 @@ const RAW_DEFENSIVE_TEMPLATES: readonly CryptoSeedTemplate[] = [
       weighting: "equal",
       maxSingleWeight: 0.4,
       positiveScoreOnly: false,
-      rebalanceEveryBars: 168,
-      minRebalanceDelta: 0.15,
+      rebalanceEveryBars: 240,
+      minRebalanceDelta: 0.25,
       rankHysteresis: 3,
-      minHoldBars: 72,
-      regimeFilter: defensiveRegime("btc_dd_720h", -0.12, -0.1),
-      stop: { mode: "fixed", pct: 0.1 },
+      minHoldBars: 120,
+      regimeFilter: defensiveRegime("btc_dd_720h", -0.12, -0.1, null, { regimeExitBuffer: 0.04, regimeCooldownBars: 48 }),
+      stop: { mode: "fixed", pct: 0.12 },
+      stopCooldownBars: 72,
     },
   },
   {
     name: "def_residual_quality",
-    hypothesis: "BTC-residual 30d momentum (idiosyncratic strength) with a downside-vol penalty, inverse-vol, 30d BTC trend + -18% breaker, 18% trailing stop",
+    hypothesis: "BTC-residual 30d momentum (idiosyncratic strength) with a downside-vol penalty, inverse-vol, 2-week cadence, 30d BTC trend + -18% breaker with 5-day cooldown, 18% trailing stop with a 5-day per-pair cooldown",
     spec: {
       version: 1,
       terms: [
@@ -419,13 +424,14 @@ const RAW_DEFENSIVE_TEMPLATES: readonly CryptoSeedTemplate[] = [
       minRebalanceDelta: 0.2,
       rankHysteresis: 2,
       minHoldBars: 168,
-      regimeFilter: defensiveRegime("btc_trend_720h", 0.02, -0.18),
+      regimeFilter: defensiveRegime("btc_trend_720h", 0.02, -0.18, null, { regimeExitBuffer: 0.02, regimeCooldownBars: 120 }),
       stop: { mode: "trailing", pct: 0.18 },
+      stopCooldownBars: 120,
     },
   },
   {
     name: "def_breadth_gated_quality",
-    hypothesis: "30d momentum + shallow-drawdown quality, risk-off unless BTC 30d trend AND breadth >= 50% and BTC drawdown above -15%, 20% trailing stop",
+    hypothesis: "30d momentum + shallow-drawdown quality, risk-off unless BTC 30d trend AND breadth >= 50% and BTC drawdown above -15% (4% buffer, 3-day cooldown), 10-day cadence, 18% trailing stop",
     spec: {
       version: 1,
       terms: [
@@ -438,16 +444,16 @@ const RAW_DEFENSIVE_TEMPLATES: readonly CryptoSeedTemplate[] = [
       maxSingleWeight: 0.4,
       positiveScoreOnly: true,
       rebalanceEveryBars: 240,
-      minRebalanceDelta: 0.2,
+      minRebalanceDelta: 0.25,
       rankHysteresis: 2,
       minHoldBars: 168,
-      regimeFilter: defensiveRegime("btc_trend_720h", 0, -0.15, 0.5),
-      stop: { mode: "trailing", pct: 0.2 },
+      regimeFilter: defensiveRegime("btc_trend_720h", 0, -0.15, 0.5, { regimeExitBuffer: 0.04, regimeCooldownBars: 72 }),
+      stop: { mode: "trailing", pct: 0.18 },
     },
   },
   {
     name: "def_pullback_in_uptrend",
-    hypothesis: "buy ATR pullbacks only inside a 30d uptrend of low-downside-vol pairs, weekly cadence, -10% breaker, tight 8% fixed stop",
+    hypothesis: "buy ATR pullbacks only inside a 30d uptrend of low-downside-vol pairs, weekly cadence, -10% breaker with 1-day cooldown, 12% fixed stop with a 2-day per-pair cooldown",
     spec: {
       version: 1,
       terms: [
@@ -460,16 +466,17 @@ const RAW_DEFENSIVE_TEMPLATES: readonly CryptoSeedTemplate[] = [
       maxSingleWeight: 0.4,
       positiveScoreOnly: false,
       rebalanceEveryBars: 168,
-      minRebalanceDelta: 0.2,
+      minRebalanceDelta: 0.15,
       rankHysteresis: 3,
-      minHoldBars: 72,
-      regimeFilter: defensiveRegime("btc_trend_168h", 0.02, -0.1),
-      stop: { mode: "fixed", pct: 0.08 },
+      minHoldBars: 120,
+      regimeFilter: defensiveRegime("btc_trend_168h", 0.02, -0.1, null, { regimeCooldownBars: 24 }),
+      stop: { mode: "fixed", pct: 0.12 },
+      stopCooldownBars: 48,
     },
   },
   {
     name: "def_slow_quality_compounder",
-    hypothesis: "slow 2-week cadence on 30d/60d momentum and shallow drawdown, wide -20% breaker, 20% trailing stop (lowest turnover of the defensive set)",
+    hypothesis: "slow 2-week cadence on 30d/60d momentum and shallow drawdown, 10-day minimum hold, wide -20% breaker with a 6% re-entry buffer and 7-day cooldown, 15% trailing stop with a 7-day per-pair cooldown (lowest turnover of the defensive set)",
     spec: {
       version: 1,
       terms: [
@@ -484,9 +491,10 @@ const RAW_DEFENSIVE_TEMPLATES: readonly CryptoSeedTemplate[] = [
       rebalanceEveryBars: 336,
       minRebalanceDelta: 0.2,
       rankHysteresis: 2,
-      minHoldBars: 168,
-      regimeFilter: defensiveRegime("btc_trend_720h", 0, -0.2),
-      stop: { mode: "trailing", pct: 0.2 },
+      minHoldBars: 240,
+      regimeFilter: defensiveRegime("btc_trend_720h", 0, -0.2, null, { regimeExitBuffer: 0.06, regimeCooldownBars: 168 }),
+      stop: { mode: "trailing", pct: 0.15 },
+      stopCooldownBars: 168,
     },
   },
 ];

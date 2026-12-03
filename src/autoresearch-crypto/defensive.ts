@@ -9,6 +9,9 @@
  *     and exitOnRegimeOff === true (a risk-off bar exits at the next open without waiting for the rebalance cadence);
  *   - no volatility chasing: any term on vol_168h or downside_vol_168h must have a NEGATIVE weight.
  *
+ * The profile may additionally explore the opt-in anti-whipsaw controls (regimeExitBuffer, regimeCooldownBars, stopCooldownBars) and the wider
+ * stop / cadence / minHold / turnover-band grids above; none of them can weaken the invariants, which are the only thing `assertDefensiveSpec` pins.
+ *
  * Nothing here relaxes a judge gate: the objective (excess Sharpe vs BTC), DSR >= 0.5, Holm p <= 0.5, the 50 bps/side default cost
  * floor, the execution delay and the survivorship disclosures are all engine-level and untouched. Research / paper only.
  */
@@ -24,6 +27,13 @@ export const DEFENSIVE_STOP_PCT_MAX = 0.2;
 export const DEFENSIVE_MAX_DD_MIN = -0.2;
 export const DEFENSIVE_MAX_DD_MAX = -0.1;
 export const DEFENSIVE_MAX_DD_STEPS = [-0.1, -0.12, -0.15, -0.18, -0.2] as const;
+/** Wider (fee-drag-reducing) defensive grids: slower cadence, longer holds, fatter turnover band, whipsaw controls. Stops stay mandatory and inside [0.08, 0.20]. */
+export const DEFENSIVE_STOP_PCT_STEPS = [0.08, 0.1, 0.12, 0.15, 0.18, 0.2] as const;
+export const DEFENSIVE_REBALANCE_VALUES = [168, 240, 336] as const;
+export const DEFENSIVE_MIN_HOLD_VALUES = [72, 120, 168, 240] as const;
+export const DEFENSIVE_MIN_REBALANCE_DELTA_STEPS = [0.1, 0.15, 0.2, 0.25] as const;
+export const DEFENSIVE_REGIME_EXIT_BUFFER_STEPS = [0, 0.02, 0.04, 0.06] as const;
+export const DEFENSIVE_COOLDOWN_BARS_STEPS = [0, 24, 48, 72, 120, 168] as const;
 export const DEFENSIVE_REGIME_FEATURES = ["btc_trend_168h", "btc_trend_720h", "btc_dd_720h"] as const;
 /** Features that measure raw risk: a defensive term on them must carry a negative weight (prefer LOW volatility). */
 export const NEGATIVE_ONLY_FEATURES = ["vol_168h", "downside_vol_168h"] as const;
