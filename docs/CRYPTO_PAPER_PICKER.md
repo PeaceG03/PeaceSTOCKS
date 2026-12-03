@@ -196,3 +196,34 @@ No gate, cost floor or delay floor changed (`judge.ts` is untouched). Nothing he
   240h and 336h cadence, 10-18% fixed / trailing stops, buffers, cooldowns, one breadth-gated seed).
 * Spec guard: `maxBtcDrawdown720h + regimeExitBuffer > 0` is refused (`btc_dd_720h` is never above 0, so the risk-on bar could never be reached again); the boundary `== 0` is allowed. The same refusal applies when the
   regime feature itself is `btc_dd_720h` and `threshold + regimeExitBuffer > 0`.
+
+## Sealed pre-2024 bear-market back-holdout (v3, opt-in, one-shot)
+
+A second, **fully uncontaminated** out-of-sample window for frozen crypto candidates: `2021-01-01T00:00:00Z .. 2024-05-31T23:00:00Z` (3.42 years, 1,247 days, 29,928 hourly bars) after a 1,464h feature
+warm-up that starts `2020-11-01T00:00:00Z` (all 720h / 1,440h features are 100% warmed up at the first evaluated bar). It includes the **whole 2022 bear market**.
+
+* **Zero overlap.** The last evaluated bar is the hour right before the dev window starts (`2024-06-01T00:00:00Z`), and the spent forward holdout (`2026-08-27..2026-11-20`) is two years later. Nothing in v3 reads,
+  fetches or evaluates either of them (`v3-config.ts` fails closed at module load if the arithmetic ever drifts). The v1 / v2 dev firewall (`assertDevMs`) is unchanged and still refuses every v3 bar.
+* **Where it lives.** `src/autoresearch-crypto/v3-config.ts` (window constants, the existing 26-pair v2 universe read-only, stamps), `v3-sync-cli.ts` (read-only public Coinbase sync + the dedicated v3 cache
+  format), `back-holdout.ts` / `back-holdout-cli.ts` (the one-shot evaluation) and `.github/workflows/autoresearch-crypto-back-holdout.yml` (dispatch-only, never scheduled, zero secrets, 30-minute timeout, report only
+  under `$RUNNER_TEMP`). The six v1 / v2 cache-key files (`config.ts`, `coinbase-client.ts`, `columnar-cache.ts`, `sync-cli.ts`, `universe.ts`, `v2-sync-cli.ts`) and `judge.ts` are not modified: v3 only imports their pure
+  helpers, so the v1 and v2 dev cache keys stay byte-identical. The v3 cache key is its own: `autoresearch-crypto-v3-pre2024-v1-<hash of v3-config.ts, v3-sync-cli.ts, universe.ts, coinbase-client.ts, columnar-cache.ts>`.
+* **Late-listed pair causality.** Several of the 26 pairs (e.g. SUI, APT, ARB, OP, NEAR, ICP, POL) listed on Coinbase after `2020-11-01`. A chunk before a pair's first candle is an empty reply: those bars are stored as
+  missing (`NaN`, `validMask` 0), never zero-filled, forward-filled or back-filled, so the pair is **uninvestable until `minHistoryBars` (168) valid bars exist** and no feature can read the future. A pair with no candle
+  at all in the window is dropped from the cache (counted, not named). The sync still fails closed unless BTC-USD (benchmark / regime anchor) is >= 99.5% complete and >= 8 pairs are investable at `2021-01-01`.
+  Aggregate coverage counts only are logged and reported (`pairsWithAnyData`, `pairsWithoutData`, `pairsListedAfterWarmupStart`, `pairsActiveAtEvalStart` = `pairsActiveAt2021Start`, `pairsActiveAtEvalEnd` =
+  `pairsActiveAt2024End`, `btcMissingBarsInEval`); never pair names.
+* **Allowlist and token.** `BACK_HOLDOUT_CANDIDATES` is initially only `crypto_v2_def_seq308` (`77b6f9203681d45d2d1c70560277ea61977e740211446d4cd6af3ebd1f7057a8`), which requires the exact token
+  `UNSEAL-CRYPTO-PRE2024-77B6F920` (distinct from the forward-holdout token form). `assertBackHoldoutRequest` refuses an unknown candidate, a missing / wrong token, `costBps < 50` (35..49 only as the explicit
+  `costSensitivityOnly` view, never below 35), `executionDelayBars < 1`, and any `--out` / `--cache-dir` that resolves inside the repo (`assertOutsideRepoReal`, symlinks resolved) **before** any fetch, cache read or
+  simulation. The workflow repeats the candidate / token / floor checks in its first step, before checkout, cache restore and sync, so a bad token does zero fetches.
+* **What it runs.** The unchanged production engine `simulateCryptoWindow` over `[2021-01-01T00:00:00Z, 2024-05-31T23:00:00Z]` with fresh USD cash at the first evaluated bar (50 bps per side by default, delay 1 bar,
+  50 bps untraded-end penalty). No pre-eval return and no bar after `2024-05-31T23:00:00Z` can enter the score.
+* **What it reports (aggregate-only).** Full window: `totalReturnNet`, `btcBenchmarkTotalReturn`, `ewBenchmarkTotalReturn`, `netSharpe`, `excessBtcSharpe`, `excessEwSharpe`, `maxDrawdown`, `meanInvestedWeight`,
+  `annualizedTurnover`, `totalCostFraction`, `rawP`, `tradeCount`, `stopExitCount`, `regimeOffBarFraction`; and an **annual breakdown** (`2021`, `2022` = the bear market, `2023`, `2024` = Jan-May) with strategy / BTC /
+  equal-weight return, strategy and BTC max drawdown, `excessBtcSharpe` and `meanInvestedWeight` per calendar year. No pair names, prices, series or individual trade timestamps; the report passes both aggregate-only
+  checkers (`src/autoresearch-artifact-check.ts`, `src/autoresearch-crypto/artifact-check.ts`) and its own `back-holdout-cli.ts check`.
+* **Honest verdict.** `EXPLORATORY_BACK_HOLDOUT_SUPPORT` only if `excessBtcSharpe > 0` AND `rawP <= 0.05` AND `totalReturnNet > 0` AND `maxDrawdown <= 0.35`; otherwise
+  `EXPLORATORY_BACK_HOLDOUT_NO_SUPPORT`. Always `proven: false`, `liveReady: false`, `delistedCoverage: "MISSING"`, `survivorshipDisclosure: true`.
+* **One-shot policy.** Once this window has been opened for a candidate (`spentForTuning: true` in the report) `2021-01-01..2024-05-31` is **spent for tuning**: it may never be used to select, tune, re-seed or
+  mutate anything. Another candidate may only be added to the allowlist by a reviewed PR, and a positive result is a hypothesis for continued paper tracking only. The daily `crypto_v2_def_seq308` paper tracker is untouched.
