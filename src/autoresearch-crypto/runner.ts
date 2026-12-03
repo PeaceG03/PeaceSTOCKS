@@ -19,6 +19,23 @@ import { canonicalizeCryptoSpec, hashCryptoSpec, type CryptoStrategySpec } from 
 
 export const CRYPTO_LOOP = "CRYPTO_LOOP";
 
+/** Refuse anything that is not a finite non-negative integer; omitted / undefined => 0 (bit-identical default). */
+export function resolvePriorTrials(value: unknown): number {
+  if (value === undefined) return 0;
+  if (typeof value !== "number" || !Number.isInteger(value) || !Number.isFinite(value) || value < 0) throw new Error(`${CRYPTO_LOOP}:prior-trials`);
+  return value;
+}
+
+/** `max(existing ledger length, requested floor)`: a fresh ledger honours the floor; a longer persisted ledger is not double-counted. */
+export const effectivePriorTrialsOf = (existingLedgerCount: number, priorTrials: number): number => Math.max(existingLedgerCount, priorTrials);
+
+/**
+ * Next `cumulativeSearchTrials` (the N used for DSR / Holm). Also never goes backwards relative to the last recorded cumulative
+ * (so a resumed run on a ledger that already used the floor continues 1601, 1602, … rather than resetting).
+ */
+export const nextCumulativeSearchTrials = (existingLedgerCount: number, priorTrials: number, lastCumulative = 0): number =>
+  Math.max(effectivePriorTrialsOf(existingLedgerCount, priorTrials), lastCumulative) + 1;
+
 export interface CryptoLoopOptions {
   data: CryptoColumnar;
   ledgerDir: string;
@@ -35,6 +52,13 @@ export interface CryptoLoopOptions {
   ledgerProfile?: CryptoLedgerProfile;
   /** Search profile (default "standard" = unchanged). "defensive" asserts `assertDefensiveSpec` on every seed and every generated candidate. */
   profile?: SearchProfile;
+  /**
+   * Independent trials already counted for DSR / Holm (non-negative integer, default 0).
+   * `effectivePriorTrials = max(existingLedgerCount, priorTrials)` so a fresh temp ledger (L=0) starts
+   * `cumulativeSearchTrials` at `priorTrials + 1` (never 1), and a persisted ledger with L >= priorTrials is not double-counted.
+   * Default 0 keeps existing direct unit tests bit-identical.
+   */
+  priorTrials?: number;
   now?: () => string;
   clockMs?: () => number;
 }
@@ -66,6 +90,12 @@ export interface CryptoLoopSummary {
   survivorshipDisclosure: true;
   /** Present only for a non-default profile (a standard run's summary is byte-identical to before). */
   searchProfile?: SearchProfile;
+  /**
+   * The requested DSR / Holm prior-trials floor (omitted when `priorTrials` is 0 so default summaries stay byte-identical).
+   * `effectivePriorTrials` is `max(existingLedgerCount, priorTrials)` at the start of the run.
+   */
+  priorTrialsFloor?: number;
+  effectivePriorTrials?: number;
 }
 
 export const cryptoChampionOf = (records: readonly CryptoTrialRecord[]): CryptoTrialRecord | undefined => [...records].reverse().find((r) => r.decision === "EXPLORATORY_KEEP");
@@ -83,6 +113,7 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
   const devWindow = { from: isoOf(data.startMs), to: isoOf(barTimeMs(data, data.barCount - 1)) };
   const profile = options.profile ?? "standard";
   if (!isSearchProfile(profile)) throw new Error(`${CRYPTO_LOOP}:profile`);
+  const priorTrials = resolvePriorTrials(options.priorTrials);
   const now = options.now ?? (() => new Date().toISOString());
   const clock = options.clockMs ?? (() => Date.now());
   const started = clock();
@@ -92,6 +123,7 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
   if (profile === "defensive") for (const t of catalog) assertDefensiveSpec(t.spec);
   let records = ledger.read();
   const startTrialSeq = records.length;
+  const effectivePriorTrials = effectivePriorTrialsOf(startTrialSeq, priorTrials);
   const seen = new Set(records.map((r) => r.strategyHash));
   let champion = cryptoChampionOf(records);
   const decisions: Record<TrialStatus, number> = { EXPLORATORY_KEEP: 0, EXPLORATORY_REVERT: 0, EXPLORATORY_REJECT_GATE: 0 };
@@ -113,7 +145,7 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
     const { spec, mutationOp, parentStrategyHash } = plan;
     if (profile === "defensive") assertDefensiveSpec(spec);
     const strategyHash = hashCryptoSpec(spec);
-    const cumulativeSearchTrials = trialSeq + 1;
+    const cumulativeSearchTrials = nextCumulativeSearchTrials(records.length, priorTrials, records.at(-1)?.cumulativeSearchTrials ?? 0);
     const { metrics } = evaluateCryptoSpec(data, features, spec, evalConfig);
     const championScoreBefore = champion?.objective ?? null;
     const verdict = judgeCryptoTrial({
@@ -167,7 +199,7 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
     runId: options.runId,
     trialsThisRun: ran,
     startTrialSeq,
-    cumulativeSearchTrials: records.length,
+    cumulativeSearchTrials: records.at(-1)?.cumulativeSearchTrials ?? (priorTrials === 0 ? 0 : effectivePriorTrials),
     decisions,
     championStrategyHash: champion?.strategyHash ?? null,
     championScore: champion?.objective ?? null,
@@ -186,6 +218,7 @@ export function runCryptoLoop(options: CryptoLoopOptions): CryptoLoopSummary {
     delistedCoverage: DELISTED_COVERAGE,
     survivorshipDisclosure: true,
     ...(profile === "standard" ? {} : { searchProfile: profile }),
+    ...(priorTrials === 0 ? {} : { priorTrialsFloor: priorTrials, effectivePriorTrials }),
   };
   assertCryptoAggregateOnly(summary, "summary");
   return summary;

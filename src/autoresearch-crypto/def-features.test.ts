@@ -217,7 +217,7 @@ test("defensive profile: breadth gate explores {off, .3, .4, .5, .6}; topK explo
 
 // ---- the 8 defensive seeds ----------------------------------------------------------------------------------------------------------
 
-test("8 defensive seeds: all assertDefensiveSpec-compliant, pairwise distinct, diverse (topK 2/3/4/5, equal + inverse_vol, 240h + 336h, 10-18% stops, hysteresis + cooldowns, a breadth gate) and the seq308 spec is seed 0", () => {
+test("8 defensive seeds: all assertDefensiveSpec-compliant, pairwise distinct, diverse (topK 2/3/4/5, equal + inverse_vol, 240h + 336h, 10-18% stops, hysteresis + cooldowns, a breadth gate) and seed 0 is not a prior winner", () => {
   const seeds = DEFENSIVE_SEED_TEMPLATES;
   assert.equal(seeds.length, 8);
   assert.equal(seedCatalogFor("defensive"), seeds);
@@ -229,7 +229,7 @@ test("8 defensive seeds: all assertDefensiveSpec-compliant, pairwise distinct, d
     assert.ok(s.spec.stop.pct >= 0.1 - 1e-9 && s.spec.stop.pct <= 0.18 + 1e-9, `${s.name} stop ${s.spec.stop.pct}`);
     assert.ok([240, 336, 168].includes(s.spec.rebalanceEveryBars));
   }
-  assert.equal(hashCryptoSpec(seeds[0]!.spec), "77b6f9203681d45d2d1c70560277ea61977e740211446d4cd6af3ebd1f7057a8");
+  assert.notEqual(hashCryptoSpec(seeds[0]!.spec), "77b6f9203681d45d2d1c70560277ea61977e740211446d4cd6af3ebd1f7057a8");
   const set = <T>(f: (s: CryptoStrategySpec) => T): Set<T> => new Set(seeds.map((s) => f(s.spec)));
   assert.deepEqual([...set((s) => s.topK)].sort(), [2, 3, 4, 5]);
   assert.deepEqual([...set((s) => s.weighting)].sort(), ["equal", "inverse_vol"]);
@@ -241,7 +241,7 @@ test("8 defensive seeds: all assertDefensiveSpec-compliant, pairwise distinct, d
   assert.ok(seeds.some((s) => s.spec.regimeFilter.breadthThreshold !== null), "breadth gate");
   // the three requested archetypes
   const feats = (n: number): string[] => seeds[n]!.spec.terms.map((t) => t.feature);
-  assert.deepEqual(feats(0), ["breakout_336h", "rel_btc_168h", "vol_168h"]);
+  assert.deepEqual(feats(0), ["resid_mom_168h", "trend_sma_720h", "vol_168h"]);
   assert.deepEqual(feats(1), ["breakout_720h", "downside_vol_168h", "rel_btc_336h"]);
   assert.ok(seeds[1]!.spec.regimeFilter.regimeExitBuffer! > 0 && seeds[1]!.spec.regimeFilter.regimeCooldownBars! > 0);
   assert.deepEqual(feats(2), ["downside_adj_mom_336h", "drawdown_336h", "rel_btc_720h"]);

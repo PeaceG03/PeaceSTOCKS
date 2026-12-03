@@ -6,8 +6,9 @@
  * manifest.json: static track stamps (venue, floors, dev window, heldOutEvaluated false, ...).
  * trials.jsonl: one JSON object per line, hash-chained (hash = sha256(stableJson(line without hash)),
  * prevHash = previous hash or GENESIS); trials.jsonl.head pins {trialSeq, hash} of the tip.
- * Per-line invariants: trialSeq = 0, 1, 2, ...; cumulativeSearchTrials = trialSeq + 1 (monotonic across
- * ALL runs); decision EXPLORATORY_* only (PROVEN refused anywhere); heldOutEvaluated === false;
+ * Per-line invariants: trialSeq = 0, 1, 2, ...; cumulativeSearchTrials is a positive integer, strictly
+ * increasing by 1, and always >= trialSeq + 1 (equals trialSeq + 1 when no prior-trials floor is applied;
+ * a floor may start it higher so DSR / Holm N stays truthful across fresh temp ledgers); decision EXPLORATORY_* only (PROVEN refused anywhere); heldOutEvaluated === false;
  * delistedCoverage "MISSING"; survivorshipDisclosure true; zone "dev"; venue; dev window strict ISO
  * timestamps inside 2024-06-01T00:00:00Z..2026-08-26T23:00:00Z; evalConfig floors (cost >= 35 bps/side,
  * delay >= 1 bar / >= 2 below 1h, untraded-end penalty >= 50 bps); strategyHash = hashCryptoSpec(spec)
@@ -223,7 +224,8 @@ export function verifyCryptoTrialsText(text: string, universeSize: number = UNIV
     if (r.trialSeq !== k) problems.push(`${at}:trialSeq`);
     if (r.prevHash !== prev) problems.push(`${at}:prevHash`);
     if (r.hash !== recordHash(r as unknown as Record<string, unknown>)) problems.push(`${at}:hash`);
-    if (r.cumulativeSearchTrials !== k + 1) problems.push(`${at}:cumulativeSearchTrials`);
+    if (!Number.isInteger(r.cumulativeSearchTrials) || (r.cumulativeSearchTrials ?? 0) < k + 1) problems.push(`${at}:cumulativeSearchTrials`);
+    if (k > 0 && r.cumulativeSearchTrials !== (rows[k - 1]?.cumulativeSearchTrials ?? 0) + 1) problems.push(`${at}:cumulativeSearchTrials-not-monotonic`);
     problems.push(...cryptoTrialLineProblems(r, at, universeSize));
     // seed markers are pinned to their position: the very first trial is the only `seed`; every later template restart is `seed_restart`
     if (r.mutationOp === "seed" && k !== 0) problems.push(`${at}:seed-marker-not-at-trialSeq-0`);
@@ -302,7 +304,9 @@ export class CryptoLedger {
   append(body: CryptoTrialBody): CryptoTrialRecord {
     const records = this.read();
     const trialSeq = records.length;
-    if (body.cumulativeSearchTrials !== trialSeq + 1) throw new Error(`${CRYPTO_LEDGER_TAMPERED}:cumulativeSearchTrials`);
+    const lastCum = records.at(-1)?.cumulativeSearchTrials;
+    if (!Number.isInteger(body.cumulativeSearchTrials) || body.cumulativeSearchTrials < trialSeq + 1) throw new Error(`${CRYPTO_LEDGER_TAMPERED}:cumulativeSearchTrials`);
+    if (lastCum !== undefined && body.cumulativeSearchTrials !== lastCum + 1) throw new Error(`${CRYPTO_LEDGER_TAMPERED}:cumulativeSearchTrials`);
     if (records.some((r) => r.strategyHash === body.strategyHash)) throw new Error(`${CRYPTO_LEDGER_TAMPERED}:duplicate-strategyHash`);
     const unhashed = finiteJson({ trialSeq, prevHash: records.at(-1)?.hash ?? GENESIS_HASH, ...body });
     const rec = { ...unhashed, hash: recordHash(unhashed as unknown as Record<string, unknown>) } as CryptoTrialRecord;

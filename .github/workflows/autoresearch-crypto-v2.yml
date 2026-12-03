@@ -37,6 +37,10 @@ on:
         options:
           - standard
           - defensive
+      prior_trials:
+        description: "Prior independent v2 trials already counted for DSR/Holm (floor 1600; refused below). Accounts for runs 46990942110, 47002943887, 47007048557, 47013054606."
+        required: false
+        default: "1600"
 permissions:
   contents: read
 concurrency:
@@ -68,16 +72,18 @@ jobs:
           COST_BPS: ${{ inputs.cost_bps }}
           DELAY_BARS: ${{ inputs.execution_delay_bars }}
           PROFILE: ${{ inputs.profile }}
+          PRIOR_TRIALS: ${{ inputs.prior_trials }}
         run: |
           set -euo pipefail
           case "$PROFILE" in standard | defensive) ;; *) echo "::error::profile must be standard or defensive"; exit 1 ;; esac
-          for v in "$MAX_TRIALS" "$MAX_SECONDS" "$SEED" "$COST_BPS" "$DELAY_BARS"; do
+          for v in "$MAX_TRIALS" "$MAX_SECONDS" "$SEED" "$COST_BPS" "$DELAY_BARS" "$PRIOR_TRIALS"; do
             if ! [[ "$v" =~ ^[0-9]{1,6}$ ]]; then echo "::error::inputs must be plain integers"; exit 1; fi
           done
           if [ "$COST_BPS" -lt 35 ]; then echo "::error::cost_bps below the 35 bps/side floor"; exit 1; fi
           if [ "$COST_BPS" -gt 500 ]; then echo "::error::cost_bps above 500"; exit 1; fi
           if [ "$DELAY_BARS" -lt 1 ]; then echo "::error::execution_delay_bars below the 1-bar floor"; exit 1; fi
           if [ "$DELAY_BARS" -gt 12 ]; then echo "::error::execution_delay_bars above 12"; exit 1; fi
+          if [ "$PRIOR_TRIALS" -lt 1600 ]; then echo "::error::prior_trials below the 1600 v2 DSR/Holm floor"; exit 1; fi
           if [ "$MAX_TRIALS" -gt 500 ] || [ "$MAX_SECONDS" -gt 10800 ]; then echo "::error::budget above the per-run cap"; exit 1; fi
       - name: Committed crypto ledgers (v1 and v2) are valid
         run: pnpm -s exec tsx src/autoresearch-crypto-v2-ledger-check.ts HEAD
@@ -103,6 +109,7 @@ jobs:
           COST_BPS: ${{ inputs.cost_bps }}
           DELAY_BARS: ${{ inputs.execution_delay_bars }}
           PROFILE: ${{ inputs.profile }}
+          PRIOR_TRIALS: ${{ inputs.prior_trials }}
           RUN_ID: gha-${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -118,6 +125,7 @@ jobs:
             --cost-bps "$COST_BPS" \
             --execution-delay-bars "$DELAY_BARS" \
             --profile "$PROFILE" \
+            --prior-trials "$PRIOR_TRIALS" \
             --run-id "$RUN_ID"
       - name: Verify run ledger and extract new trial lines
         run: |
