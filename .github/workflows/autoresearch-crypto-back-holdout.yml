@@ -1,0 +1,116 @@
+name: Crypto sealed pre-2024 back-holdout (ONE-SHOT per candidate, public Coinbase candles, exploratory)
+# ONE-SHOT, manual-only sealed BACK-holdout (docs/CRYPTO_PAPER_PICKER.md) of ONE frozen exploratory crypto candidate on the pre-2024 bear-market
+# window 2021-01-01T00:00:00Z..2024-05-31T23:00:00Z (plus a 1464h feature warm-up from 2020-11-01T00:00:00Z). That window has ZERO overlap with
+# the dev window (2024-06-01..2026-08-26) and with the spent 2026-08-27..2026-11-20 holdout. workflow_dispatch ONLY (no schedule, no push / PR
+# trigger), main only, and only with the exact unseal token UNSEAL-CRYPTO-PRE2024-<first 8 hex of the strategy hash, upper case>. The candidate,
+# token, cost (>= 50 bps per side) and delay (>= 1 bar) are validated in the FIRST step, before checkout, cache restore or any fetch, so a bad
+# token does zero fetches. Candles come read-only from PUBLIC Coinbase (no key, no secrets, no R2). The production engine runs once and writes one
+# aggregate-only report stamped proven=false, liveReady=false, exploratory, delistedCoverage MISSING, survivorship disclosed. Once opened for a
+# candidate, that window is SPENT for tuning. No ledger writes, no push, no orders; only the report is uploaded after the aggregate-only checks.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: "Frozen exploratory candidate"
+        required: true
+        default: "crypto_v2_def_seq308"
+        type: choice
+        options:
+          - crypto_v2_def_seq308
+      unseal_token:
+        description: "Exact token UNSEAL-CRYPTO-PRE2024-<first 8 hex of the strategy hash, upper case>"
+        required: true
+        type: string
+      cost_bps:
+        description: "Cost per side in bps (50 to 500; below 50 is refused here)"
+        required: false
+        default: "50"
+      execution_delay_bars:
+        description: "Fill delay in bars after the signal bar close (refused below 1)"
+        required: false
+        default: "1"
+permissions:
+  contents: read
+concurrency:
+  group: autoresearch-crypto-back-holdout
+  cancel-in-progress: false
+jobs:
+  autoresearch-crypto-back-holdout:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Validate candidate, exact unseal token and engine floors (before checkout, cache or any fetch)
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          UNSEAL_TOKEN: ${{ inputs.unseal_token }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          DELAY_BARS: ${{ inputs.execution_delay_bars }}
+        run: |
+          set -euo pipefail
+          case "$CANDIDATE" in
+            crypto_v2_def_seq308) want="UNSEAL-CRYPTO-PRE2024-77B6F920" ;;
+            *) echo "::error::unknown candidate"; exit 1 ;;
+          esac
+          if [ "$UNSEAL_TOKEN" != "$want" ]; then echo "::error::unseal_token must be the exact token for the chosen candidate"; exit 1; fi
+          for v in "$COST_BPS" "$DELAY_BARS"; do
+            if ! [[ "$v" =~ ^[0-9]{1,6}$ ]]; then echo "::error::inputs must be plain integers"; exit 1; fi
+          done
+          if [ "$COST_BPS" -lt 50 ]; then echo "::error::cost_bps below the 50 bps/side back-holdout minimum"; exit 1; fi
+          if [ "$COST_BPS" -gt 500 ]; then echo "::error::cost_bps above 500"; exit 1; fi
+          if [ "$DELAY_BARS" -lt 1 ]; then echo "::error::execution_delay_bars below the 1-bar floor"; exit 1; fi
+          if [ "$DELAY_BARS" -gt 12 ]; then echo "::error::execution_delay_bars above 12"; exit 1; fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Dedicated v3 cache: its own key prefix (never the v1 / v2 dev caches). It covers the v3 window / sync / cache-format file, the universe, and the
+      # shared files that decide the raw OHLCV bytes. The reader re-verifies kind, version, SHA-256, window, stamps and completeness and fails closed.
+      - name: Restore crypto v3 pre-2024 columnar cache
+        id: cryptocache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/crypto-v3-pre2024-cache
+          key: autoresearch-crypto-v3-pre2024-v1-${{ hashFiles('src/autoresearch-crypto/v3-config.ts', 'src/autoresearch-crypto/v3-sync-cli.ts', 'src/autoresearch-crypto/universe.ts', 'src/autoresearch-crypto/coinbase-client.ts', 'src/autoresearch-crypto/columnar-cache.ts') }}
+      - name: Sync Coinbase public candles for the 26-pair universe (2020-11-01..2024-05-31 only, read-only)
+        if: ${{ steps.cryptocache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-crypto/v3-sync-cli.ts --out "$RUNNER_TEMP/crypto-v3-pre2024-cache"
+      - name: Run the ONE-SHOT sealed pre-2024 back-holdout (aggregate-only report)
+        env:
+          CANDIDATE: ${{ inputs.candidate }}
+          UNSEAL_TOKEN: ${{ inputs.unseal_token }}
+          COST_BPS: ${{ inputs.cost_bps }}
+          DELAY_BARS: ${{ inputs.execution_delay_bars }}
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-crypto/back-holdout-cli.ts run \
+            --out "$RUNNER_TEMP/autoresearch-crypto-back-holdout-report/back-holdout-report.json" \
+            --candidate "$CANDIDATE" \
+            --unseal-token "$UNSEAL_TOKEN" \
+            --cache-dir "$RUNNER_TEMP/crypto-v3-pre2024-cache" \
+            --cost-bps "$COST_BPS" \
+            --execution-delay-bars "$DELAY_BARS"
+      - name: Aggregate-only + honesty-stamp artifact check
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/autoresearch-crypto/back-holdout-cli.ts check --file "$RUNNER_TEMP/autoresearch-crypto-back-holdout-report/back-holdout-report.json"
+          pnpm -s exec tsx src/autoresearch-artifact-check.ts "$RUNNER_TEMP/autoresearch-crypto-back-holdout-report/back-holdout-report.json"
+          pnpm -s exec tsx src/autoresearch-crypto/artifact-check.ts "$RUNNER_TEMP/autoresearch-crypto-back-holdout-report/back-holdout-report.json"
+      - name: Upload aggregate crypto back-holdout report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: autoresearch-crypto-back-holdout-report
+          path: ${{ runner.temp }}/autoresearch-crypto-back-holdout-report/
+          if-no-files-found: error
+          retention-days: 90
