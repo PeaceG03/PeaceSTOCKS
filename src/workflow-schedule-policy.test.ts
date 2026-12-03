@@ -49,6 +49,7 @@ test("only Health check (not scanner, backfill, fallback, or paper) keeps a sche
     "autoresearch-crypto.yml",
     "autoresearch-crypto-v2.yml",
     "autoresearch-crypto-back-holdout.yml",
+    "eq-dip-rebound-dev.yml",
   ]) {
     const on = yamlTopBlock(readFileSync(new URL(name, dir), "utf8"), "on");
     assert.doesNotMatch(on, /^  schedule:/m, name);

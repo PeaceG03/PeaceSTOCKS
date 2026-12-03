@@ -1,0 +1,79 @@
+name: EQ dip-rebound v1 dev run (read-only, dev-only)
+# Manual-only, main-only dev evaluation of the frozen eq_dip_rebound_v1 hypothesis (docs/EQ_DIP_REBOUND_V1.md). PAPER / RESEARCH ONLY:
+# proven false, liveReady false, zero live orders. Syncs the development daily-bar months from R2 with ReadOnlyR2Client (read keys only,
+# GET/HEAD only, never writes to R2, never calls Massive), reads the sealed delisted catalog manifest read-only, and runs the dev window
+# 2024-10-07..2026-08-26 once. The CLI refuses any end date after 2026-08-26 and never parses a row after it; the sealed holdout and every
+# spent equities window (2026-08-27..2026-11-20) are not read. Writes an aggregate-only report to $RUNNER_TEMP/eq-dip-rebound-dev/.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: eq-dip-rebound-dev
+  cancel-in-progress: false
+jobs:
+  eq-dip-rebound-dev:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    environment: site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Required read-only R2 secrets present (names only)
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          missing=0
+          for name in PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY; do
+            if [ -z "${!name}" ]; then echo "::error::missing secret: $name"; missing=1; fi
+          done
+          exit "$missing"
+      - name: Sync development data from R2 (read-only)
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          node scripts/trim-step-env.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \
+            pnpm -s exec tsx src/research-r2-sync.ts --out "$RUNNER_TEMP/research-data" --from 2024-10-07 --heldout-from 2026-08-27
+      - name: Run eq_dip_rebound_v1 dev evaluation (aggregate-only)
+        env:
+          PEACESTOCKS_R2_ACCOUNT_ID: ${{ secrets.PEACESTOCKS_R2_ACCOUNT_ID }}
+          PEACESTOCKS_R2_BUCKET: ${{ secrets.PEACESTOCKS_R2_BUCKET }}
+          PEACESTOCKS_R2_READ_ACCESS_KEY_ID: ${{ secrets.PEACESTOCKS_R2_READ_ACCESS_KEY_ID }}
+          PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY: ${{ secrets.PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY }}
+          NODE_OPTIONS: --max-old-space-size=5120
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/eq-dip-rebound-dev"
+          node scripts/trim-step-env.cjs PEACESTOCKS_R2_ACCOUNT_ID PEACESTOCKS_R2_BUCKET PEACESTOCKS_R2_READ_ACCESS_KEY_ID PEACESTOCKS_R2_READ_SECRET_ACCESS_KEY -- \
+            pnpm -s exec tsx src/eq-dip-rebound/cli.ts run --data-dir "$RUNNER_TEMP/research-data" --out-dir "$RUNNER_TEMP/eq-dip-rebound-dev"
+      - name: Aggregate-only check
+        run: |
+          set -euo pipefail
+          pnpm -s exec tsx src/eq-dip-rebound/cli.ts check --file "$RUNNER_TEMP/eq-dip-rebound-dev/eq-dip-rebound-dev.json"
+      - name: Step summary
+        run: |
+          set -euo pipefail
+          cat "$RUNNER_TEMP/eq-dip-rebound-dev/eq-dip-rebound-dev.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload aggregate dev report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: eq-dip-rebound-dev
+          path: ${{ runner.temp }}/eq-dip-rebound-dev/
+          if-no-files-found: error
+          retention-days: 30
