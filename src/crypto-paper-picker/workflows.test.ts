@@ -57,7 +57,7 @@ test("crypto-paper-picker.yml: inputs, floors, dry-run semantics, private sheet 
     assert.match(on, new RegExp(`\\n {6}${input}:\\n(?: {8}.*\\n)*? {8}default: ${def}\\n`, "u"), input);
   assert.match(on, /\n {6}dry_run:\n(?: {8}.*\n)*? {8}default: true\n {8}type: boolean/u);
   assert.match(on, /\n {6}cost_sensitivity_only:\n(?: {8}.*\n)*? {8}default: false\n/u);
-  assert.match(on, /crypto_seq364\n {10}- crypto_seq100\n {10}- crypto_seq387\n {10}- crypto_v2_seq390\n/u);
+  assert.match(on, /crypto_seq364\n {10}- crypto_seq100\n {10}- crypto_seq387\n {10}- crypto_v2_seq390\n {10}- crypto_v2_def_seq308\n/u);
   const c = workflowCode(yml);
   assert.match(c, /if \[ "\$COST_BPS" -lt 35 \]; then .*exit 1; fi/u);
   assert.match(c, /if \[ "\$COST_BPS" -lt 50 \] && \[ "\$COST_SENSITIVITY_ONLY" != "true" \]; then .*exit 1; fi/u);

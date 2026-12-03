@@ -5,7 +5,9 @@
  * EXPLORATORY_REJECT_GATE in dev (they did not clear the DSR / Holm gates); they are tracked on paper as exploratory hypotheses
  * only. Not proven; delisted coverage MISSING. `crypto_seq387` (hash e29c602a...) defaults to the v1 universe. `crypto_v2_seq390`
  * (hash ae471fa3..., `riskOffBtcWeight` 0.5) was researched on the 26-pair v2 universe and defaults to `defaultUniverse: "v2"`.
- * `--universe` may still override the default.
+ * `--universe` may still override the default. `crypto_v2_def_seq308` (hash 77b6f920..., run 47007048557 trialSeq 308) is the best trial of the first
+ * post-whipsaw-controls `profile=defensive` v2 dev search: 100% cash risk-off (no BTC sleeve), mandatory stop, drawdown regime; it defaults to v2,
+ * is paper-forward-only (inception >= 2026-11-21) and is NOT eligible for the already-spent 2026-08-27..2026-11-20 sealed holdout.
  */
 import { readFileSync } from "node:fs";
 import { DEFAULT_COST_BPS_PER_SIDE, DELISTED_COVERAGE, SURVIVORSHIP_DISCLOSURE, VENUE } from "../autoresearch-crypto/config";
@@ -13,7 +15,7 @@ import { canonicalizeCryptoSpec, hashCryptoSpec, validateCryptoSpec, type Crypto
 import { UNIVERSE_IDS, type UniverseId } from "../autoresearch-crypto/universe";
 import { refuse } from "./stamps";
 
-export const CANDIDATE_IDS = ["crypto_seq364", "crypto_seq100", "crypto_seq387", "crypto_v2_seq390"] as const;
+export const CANDIDATE_IDS = ["crypto_seq364", "crypto_seq100", "crypto_seq387", "crypto_v2_seq390", "crypto_v2_def_seq308"] as const;
 export type CandidateId = (typeof CANDIDATE_IDS)[number];
 export const DEFAULT_CANDIDATE: CandidateId = "crypto_seq364";
 
@@ -25,8 +27,10 @@ export interface FrozenCandidate {
   spec: CryptoStrategySpec;
   /** The universe the candidate was researched on (v1 = the 12-pair dev universe). */
   universe: UniverseId;
-  /** The universe a run uses unless `--universe` says otherwise (v1 candidates: "v1"; `crypto_v2_seq390`: "v2"). */
+  /** The universe a run uses unless `--universe` says otherwise (v1 candidates: "v1"; the v2 candidates: "v2"). */
   defaultUniverse: UniverseId;
+  /** `false`: the sealed 2026-08-27..2026-11-20 holdout is spent and this candidate may never be evaluated on it (paper-forward tracking only). Omitted = as before. */
+  holdoutEligible?: false;
   devEvalConfig: { granularity: 3600; costBpsPerSide: number; executionDelayBars: number; untradedEndPenaltyBps: number };
   devDecision: "EXPLORATORY_REJECT_GATE";
   paperOnly: true;
@@ -155,6 +159,46 @@ const RAW: readonly FrozenCandidate[] = [
     },
     universe: "v2",
     defaultUniverse: "v2",
+    devEvalConfig: DEV_CFG,
+    devDecision: "EXPLORATORY_REJECT_GATE",
+    ...STAMPS,
+  },
+  {
+    id: "crypto_v2_def_seq308",
+    trialSeq: 308,
+    sourceRunId: "47007048557",
+    strategyHash: "77b6f9203681d45d2d1c70560277ea61977e740211446d4cd6af3ebd1f7057a8",
+    spec: {
+      version: 1,
+      terms: [
+        { feature: "breakout_336h", weight: 0.75 },
+        { feature: "rel_btc_168h", weight: -0.5 },
+        { feature: "vol_168h", weight: -0.5 },
+      ],
+      topK: 3,
+      weighting: "equal",
+      maxSingleWeight: 0.4,
+      positiveScoreOnly: false,
+      rebalanceEveryBars: 336,
+      minRebalanceDelta: 0.2,
+      rankHysteresis: 0,
+      minHoldBars: 240,
+      regimeFilter: {
+        enabled: true,
+        feature: "btc_dd_720h",
+        threshold: -0.12,
+        breadthThreshold: null,
+        maxBtcDrawdown720h: -0.1,
+        exitOnRegimeOff: true,
+        regimeExitBuffer: 0.04,
+        regimeCooldownBars: 48,
+      },
+      stop: { mode: "trailing", pct: 0.1 },
+      stopCooldownBars: 72,
+    },
+    universe: "v2",
+    defaultUniverse: "v2",
+    holdoutEligible: false,
     devEvalConfig: DEV_CFG,
     devDecision: "EXPLORATORY_REJECT_GATE",
     ...STAMPS,

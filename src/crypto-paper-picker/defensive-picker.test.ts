@@ -103,9 +103,9 @@ test("the engine's own step-5b exit and the picker agree: a replay that continue
 });
 
 test("zero drift on the four frozen candidates: exact hashes, canonical specs without the new optional keys, same tokens", () => {
-  assert.deepEqual([...CANDIDATE_IDS], ["crypto_seq364", "crypto_seq100", "crypto_seq387", "crypto_v2_seq390"]);
+  assert.deepEqual([...CANDIDATE_IDS], ["crypto_seq364", "crypto_seq100", "crypto_seq387", "crypto_v2_seq390", "crypto_v2_def_seq308"]);
   const pins: Record<string, [string, string]> = { crypto_seq364: ["08ad3ce7", "3678"], crypto_seq100: ["bc184b4d", "e64f"], crypto_seq387: ["e29c602a", "0835"], crypto_v2_seq390: ["ae471fa3", "15e4"] };
-  for (const c of FROZEN_CANDIDATES) {
+  for (const c of FROZEN_CANDIDATES.filter((x) => x.id in pins)) {
     const [head, tail] = pins[c.id]!;
     assert.ok(c.strategyHash.startsWith(head) && c.strategyHash.endsWith(tail), `${c.id} ${c.strategyHash}`);
     assert.equal(hashCryptoSpec(c.spec), c.strategyHash);

@@ -93,10 +93,10 @@ test("formulas: downside semideviation over the last 168 returns and drawdown vs
   assert.equal(fu.values.drawdown_336h[up.pairs.indexOf("ETH-USD")]![700], 0);
 });
 
-test("standard search pool is the original 22 features in the original order; the two defensive features are valid in specs", () => {
+test("standard search pool is the original 22 features in the original order; the defensive-only features are valid in specs", () => {
   assert.equal(STANDARD_SEARCH_FEATURES.length, 22);
   assert.deepEqual([...CRYPTO_FEATURES.slice(0, 22)], [...STANDARD_SEARCH_FEATURES]);
-  assert.deepEqual([...CRYPTO_FEATURES.slice(22)], ["downside_vol_168h", "drawdown_336h"]);
+  assert.deepEqual([...CRYPTO_FEATURES.slice(22)], ["downside_vol_168h", "drawdown_336h", "rel_btc_336h", "rel_btc_720h", "breakout_720h", "downside_adj_mom_336h"]);
   validateCryptoSpec({ ...DEFAULT_CRYPTO_SEED_SPEC, terms: [{ feature: "downside_vol_168h", weight: -1 }, { feature: "drawdown_336h", weight: 0.5 }] });
 });
 
@@ -298,7 +298,7 @@ test("defensive seed catalog: 6-8 distinct, valid, canonical hypotheses, each co
 });
 
 test("assertDefensiveSpec rejects every violation (and only those)", () => {
-  const ok = DEFENSIVE_SEED_TEMPLATES[0]!.spec;
+  const ok = DEFENSIVE_SEED_TEMPLATES.find((t) => t.name === "def_lowdownvol_voladj_mom")!.spec;
   assertDefensiveSpec(ok);
   const mut = (f: (s: CryptoStrategySpec) => void): CryptoStrategySpec => {
     const s = JSON.parse(JSON.stringify(ok)) as CryptoStrategySpec;

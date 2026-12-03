@@ -132,6 +132,8 @@ const SPEC_KEYS = ["maxSingleWeight", "minHoldBars", "minRebalanceDelta", "posit
 const exactKeys = (o: unknown, keys: readonly string[]): boolean =>
   !!o && typeof o === "object" && !Array.isArray(o) && JSON.stringify(Object.keys(o).sort()) === JSON.stringify([...keys].sort());
 const num = (x: unknown, lo: number, hi: number): boolean => typeof x === "number" && Number.isFinite(x) && x >= lo && x <= hi;
+/** Float slack for the unreachable-re-entry guard (every real is a 4-dp value, so any genuine excess is >= 1e-4). */
+const UNREACHABLE_EPS = 1e-12;
 const bad = (why: string): never => {
   throw new Error(`${CRYPTO_SPEC_INVALID}:${why}`);
 };
@@ -169,6 +171,13 @@ export function validateCryptoSpec(input: unknown): CryptoStrategySpec {
   if (r.regimeCooldownBars !== undefined && r.regimeCooldownBars !== null && !(Number.isInteger(r.regimeCooldownBars) && num(r.regimeCooldownBars, 0, REGIME_COOLDOWN_BARS_MAX))) bad("regimeFilter-regimeCooldownBars");
   // All of them are inert without the regime gate: refuse them so equivalent strategies never get two hashes.
   if (!r.enabled && ((r.maxBtcDrawdown720h ?? null) !== null || r.exitOnRegimeOff === true || (r.regimeExitBuffer ?? 0) > 0 || (r.regimeCooldownBars ?? 0) > 0)) bad("regimeFilter-extras-need-enabled");
+  // The re-entry buffer raises the risk-on bar to (level + buffer). btc_dd_720h <= 0 always, so a level + buffer above 0 can never be reached
+  // again once the regime has gone risk-off (the strategy would sit in cash forever): refuse it outright instead of burning a search slot.
+  const buf = r.regimeExitBuffer ?? 0;
+  if (buf > 0) {
+    if (typeof r.maxBtcDrawdown720h === "number" && r.maxBtcDrawdown720h + buf > UNREACHABLE_EPS) bad(`regimeFilter-unreachable-reentry(maxBtcDrawdown720h ${r.maxBtcDrawdown720h} + regimeExitBuffer ${buf} > 0; btc_dd_720h is never above 0)`);
+    if (isDrawdownRegimeFeature(r.feature) && r.threshold + buf > UNREACHABLE_EPS) bad(`regimeFilter-unreachable-reentry(btc_dd_720h threshold ${r.threshold} + regimeExitBuffer ${buf} > 0; btc_dd_720h is never above 0)`);
+  }
   if (r.breadthThreshold !== null && !num(r.breadthThreshold, BREADTH_THRESHOLD_MIN, BREADTH_THRESHOLD_MAX)) bad("regimeFilter-breadthThreshold");
   if (!(REGIME_FEATURES as readonly string[]).includes(r.feature)) bad("regimeFilter-feature");
   const [thLo, thHi] = regimeThresholdRange(r.feature);
