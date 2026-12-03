@@ -1,7 +1,7 @@
 /**
  * Crypto paper picker CLI, PAPER / RESEARCH ONLY (docs/CRYPTO_PAPER_PICKER.md). No broker, no keys, no orders.
  *
- *   run           --out-dir <dir> [--candidate crypto_seq364|crypto_seq100|crypto_seq387|crypto_v2_seq390 | --spec-file <f> --expected-strategy-hash <sha>]
+ *   run           --out-dir <dir> [--candidate crypto_seq364|crypto_seq100|crypto_seq387|crypto_v2_seq390|crypto_v2_def_seq308 | --spec-file <f> --expected-strategy-hash <sha>]
  *                 [--universe v1|v2] [--inception <hour UTC>] [--as-of <hour UTC>] [--notional-usd 10000]
  *                 [--cost-bps 50] [--cost-sensitivity-only] [--ledger-dir <dir>] [--cache-dir <dir>] [--dry-run true|false]
  *   verify        --ledger-dir <dir>

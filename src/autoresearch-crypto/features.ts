@@ -26,6 +26,10 @@
  *   downside_vol_168h        7-day realized downside semideviation: sqrt(mean over the trailing 168 valid 1-bar log returns
  *                            of min(r, 0)^2) (>= 0; only negative returns contribute; needs >= 80% return coverage)
  *   drawdown_336h            close(t) / max(close[t-335..t]) - 1 in [-1, 0] (>= 80% valid coverage; NaN during warm-up)
+ *   rel_btc_{336,720}h       mom_h(pair) - mom_h(BTC-USD) (same simple-return convention as rel_btc_{24,168}h; 0 for BTC itself)
+ *   breakout_720h            breakout_336h over the trailing 720h valid bars (same causal formula, in [-0.5, 0.5])
+ *   downside_adj_mom_336h    mom_336h / (downside_vol_168h x sqrt(336)): return per unit of realized DOWNSIDE risk (same scaling and
+ *                            guard as vol_adj_mom_*: NaN unless mom is finite and downside_vol_168h > 0)
  * Regime features (benchmark only): btc_trend_{168,336,720,1440}h = close(t) / SMA_h(close)(t) - 1, and
  *   btc_dd_720h = close(t) / max(close over the trailing 720h valid bars) - 1, in [-1, 0] (risk-on when >= a
  *   negative threshold, so a deep drawdown switches the strategy to cash; a missing value is risk-off).
@@ -61,10 +65,14 @@ export const CRYPTO_FEATURES = [
   "dvol_surge_24h_168h",
   "downside_vol_168h",
   "drawdown_336h",
+  "rel_btc_336h",
+  "rel_btc_720h",
+  "breakout_720h",
+  "downside_adj_mom_336h",
 ] as const;
 export type CryptoFeature = (typeof CRYPTO_FEATURES)[number];
 /** Defensive-profile-only features (valid in any spec, but the standard search profile never proposes them: its RNG stream is unchanged). */
-export const DEFENSIVE_ONLY_FEATURES = ["downside_vol_168h", "drawdown_336h"] as const;
+export const DEFENSIVE_ONLY_FEATURES = ["downside_vol_168h", "drawdown_336h", "rel_btc_336h", "rel_btc_720h", "breakout_720h", "downside_adj_mom_336h"] as const;
 /** The 22 features the standard (default) search profile draws from, in their original order. */
 export const STANDARD_SEARCH_FEATURES: readonly CryptoFeature[] = CRYPTO_FEATURES.filter((f) => !(DEFENSIVE_ONLY_FEATURES as readonly string[]).includes(f));
 export const REGIME_FEATURES = ["btc_trend_168h", "btc_trend_336h", "btc_trend_720h", "btc_trend_1440h", "btc_dd_720h"] as const;
@@ -82,6 +90,10 @@ export const NEW_FEATURE_LOOKBACK_HOURS = {
   btc_dd_720h: 720,
   downside_vol_168h: 168,
   drawdown_336h: 336,
+  rel_btc_336h: 336,
+  rel_btc_720h: 720,
+  breakout_720h: 720,
+  downside_adj_mom_336h: 336,
 } as const;
 export const RESID_BETA_CLAMP = 3;
 export const BETA_MIN_BENCH_VARIANCE = 1e-12;
@@ -371,6 +383,7 @@ export function computeCryptoFeatures(d: CryptoColumnar): CryptoFeatureSet {
   const benchMom24 = momentum(bench.close, bench.validMask, b(24));
   const benchMom168 = momentum(bench.close, bench.validMask, b(168));
   const benchMom720 = momentum(bench.close, bench.validMask, b(720));
+  const benchMom336 = momentum(bench.close, bench.validMask, b(336));
   const benchR = logReturns(bench.close, bench.validMask);
   for (const col of d.columns) {
     const { close, high, low, volume, validMask: v } = col;
@@ -403,6 +416,10 @@ export function computeCryptoFeatures(d: CryptoColumnar): CryptoFeatureSet {
     values.dvol_surge_24h_168h.push(dollarVolumeSurge(close, volume, v, b(24), b(168)));
     values.downside_vol_168h.push(downsideSemideviation(r, b(168), v));
     values.drawdown_336h.push(drawdownFromMax(close, v, b(336)));
+    values.rel_btc_336h.push(m336.map((x, t) => x - benchMom336[t]!));
+    values.rel_btc_720h.push(m720.map((x, t) => x - benchMom720[t]!));
+    values.breakout_720h.push(breakoutPosition(close, high, low, v, b(720)));
+    values.downside_adj_mom_336h.push(volAdjMomentum(m336, values.downside_vol_168h.at(-1)!, b(336)));
   }
   return {
     values,

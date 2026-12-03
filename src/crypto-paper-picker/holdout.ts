@@ -89,6 +89,7 @@ export const HOLDOUT_NOTE =
 /** Validates the request and the unseal token; runs BEFORE any network access. */
 export function assertHoldoutRequest(req: HoldoutRequest): { candidateId: string; strategyHash: string } {
   const c = frozenCandidate(req.candidate ?? "crypto_seq364");
+  if (c.holdoutEligible === false) refuse(`holdout:candidate-not-eligible:${c.id}(the sealed window is spent; paper-forward tracking only)`);
   if (typeof req.confirmUnseal !== "string" || req.confirmUnseal !== unsealTokenFor(c.strategyHash)) refuse("holdout:confirm-unseal-mismatch");
   resolveCost(req.costBpsPerSide, req.costSensitivityOnly === true);
   resolveEngine(resolveCost(req.costBpsPerSide, req.costSensitivityOnly === true), req.executionDelayBars ?? 1);

@@ -14,6 +14,7 @@
 import { trialRng, type Rng } from "../autoresearch/mutator";
 import { CRYPTO_FEATURES, REGIME_FEATURES, STANDARD_SEARCH_FEATURES } from "./features";
 import {
+  DEFENSIVE_BREADTH_THRESHOLD_VALUES,
   DEFENSIVE_COOLDOWN_BARS_STEPS,
   DEFENSIVE_MAX_DD_STEPS,
   DEFENSIVE_MIN_HOLD_VALUES,
@@ -21,6 +22,8 @@ import {
   DEFENSIVE_REBALANCE_VALUES,
   DEFENSIVE_REGIME_EXIT_BUFFER_STEPS,
   DEFENSIVE_STOP_PCT_STEPS,
+  DEFENSIVE_TOP_K_MAX,
+  DEFENSIVE_TOP_K_MIN,
   DEFENSIVE_REGIME_FEATURES,
   defensiveSpecProblems,
   NEGATIVE_ONLY_FEATURES,
@@ -153,7 +156,11 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
       break;
     }
     case "adjust_top_k":
-      s.topK = Math.round(step(rng, s.topK, 1, TOP_K_MIN, TOP_K_MAX));
+      if (profile === "defensive") {
+        // Defensive: 2..5 names; a narrower book lifts the per-name cap just enough to stay fully investable (topK x cap >= 1).
+        s.topK = Math.round(step(rng, s.topK, 1, DEFENSIVE_TOP_K_MIN, DEFENSIVE_TOP_K_MAX));
+        if (s.topK * s.maxSingleWeight < 1 - 1e-12) s.maxSingleWeight = Math.min(MAX_SINGLE_WEIGHT_CAP, Math.ceil((1 / s.topK) * 10 - 1e-9) / 10);
+      } else s.topK = Math.round(step(rng, s.topK, 1, TOP_K_MIN, TOP_K_MAX));
       break;
     case "adjust_max_single_weight":
       s.maxSingleWeight = step(rng, s.maxSingleWeight, 0.1, MAX_SINGLE_WEIGHT_MIN, MAX_SINGLE_WEIGHT_CAP);
@@ -191,7 +198,10 @@ export function applyCryptoMutation(parent: CryptoStrategySpec, op: CryptoMutati
       s.minHoldBars = profile === "defensive" ? pick(rng, DEFENSIVE_MIN_HOLD_VALUES.filter((x) => x !== s.minHoldBars)) : pick(rng, MIN_HOLD_BARS_VALUES.filter((x) => x !== s.minHoldBars));
       break;
     case "adjust_breadth_filter":
-      if (s.regimeFilter.breadthThreshold === null) s.regimeFilter.breadthThreshold = 0.5;
+      if (profile === "defensive") {
+        // Defensive: breadth gate in {off, 30%, 40%, 50%, 60%} of pairs with positive 30d momentum; always moves to a different value.
+        s.regimeFilter.breadthThreshold = pick(rng, DEFENSIVE_BREADTH_THRESHOLD_VALUES.filter((x) => x !== s.regimeFilter.breadthThreshold));
+      } else if (s.regimeFilter.breadthThreshold === null) s.regimeFilter.breadthThreshold = 0.5;
       else if (rng() < 0.3) s.regimeFilter.breadthThreshold = null;
       else s.regimeFilter.breadthThreshold = step(rng, s.regimeFilter.breadthThreshold, 0.1, BREADTH_THRESHOLD_MIN, BREADTH_THRESHOLD_MAX);
       break;

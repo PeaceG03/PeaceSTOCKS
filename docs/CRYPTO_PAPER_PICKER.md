@@ -15,6 +15,7 @@ Delisted coverage is `MISSING` and survivorship is disclosed everywhere (`delist
 | `crypto_seq100` | 100 | 46801470339 | `bc184b4d…e64f` | v1 (12 pairs) | `UNSEAL-CRYPTO-BC184B4D` |
 | `crypto_seq387` | 387 | 46986859000 | `e29c602a…0835` | v1 (12 pairs) | `UNSEAL-CRYPTO-E29C602A` |
 | `crypto_v2_seq390` | 390 | 46990942110 | `ae471fa3…15e4` | v2 (26 pairs) | `UNSEAL-CRYPTO-AE471FA3` |
+| `crypto_v2_def_seq308` | 308 | 47007048557 | `77b6f920…57a8` | v2 (26 pairs) | none (not eligible for the spent holdout) |
 
 Specs are copied verbatim from the dev-ledger artifacts and re-verified with `hashCryptoSpec` at module load. All were
 `EXPLORATORY_REJECT_GATE` in dev (they did not clear the DSR / Holm gates). They are tracked as exploratory hypotheses
@@ -32,6 +33,17 @@ Dev excess-BTC Sharpe was about 1.55, but deflated Sharpe was about 0.12 and Hol
 It is stamped `exploratory: true`, `proven: false`, `delistedCoverage: "MISSING"`, `survivorshipDisclosure: true`, and `defaultUniverse: "v2"`.
 The paper picker and the one-shot holdout both resolve it to the 26-pair v2 universe unless `--universe` overrides. Its unseal token is `UNSEAL-CRYPTO-AE471FA3`
 (from `unsealTokenFor`). It is selectable in both workflows; the holdout stays one-shot and must not be dispatched without Auditor approval. Default cost is 50 bps/side and `execution_delay_bars` is 1.
+
+`crypto_v2_def_seq308` is the best exploratory trial of the first `profile=defensive` 26-pair v2 dev search run **after** the anti-whipsaw controls (run 47007048557; trialSeq 308; hash
+`77b6f9203681d45d2d1c70560277ea61977e740211446d4cd6af3ebd1f7057a8`). Spec, verbatim from the artifact: terms `breakout_336h` +0.75, `rel_btc_168h` -0.5, `vol_168h` -0.5; top-3 equal weight (cap 0.4);
+336h cadence, `minRebalanceDelta` 0.2, `minHoldBars` 240, `rankHysteresis` 0; regime = `btc_dd_720h` >= -0.12 AND the -0.10 BTC drawdown breaker, `exitOnRegimeOff`, `regimeExitBuffer` 0.04,
+`regimeCooldownBars` 48; 10% trailing stop with `stopCooldownBars` 72; **no BTC sleeve (risk-off is 100% cash)**. Dev window (2024-06-01..2026-08-26, 50 bps/side, delay 1): total return **+128.86%** net (BTC +15.10%,
+equal-weight -24.99%), **netSharpe 1.914**, **excessBtcSharpe +0.934**, excessEwSharpe +0.998, **maxDD 16.34%**, **4/5 folds** positive, mean invested weight 32.4%, annualized turnover 24.9, total cost fraction 17.7%,
+rawP 0.132, **deflated Sharpe 0.037 and Holm p 1, so it FAILED the DSR / Holm gates** (`EXPLORATORY_REJECT_GATE`; 0 KEEP across the 400 trials; 18 trials tie on this exact dev path, this is the first by trialSeq).
+It is a research hypothesis only: `exploratory: true`, `proven: false`, `paperOnly`, `delistedCoverage: "MISSING"`, `survivorshipDisclosure: true`, `defaultUniverse: "v2"`. It is tracked **strictly forward on
+paper (as-of / inception >= 2026-11-21 only)** and is **not eligible for the sealed 2026-08-27..2026-11-20 holdout** (that window is spent): `holdoutEligible: false` makes the holdout refuse it before any fetch,
+and it is not listed in `autoresearch-crypto-holdout.yml`. It is selectable in `crypto-paper-picker.yml` only. Default cost is 50 bps/side and `execution_delay_bars` is 1. The same run cut the median total cost
+fraction of the 400 defensive trials from 31.97% (run 47002943887) to 16.23% and the median annualized turnover from 44.8 to 22.7.
 
 ## Honest gates (unchanged)
 
@@ -159,3 +171,14 @@ The first defensive 26-pair v2 dev search (run 47002943887, 400 trials, 0 keep /
   cancelled. At the default delay of 1 nothing but stop exits can be pending on that bar, so behaviour there is unchanged.
 
 No gate, cost floor or delay floor changed (`judge.ts` is untouched). Nothing here re-opens the spent `2026-08-27..2026-11-20` holdout.
+
+### Defensive-profile features, breadth / concentration exploration and the re-entry guard (PR #179)
+
+* Four new strictly causal, defensive-profile-only features (valid in any spec; the standard profile never proposes them, so its feature pool, seeds and RNG streams are unchanged): `rel_btc_336h` and
+  `rel_btc_720h` (`mom_h(pair) - mom_h(BTC)`, the same simple-return convention as `rel_btc_24h` / `rel_btc_168h`), `breakout_720h` (the `breakout_336h` formula over 720 bars) and
+  `downside_adj_mom_336h` (`mom_336h / (downside_vol_168h x sqrt(336))`, the `vol_adj_mom_*` scaling and `> 0` guard, NaN otherwise). Every window is <= 720h, inside the 1,440h embargo.
+* The defensive profile explores the breadth gate (`regimeFilter.breadthThreshold`, on `breadth_720h`) in {off, 0.3, 0.4, 0.5, 0.6} and `topK` in {2, 3, 4, 5} (the per-name cap is lifted just enough that the book stays investable).
+  All `assertDefensiveSpec` invariants are unchanged. The 8 defensive seeds are the seq 308 spec plus diverse breakout / relative-strength / downside-adjusted / residual-momentum books (topK 2..5, equal and inverse-vol,
+  240h and 336h cadence, 10-18% fixed / trailing stops, buffers, cooldowns, one breadth-gated seed).
+* Spec guard: `maxBtcDrawdown720h + regimeExitBuffer > 0` is refused (`btc_dd_720h` is never above 0, so the risk-on bar could never be reached again); the boundary `== 0` is allowed. The same refusal applies when the
+  regime feature itself is `btc_dd_720h` and `threshold + regimeExitBuffer > 0`.

@@ -34,6 +34,10 @@ export const DEFENSIVE_MIN_HOLD_VALUES = [72, 120, 168, 240] as const;
 export const DEFENSIVE_MIN_REBALANCE_DELTA_STEPS = [0.1, 0.15, 0.2, 0.25] as const;
 export const DEFENSIVE_REGIME_EXIT_BUFFER_STEPS = [0, 0.02, 0.04, 0.06] as const;
 export const DEFENSIVE_COOLDOWN_BARS_STEPS = [0, 24, 48, 72, 120, 168] as const;
+/** Defensive exploration of the cross-sectional breadth gate (`regimeFilter.breadthThreshold`, breadth_720h; null = no breadth gate) and of concentration. */
+export const DEFENSIVE_BREADTH_THRESHOLD_VALUES: readonly (number | null)[] = [null, 0.3, 0.4, 0.5, 0.6];
+export const DEFENSIVE_TOP_K_MIN = 2;
+export const DEFENSIVE_TOP_K_MAX = 5;
 export const DEFENSIVE_REGIME_FEATURES = ["btc_trend_168h", "btc_trend_720h", "btc_dd_720h"] as const;
 /** Features that measure raw risk: a defensive term on them must carry a negative weight (prefer LOW volatility). */
 export const NEGATIVE_ONLY_FEATURES = ["vol_168h", "downside_vol_168h"] as const;
