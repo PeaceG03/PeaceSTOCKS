@@ -68,3 +68,21 @@ export function fakeCoinbase(opts: FakeOptions = {}): FakeCoinbase {
   };
   return { fetchImpl, calls, inits, sleeps, sleep: async (ms) => void sleeps.push(ms) };
 }
+
+/** Deterministic synthetic completed daily BTC bars (fixed anchor .. last completed day before `asOfMs`) for the weekly BTC arena strategies. */
+export function syntheticWeeklyBars(asOfMs: number, opts: { drift?: number; wave?: number; startPrice?: number } = {}): Array<{ t: number; o: number; c: number }> {
+  const DAY = 86_400_000;
+  const startMs = Date.parse("2026-12-06T00:00:00Z") - 230 * DAY;
+  const lastOpen = Math.floor(asOfMs / DAY) * DAY - DAY;
+  const drift = opts.drift ?? 0.0012;
+  const wave = opts.wave ?? 0.4;
+  const out: Array<{ t: number; o: number; c: number }> = [];
+  let prev = opts.startPrice ?? 20_000;
+  for (let t = startMs, i = 0; t <= lastOpen; t += DAY, i += 1) {
+    const c = (opts.startPrice ?? 20_000) * Math.exp(drift * i + wave * Math.sin(i / 37));
+    const o = prev * (1 + 0.002 * Math.sin(i * 1.7));
+    out.push({ t, o, c });
+    prev = c;
+  }
+  return out;
+}

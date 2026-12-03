@@ -28,7 +28,8 @@ import {
   CRYPTO_V3_WARMUP_BARS,
 } from "../autoresearch-crypto/v3-config";
 import type { V3Coverage } from "../autoresearch-crypto/v3-sync-cli";
-import { resolveCandidate, type ResolvedCandidate } from "./candidates";
+import { CANDIDATE_IDS, resolveCandidate, type CandidateId, type ResolvedCandidate } from "./candidates";
+import { isWeeklyBtcId, simulateWeeklyBtc, weeklyBtcNeedsData, weeklyCostStamp, WEEKLY_BTC_FORWARD_START_MS, WEEKLY_BTC_FORWARD_START_UTC, WEEKLY_BTC_HASHES, DAY_MS as WEEKLY_DAY_MS, type DailyBar, type WeeklyBtcId } from "./weekly-btc";
 import { BOOTSTRAP_BLOCK_DAYS, BOOTSTRAP_RESAMPLES, FAMILY_ALPHA, holmAdjust, overlapReport, rawTest, type DayRecord, type OverlapReport } from "./arena-stats";
 import { assertNotionalUsd, DEFAULT_NOTIONAL_USD, runCryptoPaperPicker, type PaperSummary } from "./picker";
 import { CRYPTO_PAPER_STAMPS, DEFAULT_PAPER_INCEPTION, HOUR_MS, PAPER_HEADER, PAPER_ZONE_FROM_MS, refuse, type CostChoice } from "./stamps";
@@ -39,8 +40,13 @@ export const ARENA_ROSTER = [
   "crypto_btc_core_def_alts",
   "crypto_dual_mom_majors",
   "crypto_v2_def_seq308_weekly",
+  "crypto_btc_tiered_weekly",
+  "crypto_btc_voltarget_weekly",
 ] as const;
 export type ArenaCandidateId = (typeof ARENA_ROSTER)[number];
+const isHourlyId = (id: string): id is CandidateId => (CANDIDATE_IDS as readonly string[]).includes(id);
+/** Roster ids replayed on the 1h engine (the weekly BTC strategies run on completed daily bars instead and have no 1h stress row). */
+export const HOURLY_ROSTER_IDS: readonly string[] = ARENA_ROSTER.filter(isHourlyId);
 /** The simplest baseline: every other strategy must beat it (net, after costs) to justify its complexity. */
 export const ARENA_BASELINE_ID: ArenaCandidateId = "crypto_btc_trend_cash";
 /** Holm family: ALL registered arena strategies, whatever their forward-window length. */
@@ -67,6 +73,8 @@ export type Qualification =
   | "EXTEND_NEEDS_UP_REGIME"
   | "PAPER_PROMOTION_ELIGIBLE"
   | "FAILED_180D_PROMOTION";
+/** A strategy whose forward clock has not started at the as-of bar: reported cleanly (zero everything, in the Holm family) instead of crashing the arena. */
+export const NOT_STARTED = "NOT_STARTED_YET" as const;
 const QUALIFICATIONS: readonly Qualification[] = ["PROVISIONAL_INSUFFICIENT_DAYS", "INSUFFICIENT_EXPOSURE_EXTEND", "ELIMINATED_90D", "SURVIVED_90D_TRACKING", "EXTEND_NEEDS_UP_REGIME", "PAPER_PROMOTION_ELIGIBLE", "FAILED_180D_PROMOTION"];
 
 /**
@@ -87,12 +95,13 @@ export function qualify(m: {
   btcMaxDrawdown: number;
   holmLower95: number;
 }): Qualification {
+  // Fail closed: every threshold is a NEGATED comparison, so NaN / undefined can never pass a gate.
   if (!(m.forwardDaysTracked >= ARENA_ELIMINATION_DAYS)) return "PROVISIONAL_INSUFFICIENT_DAYS";
-  if (m.investedDays < ARENA_MIN_INVESTED_DAYS) return "INSUFFICIENT_EXPOSURE_EXTEND";
-  if (m.excessReturnVsBtcTrendCash < ARENA_ELIMINATION_EXCESS || m.maxDrawdown > m.btcMaxDrawdown) return "ELIMINATED_90D";
-  if (m.forwardDaysTracked < ARENA_PROMOTION_DAYS) return "SURVIVED_90D_TRACKING";
-  if (!m.hasUpRegime) return "EXTEND_NEEDS_UP_REGIME";
-  return m.holmLower95 > 0 ? "PAPER_PROMOTION_ELIGIBLE" : "FAILED_180D_PROMOTION";
+  if (!(m.investedDays >= ARENA_MIN_INVESTED_DAYS)) return "INSUFFICIENT_EXPOSURE_EXTEND";
+  if (!(m.excessReturnVsBtcTrendCash >= ARENA_ELIMINATION_EXCESS) || !(m.maxDrawdown <= m.btcMaxDrawdown)) return "ELIMINATED_90D";
+  if (!(m.forwardDaysTracked >= ARENA_PROMOTION_DAYS)) return "SURVIVED_90D_TRACKING";
+  if (m.hasUpRegime !== true) return "EXTEND_NEEDS_UP_REGIME";
+  return Number.isFinite(m.holmLower95) && m.holmLower95 > 0 ? "PAPER_PROMOTION_ELIGIBLE" : "FAILED_180D_PROMOTION";
 }
 
 /** Pre-flight floors: >= 50 bps per side (no sensitivity view in the arena) and the picker's 1-bar fill delay (a delay below 1 would look ahead). */
@@ -105,7 +114,7 @@ export function assertArenaFloors(costBpsPerSide: number, executionDelayBars: nu
 export interface ArenaRow {
   candidateId: string;
   strategyHash: string;
-  regime: PaperSummary["regime"];
+  regime: PaperSummary["regime"] | typeof NOT_STARTED;
   investedWeightAfter: number;
   cashWeightAfter: number;
   heldCountAfter: number;
@@ -143,7 +152,11 @@ export interface ArenaRow {
   rebalanceCount: number;
   stopExitCount: number;
   totalFeeFraction: number;
-  qualificationStatus: Qualification;
+  qualificationStatus: Qualification | typeof NOT_STARTED;
+  /** Weekly BTC strategies only: the cost actually charged per side (never below 60 = 50 fee + 10 slippage). Absent on 1h-engine rows. */
+  costBpsPerSide?: number;
+  feeBpsPerSide?: number;
+  slippageBpsPerSide?: number;
   proven: false;
   liveReady: false;
   delistedCoverage: typeof DELISTED_COVERAGE;
@@ -245,6 +258,8 @@ export interface ArenaInput {
   notionalUsd?: number;
   cost: CostChoice;
   engine: CryptoEvalConfig;
+  /** Completed daily BTC-USD bars (anchor 230 days before the weekly clock .. last completed day). Required once any weekly BTC strategy has started. */
+  weeklyBtcBars?: readonly DailyBar[];
   /** Optional read-only v3 pre-2024 grid for the reference-only stress table. */
   stress?: { data: CryptoColumnar; coverage?: V3Coverage };
 }
@@ -273,8 +288,9 @@ const compound = (rs: ArrayLike<number>): number => {
   return a - 1;
 };
 
+/** The 1h-engine roster strategies (frozen candidates). The weekly BTC strategies are resolved through `weekly-btc.ts`. */
 export function resolveRoster(): ResolvedCandidate[] {
-  return ARENA_ROSTER.map((id) => {
+  return ARENA_ROSTER.filter(isHourlyId).map((id) => {
     const c = resolveCandidate({ candidate: id });
     if (c.universe !== "v2") refuse(`arena-roster-universe:${id}`);
     return c;
@@ -358,16 +374,17 @@ export function runArena(input: ArenaInput): ArenaSummary {
   const DAY = 86_400_000;
   const dayKey = (startMs: number, k: number): number => Math.floor((startMs + k * HOUR_MS) / DAY);
   const mult = (xs: ArrayLike<number>): number => 1 + compound(xs);
+  if (weeklyBtcNeedsData(input.asOfMs, input.inceptionMs) && !input.weeklyBtcBars) refuse("arena-weekly-btc-bars-missing");
   const baselineCandidate = roster.find((c) => c.candidateId === ARENA_BASELINE_ID)!;
   const defaultStartMs = Date.parse(DEFAULT_PAPER_INCEPTION);
   // The baseline (crypto_btc_trend_cash) is replayed from every distinct forward start so each strategy is compared over ITS OWN window.
-  const baselines = new Map<number, { ret: number; net: Float64Array; multiple: number }>();
-  const baselineFrom = (startMs: number): { ret: number; net: Float64Array; multiple: number } => {
+  const baselines = new Map<number, { ret: number; net: Float64Array; ew: Float64Array; multiple: number }>();
+  const baselineFrom = (startMs: number): { ret: number; net: Float64Array; ew: Float64Array; multiple: number } => {
     const hit = baselines.get(startMs);
     if (hit) return hit;
     const run = runCryptoPaperPicker({ data: d, features: f, candidate: baselineCandidate, asOfMs: input.asOfMs, inceptionMs: startMs, notionalUsd: notional, cost, engine, dryRun: true });
     const tr = simulateCryptoWindow(d, f, baselineCandidate.spec, engine, { fromBar: (startMs - d.startMs) / HOUR_MS, toBar });
-    const v = { ret: r6(run.summary.equityMultiple - 1), net: tr.net, multiple: run.summary.equityMultiple };
+    const v = { ret: r6(run.summary.equityMultiple - 1), net: tr.net, ew: tr.ew, multiple: run.summary.equityMultiple };
     baselines.set(startMs, v);
     return v;
   };
@@ -378,10 +395,105 @@ export function runArena(input: ArenaInput): ArenaSummary {
     row: Omit<ArenaRow, "bootstrap" | "qualificationStatus">;
     tests: Array<{ daily: number[]; seed: string }>;
     rec: DayRecord;
+    notStarted?: true;
   }
-  const cores: Core[] = roster.map((candidate) => {
+  /** Clean placeholder for a strategy whose forward clock has not started at the as-of bar: zero everything, cash, still in the Holm family and the overlap matrix. */
+  const notStartedCore = (candidateId: string, strategyHash: string, startMs: number, costStamp: Pick<ArenaRow, "costBpsPerSide" | "feeBpsPerSide" | "slippageBpsPerSide"> | undefined): Core => ({
+    row: {
+      candidateId,
+      strategyHash,
+      regime: NOT_STARTED,
+      investedWeightAfter: 0,
+      cashWeightAfter: 1,
+      heldCountAfter: 0,
+      forwardStartUtc: isoZ(startMs),
+      forwardDaysTracked: 0,
+      forwardReturn: 0,
+      excessBtcReturn: 0,
+      excessEwReturn: 0,
+      maxDrawdown: 0,
+      investedDays: 0,
+      hasUpRegime: false,
+      btcMultiple: 1,
+      btcMaxDrawdown: 0,
+      btcTrendCashReturn: 0,
+      excessReturnVsBtcTrendCash: 0,
+      baseline: candidateId === ARENA_BASELINE_ID ? "BTC_BUY_AND_HOLD_AND_USD_CASH" : "crypto_btc_trend_cash",
+      tradeCount: 0,
+      rebalanceCount: 0,
+      stopExitCount: 0,
+      totalFeeFraction: 0,
+      ...(costStamp ?? {}),
+      proven: false,
+      liveReady: false,
+      delistedCoverage: DELISTED_COVERAGE,
+      survivorshipDisclosure: SURVIVORSHIP_DISCLOSURE,
+    },
+    tests: [{ daily: [], seed: `${candidateId}|${isoZ(startMs)}|${isoZ(input.asOfMs)}|not-started` }],
+    rec: { returns: new Map(), cash: new Map() },
+    notStarted: true,
+  });
+  const weeklyCore = (id: WeeklyBtcId): Core => {
+    const startMs = Math.max(WEEKLY_BTC_FORWARD_START_MS, input.inceptionMs);
+    const costStamp = weeklyCostStamp(cost.costBpsPerSide);
+    if (!(input.asOfMs > startMs)) return notStartedCore(id, WEEKLY_BTC_HASHES[id], startMs, costStamp);
+    if (startMs % WEEKLY_DAY_MS !== 0) return refuse(`arena-weekly-btc-start-not-day-aligned:${id}`);
+    if (!input.weeklyBtcBars) return refuse("arena-weekly-btc-bars-missing");
+    const w = simulateWeeklyBtc({ id, bars: input.weeklyBtcBars, asOfMs: input.asOfMs, costBpsPerSide: costStamp.costBpsPerSide, forwardStartMs: startMs });
+    const n = w.dailyReturns.length;
+    const base = baselineFrom(startMs);
+    const baseDaily = dailyCompound(startMs, base.net).slice(0, n);
+    const ewDaily = dailyCompound(startMs, base.ew).slice(0, n);
+    const baseMult = mult(baseDaily);
+    const btcMult = mult(w.btcDaily);
+    const forwardMult = w.equityMultiple;
+    let hasUpRegime = false;
+    for (let i = 30; i <= w.btcDaily.length && !hasUpRegime; i += 1) hasUpRegime = compound(w.btcDaily.slice(i - 30, i)) > 0;
+    const rec: DayRecord = { returns: new Map(), cash: new Map() };
+    w.dayKeys.forEach((key, i) => {
+      rec.returns.set(key, w.dailyReturns[i]!);
+      rec.cash.set(key, !w.investedDay[i]);
+    });
+    return {
+      row: {
+        candidateId: id,
+        strategyHash: WEEKLY_BTC_HASHES[id],
+        regime: w.weightAfter > 0 ? "RISK_ON" : "RISK_OFF_CASH",
+        investedWeightAfter: r6(w.weightAfter),
+        cashWeightAfter: r6(1 - w.weightAfter),
+        heldCountAfter: w.weightAfter > 0 ? 1 : 0,
+        forwardStartUtc: isoZ(startMs),
+        forwardDaysTracked: r6((input.asOfMs - startMs) / WEEKLY_DAY_MS),
+        forwardReturn: r6(forwardMult - 1),
+        excessBtcReturn: r6(forwardMult - btcMult),
+        excessEwReturn: r6(forwardMult - mult(ewDaily)),
+        maxDrawdown: r6(w.maxDrawdown),
+        investedDays: w.investedDay.filter(Boolean).length,
+        hasUpRegime,
+        btcMultiple: r6(btcMult),
+        btcMaxDrawdown: r6(maxDrawdownOf(w.btcDaily)),
+        btcTrendCashReturn: r6(baseMult - 1),
+        excessReturnVsBtcTrendCash: r6(forwardMult - baseMult),
+        baseline: "crypto_btc_trend_cash",
+        tradeCount: w.tradeCount,
+        rebalanceCount: w.rebalanceCount,
+        stopExitCount: 0,
+        totalFeeFraction: r6(w.totalFeeFraction),
+        ...costStamp,
+        proven: false,
+        liveReady: false,
+        delistedCoverage: DELISTED_COVERAGE,
+        survivorshipDisclosure: SURVIVORSHIP_DISCLOSURE,
+      },
+      tests: [{ daily: w.dailyReturns.map((x, i) => x - baseDaily[i]!), seed: `${id}|${isoZ(startMs)}|${isoZ(input.asOfMs)}|vs-baseline` }],
+      rec,
+    };
+  };
+  const cores: Core[] = ARENA_ROSTER.map((rid) => {
+    if (isWeeklyBtcId(rid)) return weeklyCore(rid);
+    const candidate = roster.find((c) => c.candidateId === rid)!;
     const startMs = candidate.forwardStartUtc ? Math.max(Date.parse(candidate.forwardStartUtc), input.inceptionMs) : input.inceptionMs;
-    if (!(input.asOfMs > startMs)) return refuse(`arena-as-of-not-after-forward-start:${candidate.candidateId}`);
+    if (!(input.asOfMs > startMs)) return notStartedCore(candidate.candidateId, candidate.strategyHash, startMs, undefined);
     const fromBar = (startMs - d.startMs) / HOUR_MS;
     const run = runCryptoPaperPicker({ data: d, features: f, candidate, asOfMs: input.asOfMs, inceptionMs: startMs, notionalUsd: notional, cost, engine, dryRun: true });
     const s = run.summary;
@@ -456,6 +568,7 @@ export function runArena(input: ArenaInput): ArenaSummary {
       rec,
     };
   });
+  if (cores.every((c) => c.notStarted)) refuse("arena-all-strategies-not-started");
   // deterministic block bootstrap per strategy, then ONE Holm family over ALL registered strategies
   const raws = cores.map((c) => rawTest(c.tests));
   const holm = holmAdjust(raws, FAMILY_ALPHA);
@@ -475,6 +588,7 @@ export function runArena(input: ArenaInput): ArenaSummary {
       holmLower95: h.holmLower95,
     };
     const r = c.row;
+    if (c.notStarted) return { ...r, bootstrap, qualificationStatus: NOT_STARTED };
     return { ...r, bootstrap, qualificationStatus: qualify({ forwardDaysTracked: r.forwardDaysTracked, investedDays: r.investedDays, hasUpRegime: r.hasUpRegime, excessReturnVsBtcTrendCash: r.excessReturnVsBtcTrendCash, maxDrawdown: r.maxDrawdown, btcMaxDrawdown: r.btcMaxDrawdown, holmLower95: h.holmLower95 }) };
   });
   const globalBase = baselineFrom(input.inceptionMs);
@@ -516,7 +630,7 @@ export function runArena(input: ArenaInput): ArenaSummary {
       editRule: EDIT_RULE,
       note: RUBRIC_NOTE,
     },
-    overlapReport: overlapReport(roster.map((c) => c.candidateId), cores.map((c) => c.rec)),
+    overlapReport: overlapReport([...ARENA_ROSTER], cores.map((c) => c.rec), new Set(cores.flatMap((c) => (c.notStarted ? [c.row.candidateId] : [])))),
     roster: rows,
     ...(input.stress ? { stressReference: runStressReference(input.stress.data, roster, engine, input.stress.coverage) } : {}),
     note: ARENA_NOTE,
@@ -536,19 +650,31 @@ export function assertArenaSummary(value: unknown): ArenaSummary {
   if (v.universeId !== "v2") refuse("arena-summary:universe");
   if (!(v.engine?.costBpsPerSide >= ARENA_MIN_COST_BPS) || v.engine.costSensitivityOnly !== false || !(v.engine.executionDelayBars >= 1)) refuse("arena-summary:floors");
   if (!Array.isArray(v.roster) || v.roster.map((r) => r.candidateId).join(",") !== ARENA_ROSTER.join(",")) refuse("arena-summary:roster");
-  const frozen = resolveRoster();
-  for (const [i, r] of v.roster.entries()) {
-    if (r.strategyHash !== frozen[i]!.strategyHash) refuse(`arena-summary:hash:${r.candidateId}`);
+  const frozen = new Map(resolveRoster().map((c) => [c.candidateId as string, c]));
+  const asOfMs = Date.parse(v.asOfBarUtc);
+  for (const r of v.roster) {
+    const weekly = isWeeklyBtcId(r.candidateId);
+    const want0 = weekly ? { hash: WEEKLY_BTC_HASHES[r.candidateId as WeeklyBtcId], start: WEEKLY_BTC_FORWARD_START_UTC } : { hash: frozen.get(r.candidateId)!.strategyHash, start: frozen.get(r.candidateId)!.forwardStartUtc };
+    if (r.strategyHash !== want0.hash) refuse(`arena-summary:hash:${r.candidateId}`);
+    if (weekly) {
+      const fee = r.feeBpsPerSide;
+      if (!(Number.isFinite(r.costBpsPerSide) && r.costBpsPerSide! >= 60 && r.slippageBpsPerSide === 10 && fee === r.costBpsPerSide! - 10 && fee! >= 50)) refuse(`arena-summary:weekly-cost:${r.candidateId}`);
+    } else if (r.costBpsPerSide !== undefined || r.feeBpsPerSide !== undefined || r.slippageBpsPerSide !== undefined) refuse(`arena-summary:cost-keys:${r.candidateId}`);
     if (r.proven !== false || r.liveReady !== false || r.delistedCoverage !== "MISSING" || r.survivorshipDisclosure !== true) refuse(`arena-summary:row-stamps:${r.candidateId}`);
-    if (!QUALIFICATIONS.includes(r.qualificationStatus)) refuse(`arena-summary:qualification:${r.candidateId}`);
+    if (r.qualificationStatus !== NOT_STARTED && !QUALIFICATIONS.includes(r.qualificationStatus)) refuse(`arena-summary:qualification:${r.candidateId}`);
     const own = Date.parse(r.forwardStartUtc);
-    const want = frozen[i]!.forwardStartUtc ? Math.max(Date.parse(frozen[i]!.forwardStartUtc!), Date.parse(v.inceptionBarUtc)) : Date.parse(v.inceptionBarUtc);
+    const want = want0.start ? Math.max(Date.parse(want0.start), Date.parse(v.inceptionBarUtc)) : Date.parse(v.inceptionBarUtc);
     if (!(own === want)) refuse(`arena-summary:forward-start:${r.candidateId}`);
     const bs = r.bootstrap;
     if (!bs || bs.holmFamilySize !== ARENA_ROSTER.length || !(bs.holmRank >= 1 && bs.holmRank <= ARENA_ROSTER.length)) refuse(`arena-summary:holm-family:${r.candidateId}`);
     for (const x of [bs.meanDailyExcess, bs.pValue, bs.ci95.lower, bs.ci95.upper, bs.holmPValue, bs.holmLower95, r.btcMultiple, r.btcMaxDrawdown, r.btcTrendCashReturn, r.excessReturnVsBtcTrendCash, r.forwardDaysTracked]) if (!Number.isFinite(x)) refuse(`arena-summary:nan:${r.candidateId}`);
     if (!(bs.pValue > 0 && bs.pValue <= 1 && bs.holmPValue >= bs.pValue - 1e-9 && bs.holmPValue <= 1) || !Number.isInteger(r.investedDays) || r.investedDays < 0 || typeof r.hasUpRegime !== "boolean") refuse(`arena-summary:bootstrap:${r.candidateId}`);
-    if (qualify({ forwardDaysTracked: r.forwardDaysTracked, investedDays: r.investedDays, hasUpRegime: r.hasUpRegime, excessReturnVsBtcTrendCash: r.excessReturnVsBtcTrendCash, maxDrawdown: r.maxDrawdown, btcMaxDrawdown: r.btcMaxDrawdown, holmLower95: bs.holmLower95 }) !== r.qualificationStatus) refuse(`arena-summary:rubric:${r.candidateId}`);
+    const notStarted = r.qualificationStatus === NOT_STARTED;
+    if (notStarted !== !(asOfMs > own) || (r.regime === NOT_STARTED) !== notStarted) refuse(`arena-summary:not-started:${r.candidateId}`);
+    if (notStarted) {
+      const zero = [r.forwardDaysTracked, r.investedDays, r.forwardReturn, r.maxDrawdown, r.tradeCount, r.rebalanceCount, r.stopExitCount, r.investedWeightAfter, r.heldCountAfter, r.totalFeeFraction, bs.nDays, bs.meanDailyExcess, bs.holmLower95];
+      if (zero.some((x) => x !== 0) || r.cashWeightAfter !== 1 || bs.pValue !== 1 || bs.holmPValue !== 1) refuse(`arena-summary:not-started-values:${r.candidateId}`);
+    } else if (qualify({ forwardDaysTracked: r.forwardDaysTracked, investedDays: r.investedDays, hasUpRegime: r.hasUpRegime, excessReturnVsBtcTrendCash: r.excessReturnVsBtcTrendCash, maxDrawdown: r.maxDrawdown, btcMaxDrawdown: r.btcMaxDrawdown, holmLower95: bs.holmLower95 }) !== r.qualificationStatus) refuse(`arena-summary:rubric:${r.candidateId}`);
     for (const k of ["investedWeightAfter", "cashWeightAfter", "forwardReturn", "excessBtcReturn", "excessEwReturn", "maxDrawdown", "totalFeeFraction"] as const) if (!Number.isFinite(r[k])) refuse(`arena-summary:number:${r.candidateId}:${k}`);
     for (const k of ["heldCountAfter", "tradeCount", "rebalanceCount", "stopExitCount"] as const) if (!(Number.isInteger(r[k]) && r[k] >= 0)) refuse(`arena-summary:count:${r.candidateId}:${k}`);
   }
@@ -565,7 +691,7 @@ export function assertArenaSummary(value: unknown): ArenaSummary {
     const s = v.stressReference;
     if (s.label !== STRESS_LABEL || s.referenceOnly !== true) refuse("arena-summary:stress-label");
     if (!(s.evalConfig.costBpsPerSide >= ARENA_MIN_COST_BPS && s.evalConfig.executionDelayBars >= 1)) refuse("arena-summary:stress-floors");
-    if (s.rows.map((r) => r.candidateId).join(",") !== ARENA_ROSTER.join(",")) refuse("arena-summary:stress-roster");
+    if (s.rows.map((r) => r.candidateId).join(",") !== HOURLY_ROSTER_IDS.join(",")) refuse("arena-summary:stress-roster");
   }
   assertCryptoAggregateOnly(value, "arena-summary");
   if (/"(pair|picks|referenceClose|stopLevel|estQuantity|heldOutEvaluated)"/u.test(JSON.stringify(value))) refuse("arena-summary:per-pair-key");
@@ -585,6 +711,10 @@ export function renderArenaScoreboard(s: ArenaSummary): string {
     `- Universe: ${s.universeId} (${s.universeSize} public spot pairs, names withheld); cost ${s.engine.costBpsPerSide} bps per side; fills delayed ${s.engine.executionDelayBars} bar(s); dry run (no ledger, zero live orders)`,
     `- Benchmarks over the global window (inception to as-of): BTC buy-and-hold ${s.benchmarks.btcBuyAndHoldMultiple.toFixed(4)}x; USD cash ${s.benchmarks.usdCashMultiple.toFixed(4)}x; crypto_btc_trend_cash baseline ${s.benchmarks.btcTrendCashMultiple.toFixed(4)}x; equal-weight universe ${s.benchmarks.ewMultiple.toFixed(4)}x`,
     `- Each strategy is scored from its OWN forward clock (Start column); excess is vs crypto_btc_trend_cash over that window (the baseline: vs BTC buy-and-hold and USD cash). Holm family size ${s.holmFamilySize} (all registered strategies).`,
+    ...(() => {
+      const w = s.roster.find((r) => isWeeklyBtcId(r.candidateId));
+      return w ? [`- Weekly BTC strategies (BTC and USD cash only, daily bars, Sunday decision, next-open fill): ${w.costBpsPerSide} bps per side (${w.feeBpsPerSide} fee + ${w.slippageBpsPerSide} slippage), forward clock ${w.forwardStartUtc}; ${NOT_STARTED} until the as-of bar is after that clock (reported as zeros, still in the Holm family).`] : [];
+    })(),
     "",
     "| Strategy | Hash | Start (UTC) | Days | Invested days | Regime | Invested | Cash | Held | Forward return | vs BTC | vs trend-cash | vs EW | Max drawdown | BTC max drawdown | Trades | Rebalances | Stop exits | Fees | Mean daily excess | Raw p | Holm p | Holm lower 95 | Status |",
     "| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",

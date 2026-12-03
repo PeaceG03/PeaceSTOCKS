@@ -228,7 +228,7 @@ warm-up that starts `2020-11-01T00:00:00Z` (all 720h / 1,440h features are 100% 
 * **One-shot policy.** Once this window has been opened for a candidate (`spentForTuning: true` in the report) `2021-01-01..2024-05-31` is **spent for tuning**: it may never be used to select, tune, re-seed or
   mutate anything. Another candidate may only be added to the allowlist by a reviewed PR, and a positive result is a hypothesis for continued paper tracking only. The daily `crypto_v2_def_seq308` paper tracker is untouched.
 
-## Built-in 5-strategy roster and the forward paper arena (PAPER / RESEARCH ONLY)
+## Built-in 7-strategy roster and the forward paper arena (PAPER / RESEARCH ONLY)
 
 PeaceSTOCKS holds several strategy families and stress-tests and forward-tracks all of them with the same unchanged engine. Nothing here is proven,
 nothing is live-ready, there are zero live orders, and delisted coverage stays MISSING (the 26-pair universe is survivorship-biased).
@@ -280,7 +280,19 @@ At `sharedCashDayFraction >= 0.90` a warning banner states: strategies sharing t
 
 **Cadence variant.** `crypto_v2_def_seq308_weekly` is `crypto_v2_def_seq308` with ONLY `rebalanceEveryBars` 336 -> 168 (hash `655c20b4…5fe4`), `origin: "PRINCIPLED_CADENCE_VARIANT"`, `devDecision: "NOT_DEV_TUNED"`, `holdoutEligible: false`, forward clock 2026-12-03, `proven: false`.
 It is runnable from `crypto-paper-picker.yml`. A `_biweekly` (336 bars) twin is deliberately NOT registered: 336 bars is the base seq308 cadence, so it would be the same spec and hash, not a new strategy; a genuinely slower variant needs an honestly named new id.
-The existing four strategies are untouched (same ids, params, hashes, clock).
+The existing strategies are untouched (same ids, params, hashes, clocks).
+
+**Weekly BTC strategies (`weekly-btc.ts`, arena only).** Two self-contained, BTC-USD + USD cash only, no-leverage, zero-AI strategies registered as arena roster entries 6 and 7 (they are NOT 1h-engine candidates, so they are not in `crypto-paper-picker.yml`; `spec.ts` and all of `src/autoresearch-crypto/` are untouched). Frozen canonical specs, hashes re-verified at module load (any drift fails closed):
+
+| Strategy | Hash | Rule |
+| --- | --- | --- |
+| `crypto_btc_tiered_weekly` (H1) | `057881282dc6991b6237a7a0e2f72e13d9c757a0d01627e4e3e807a65c880ce5` | stateful SMA(200) trend (initialised OFF; ON when close > SMA, OFF when close < 0.95 x SMA) + 13-week (91-day) return > 0; BTC weight 1.0 when both ON, 0.5 when one, 0.0 when neither; at most one weight change per 28 calendar days (measured at the fill bar), except a cut to 0.0 which is always allowed |
+| `crypto_btc_voltarget_weekly` (H2) | `485fe91420f2efb4793a6a7ed3efb36d39c2f6e569b2dc66db4fe24a7e958105` | 30-day SAMPLE (`ddof` 1) std of daily log returns x sqrt(365); weight = min(1, 0.50 / vol); vol non-finite or <= 0 -> weight 0; trade only if abs(target - current drifted weight) > 0.20 |
+
+Timing is 100% causal: a decision is taken only on a completed Sunday 00:00 UTC daily bar using daily bars up to it, and fills at the next daily open (the gap from the previous close is marked with the carried weight). The Monday fill is recognised once the Monday bar has completed. Costs: **60 bps per side** (50 bps fee + 10 bps slippage, stamped `costBpsPerSide` 60 / `feeBpsPerSide` 50 / `slippageBpsPerSide` 10 on each row), never lower; a CLI `cost_bps` above 50 becomes `cost_bps + 10`. Charged on the absolute weight change at every executed change.
+Data is ONE polite public GET of completed daily BTC-USD candles (`granularity=86400`, strict URL allowlist, `redirect: "error"`, no key) anchored at a fixed start (clock minus 230 days) so a run is reproducible; a second GET is only needed once the window exceeds 300 daily bars (from mid-February 2027). Both have `forwardStartUtc` `2026-12-06T00:00:00Z` (the first completed Sunday after merge), `origin: "PRINCIPLED_PRIOR"`, `devDecision: "NOT_DEV_TUNED"`, `proven: false`, `liveReady: false`, `holdoutEligible: false`, `delistedCoverage: "MISSING"`.
+
+**`NOT_STARTED_YET` and mixed clocks.** When the as-of bar is at or before a strategy's `forwardStartUtc` the arena no longer refuses: that strategy is emitted as `qualificationStatus: "NOT_STARTED_YET"`, `regime: "NOT_STARTED_YET"` with zero days, zero invested days, zero return and drawdown, 100% cash and zero trades, while still counting in the Holm family (`m = ARENA_ROSTER.length = 7`) and in the overlap matrix (`overlapDays` 0, `sharedCashDayFraction` null, `dailyReturnCorrelation` null, `note: "NOT_STARTED_YET"`; the all-cash aggregate ignores strategies that have not started). The arena only refuses if EVERY strategy is not started. No weekly daily data is fetched before the clock starts. Fail-closed numerics: `rawTest` neutralises any non-finite input (`pValue` 1, bounds 0) and `qualify()` uses negated comparisons so NaN can never pass a threshold.
 
 **Optional stress table.** `--v3-cache-dir <dir>` (outside the repo, read-only, hash-verified, never modified) adds a historical stress table of the roster on the warm v3 pre-2024 cache, labelled
 `IN_SAMPLE_OR_SPENT_REFERENCE_ONLY`: what-if history on a survivorship-biased universe, not out-of-sample evidence (the window is already spent for `crypto_v2_def_seq308`), no verdict and no status upgrade.
