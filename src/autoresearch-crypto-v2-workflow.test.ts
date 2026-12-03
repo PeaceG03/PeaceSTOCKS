@@ -86,6 +86,25 @@ test(`${V2}: floors validated first, aggregate-only checks before the artifact u
   assert.match(c, /if: \$\{\{ success\(\) \}\}\n\s+uses: actions\/upload-artifact@v4/u);
 });
 
+test(`${V2}: profile input (standard | defensive, default standard), passed only through env:, validated before any fetch, still dispatch-only with zero secrets`, () => {
+  const yml = read(V2);
+  const c = workflowCode(yml);
+  const on = workflowTriggers(yml);
+  assert.match(on, /^ {6}profile:\n {8}description: .*\n {8}type: choice\n {8}required: false\n {8}default: standard\n {8}options:\n {10}- standard\n {10}- defensive\n/mu);
+  assert.deepEqual([...on.matchAll(/^ {10}- (\w+)$/gmu)].map((m) => m[1]), ["standard", "defensive"], "exactly the two profiles");
+  assert.equal([...c.matchAll(/PROFILE: \$\{\{ inputs\.profile \}\}/gu)].length, 2, "validated and used via env only");
+  assert.match(c, /case "\$PROFILE" in standard \| defensive\) ;; \*\) echo "::error::profile must be standard or defensive"; exit 1 ;; esac/u);
+  assert.match(c, /--execution-delay-bars "\$DELAY_BARS" \\\n\s+--profile "\$PROFILE" \\\n\s+--run-id "\$RUN_ID"/u);
+  assert.ok(c.indexOf('case "$PROFILE"') < c.indexOf("v2-sync-cli.ts"), "profile validated before any fetch");
+  assert.doesNotMatch(c.replace(/PROFILE: \$\{\{ inputs\.profile \}\}/gu, ""), /inputs\.profile/u, "no other use of the input");
+  assert.doesNotMatch(on, /^ {2}(schedule|push|pull_request|pull_request_target|workflow_run|repository_dispatch):/mu);
+  assert.doesNotMatch(c, /secrets\./u);
+  // the defensive profile cannot soften a floor: the cost / delay / budget validation is unchanged and the 50 bps default stays
+  assert.match(c, /default: "50"/u);
+  assert.match(c, /if \[ "\$COST_BPS" -lt 35 \]/u);
+  assert.match(c, /if \[ "\$DELAY_BARS" -lt 1 \]/u);
+});
+
 test("tests.yml verifies both crypto ledgers against main; the v1 crypto workflow is not wired to v2", () => {
   const tests = readFileSync(new URL("tests.yml", DIR), "utf8");
   assert.match(tests, /run: pnpm -s exec tsx src\/autoresearch-crypto-ledger-check\.ts origin\/main/u);

@@ -23,6 +23,9 @@
  *                            true range uses the previous close only when that bar is valid
  *   dvol_surge_24h_168h      ln((D24 + 1) / (D168 + 1)), D24 = USD volume (close x volume) over the last 24h and
  *                            D168 = the 168h mean scaled to 24h; floored at -5 (at most ln 7 = 1.95)
+ *   downside_vol_168h        7-day realized downside semideviation: sqrt(mean over the trailing 168 valid 1-bar log returns
+ *                            of min(r, 0)^2) (>= 0; only negative returns contribute; needs >= 80% return coverage)
+ *   drawdown_336h            close(t) / max(close[t-335..t]) - 1 in [-1, 0] (>= 80% valid coverage; NaN during warm-up)
  * Regime features (benchmark only): btc_trend_{168,336,720,1440}h = close(t) / SMA_h(close)(t) - 1, and
  *   btc_dd_720h = close(t) / max(close over the trailing 720h valid bars) - 1, in [-1, 0] (risk-on when >= a
  *   negative threshold, so a deep drawdown switches the strategy to cash; a missing value is risk-off).
@@ -56,8 +59,14 @@ export const CRYPTO_FEATURES = [
   "breakout_336h",
   "atr_pullback_72h",
   "dvol_surge_24h_168h",
+  "downside_vol_168h",
+  "drawdown_336h",
 ] as const;
 export type CryptoFeature = (typeof CRYPTO_FEATURES)[number];
+/** Defensive-profile-only features (valid in any spec, but the standard search profile never proposes them: its RNG stream is unchanged). */
+export const DEFENSIVE_ONLY_FEATURES = ["downside_vol_168h", "drawdown_336h"] as const;
+/** The 22 features the standard (default) search profile draws from, in their original order. */
+export const STANDARD_SEARCH_FEATURES: readonly CryptoFeature[] = CRYPTO_FEATURES.filter((f) => !(DEFENSIVE_ONLY_FEATURES as readonly string[]).includes(f));
 export const REGIME_FEATURES = ["btc_trend_168h", "btc_trend_336h", "btc_trend_720h", "btc_trend_1440h", "btc_dd_720h"] as const;
 export type RegimeFeature = (typeof REGIME_FEATURES)[number];
 export const MAX_LOOKBACK_HOURS = 1440;
@@ -71,6 +80,8 @@ export const NEW_FEATURE_LOOKBACK_HOURS = {
   atr_pullback_72h: 72,
   dvol_surge_24h_168h: 168,
   btc_dd_720h: 720,
+  downside_vol_168h: 168,
+  drawdown_336h: 336,
 } as const;
 export const RESID_BETA_CLAMP = 3;
 export const BETA_MIN_BENCH_VARIANCE = 1e-12;
@@ -332,6 +343,19 @@ function drawdownFromMax(close: Float64Array, valid: Uint8Array, h: number): Flo
   return out;
 }
 
+/**
+ * Realized downside semideviation over the trailing h bars: sqrt(mean(min(r, 0)^2)) over the finite 1-bar log returns
+ * (positive returns count as 0 but still count toward coverage). Needs a valid bar t and >= 80% return coverage; NaN otherwise.
+ */
+function downsideSemideviation(r: Float64Array, h: number, valid: Uint8Array): Float64Array {
+  const neg = r.map((x) => (Number.isFinite(x) ? Math.min(0, x) : Number.NaN));
+  const { sq, cnt } = rolling(neg, h);
+  const out = nanArr(r.length);
+  const need = Math.max(2, Math.ceil(MIN_WINDOW_COVERAGE * h));
+  for (let t = h - 1; t < r.length; t += 1) if (valid[t] && cnt[t]! >= need) out[t] = Math.sqrt(Math.max(0, sq[t]! / cnt[t]!));
+  return out;
+}
+
 function trend(close: Float64Array, valid: Uint8Array, h: number): Float64Array {
   const c = close.map((x, t) => (valid[t] ? x : Number.NaN));
   const sma = rollingMean(c, h, valid);
@@ -377,6 +401,8 @@ export function computeCryptoFeatures(d: CryptoColumnar): CryptoFeatureSet {
     values.breakout_336h.push(breakoutPosition(close, high, low, v, b(336)));
     values.atr_pullback_72h.push(atrPullback(close, high, low, v, b(72)));
     values.dvol_surge_24h_168h.push(dollarVolumeSurge(close, volume, v, b(24), b(168)));
+    values.downside_vol_168h.push(downsideSemideviation(r, b(168), v));
+    values.drawdown_336h.push(drawdownFromMax(close, v, b(336)));
   }
   return {
     values,

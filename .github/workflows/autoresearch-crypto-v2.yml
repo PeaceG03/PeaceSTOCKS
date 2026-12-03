@@ -29,6 +29,14 @@ on:
         description: "Fill delay in bars after the signal bar close (refused below 1; 15m bars require >= 2)"
         required: false
         default: "1"
+      profile:
+        description: "Search profile: standard (default, unchanged) or defensive (opt-in bear-market-safe: 100% cash risk-off, mandatory stop, drawdown breaker, exit on regime-off)"
+        type: choice
+        required: false
+        default: standard
+        options:
+          - standard
+          - defensive
 permissions:
   contents: read
 concurrency:
@@ -59,8 +67,10 @@ jobs:
           SEED: ${{ inputs.seed }}
           COST_BPS: ${{ inputs.cost_bps }}
           DELAY_BARS: ${{ inputs.execution_delay_bars }}
+          PROFILE: ${{ inputs.profile }}
         run: |
           set -euo pipefail
+          case "$PROFILE" in standard | defensive) ;; *) echo "::error::profile must be standard or defensive"; exit 1 ;; esac
           for v in "$MAX_TRIALS" "$MAX_SECONDS" "$SEED" "$COST_BPS" "$DELAY_BARS"; do
             if ! [[ "$v" =~ ^[0-9]{1,6}$ ]]; then echo "::error::inputs must be plain integers"; exit 1; fi
           done
@@ -92,6 +102,7 @@ jobs:
           SEED: ${{ inputs.seed }}
           COST_BPS: ${{ inputs.cost_bps }}
           DELAY_BARS: ${{ inputs.execution_delay_bars }}
+          PROFILE: ${{ inputs.profile }}
           RUN_ID: gha-${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -106,6 +117,7 @@ jobs:
             --max-seconds "$MAX_SECONDS" \
             --cost-bps "$COST_BPS" \
             --execution-delay-bars "$DELAY_BARS" \
+            --profile "$PROFILE" \
             --run-id "$RUN_ID"
       - name: Verify run ledger and extract new trial lines
         run: |

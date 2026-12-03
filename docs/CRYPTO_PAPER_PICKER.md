@@ -105,3 +105,37 @@ The opt-in 26-pair universe now has its own dev search, with **zero change to v1
 * Point-in-time: a pair listed mid-window is never eligible before `firstValidBarIndex + 168h` (and its term lookbacks); bars are never forward-filled. Results are exploratory only
   (delisted coverage MISSING, survivorship disclosed), never proven.
 * `autoresearch-crypto.yml` is untouched.
+
+## Spent holdout window and the defensive search profile
+
+**The `2026-08-27..2026-11-20` crypto holdout window is now SPENT.** The one-shot sealed holdout for `crypto_v2_seq390` (strategy hash `ae471fa3…15e4`, 26-pair v2 universe,
+50 bps/side, 1-bar delay) ran as workflow run **46996231285** and returned `EXPLORATORY_HOLDOUT_NO_SUPPORT`: total return **-31.58%** versus BTC buy-and-hold **-25.95%**,
+`excessBtcSharpe` **-1.161** (net Sharpe -3.64, max drawdown 34.8%, 20 trades, excess-vs-BTC PSR 0.28, 2 of 4 months positive). It is an aggregate-only result; the candidate is
+not promoted and stays exploratory (`proven: false`, delisted coverage MISSING, survivorship disclosed).
+
+Consequences, none of which relax any gate:
+
+* The sealed window can never be used again as an out-of-sample test. Any strategy tuned after reading that result (including everything in the defensive profile below) has seen it.
+* A new defensive strategy must therefore prove itself **only** on (1) the dev window (`2024-06-01..2026-08-26`, through the normal budget-capped, gate-judged search; DSR >= 0.5,
+  Holm p <= 0.5, objective `excessBtcSharpe`, 50 bps/side default cost, delay >= 1 bar) and (2) **strictly forward live paper tracking from `2026-11-21` onward**
+  (`>= 2026-11-21`, the paper inception; candles inside the spent window are used only as feature warm-up, never as performance).
+* No new holdout is created or "re-sealed" here; a fresh sealed window would need its own pre-registration and Auditor approval.
+
+### Opt-in defensive profile (`--profile defensive`, default `standard`)
+
+Added without changing any hash, ledger, cache key or default behaviour (all four frozen candidates keep their exact hashes; a simulator run with the new fields omitted or false is
+bit-identical to before):
+
+* **Dual bear-regime circuit breaker.** `regimeFilter.maxBtcDrawdown720h` (optional, `[-0.30, -0.02]`): AND-gate on top of the trend / breadth gate. Whenever `btc_dd_720h` is below it
+  (or missing) the regime is strictly RISK_OFF even if `btc_trend_168h` bounces. Omitted from the canonical spec when null.
+* **Immediate regime-off exit.** `regimeFilter.exitOnRegimeOff` (optional boolean): a risk-off bar queues the risk-off target (cash) at once. It still honours the exact execution delay
+  (fill at the open of `t+1`) and the 50 bps/side fee, and, like a stop exit, overrides `rebalanceEveryBars`, `minHoldBars` and the turnover band. An identical in-flight order is never
+  re-delayed. Omitted from the canonical spec when false. The paper picker reflects both: `regime`, `drawdownBreaker` and `regimeExit` on the private sheet and the
+  `REGIME_RISK_OFF_EXIT` action reason (the aggregate summary schema is unchanged).
+* **Two causal defensive features** (bars `<= t` only, NaN during warm-up, never forward-filled): `downside_vol_168h` (7-day realized downside semideviation of hourly returns,
+  negative returns only) and `drawdown_336h` (`close[t] / max(close[t-335..t]) - 1`, `<= 0`). The standard profile never proposes them, so its RNG stream is unchanged.
+* **Defensive search profile.** `SearchProfile = "standard" | "defensive"` (`defensive.ts`). In `defensive`, `assertDefensiveSpec` runs on every seed and every generated candidate:
+  `riskOffBtcWeight === 0` (100% cash in bear regimes) and `btcCoreWeight === 0`; stop mode `fixed` / `trailing` with `pct` in `[0.08, 0.20]`; regime filter enabled on
+  `btc_trend_168h` / `btc_trend_720h` (or `btc_dd_720h`) with `maxBtcDrawdown720h` in `[-0.20, -0.10]` and `exitOnRegimeOff: true`; any `vol_168h` / `downside_vol_168h` term has a
+  **negative** weight. Eight defensive seed templates live in `seeds.ts` (`DEFENSIVE_SEED_TEMPLATES`). `v2-cli.ts run --profile <standard|defensive>` and a `profile` choice input in
+  `autoresearch-crypto-v2.yml` (default `standard`; passed through `env:`, zero secrets, still `workflow_dispatch` only) select it. **Not dispatched in this PR.**

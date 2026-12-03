@@ -79,7 +79,10 @@ export interface RebalanceContext {
   stopped: ReadonlySet<number>;
 }
 
-/** Regime gate at completed bar t: BTC trend >= threshold and, when set, breadth_720h >= breadthThreshold. */
+/**
+ * Regime gate at completed bar t: BTC trend >= threshold and, when set, breadth_720h >= breadthThreshold and, when set,
+ * the circuit breaker btc_dd_720h >= maxBtcDrawdown720h (a missing value is risk-off, like every other gate).
+ */
 export function regimeRiskOff(f: CryptoFeatureSet, spec: CryptoStrategySpec, t: number): boolean {
   if (!spec.regimeFilter.enabled) return false;
   const reg = f.regime[spec.regimeFilter.feature][t]!;
@@ -88,6 +91,11 @@ export function regimeRiskOff(f: CryptoFeatureSet, spec: CryptoStrategySpec, t: 
   if (bt !== null) {
     const br = f.breadth_720h[t]!;
     if (!(Number.isFinite(br) && br >= bt)) return true;
+  }
+  const maxDd = spec.regimeFilter.maxBtcDrawdown720h;
+  if (maxDd !== undefined && maxDd !== null) {
+    const dd = f.regime.btc_dd_720h[t]!;
+    if (!(Number.isFinite(dd) && dd >= maxDd)) return true;
   }
   return false;
 }
@@ -236,6 +244,8 @@ export interface SimBarState {
   rebalanceSignal: boolean;
   rebalanced: boolean;
   riskOff: boolean | null;
+  /** Present (true) only when `exitOnRegimeOff` queued an immediate risk-off exit on this bar. */
+  regimeExit?: boolean;
 }
 
 interface Pending {
@@ -395,6 +405,33 @@ export function simulateCryptoWindow(
         pend = next;
       }
     }
+    // 5b. optional immediate regime-off exit: a risk-off close queues the risk-off target for open(t + delay) (same delay and fee as any
+    // order), regardless of rebalanceEveryBars, minHoldBars and the turnover band. An identical order already in flight is kept, never re-delayed.
+    let regimeExitNow = false;
+    if (spec.regimeFilter.exitOnRegimeOff === true && !rebalancedNow && t + delay <= toBar && regimeRiskOff(f, spec, t)) {
+      const drift = h.map((x) => x / V);
+      const { target } = targetWeightsAt(d, f, spec, t, { drift, ageBars: entryBar.map((e) => (Number.isFinite(e) ? t - e : Number.NaN)), stopped: stopPending });
+      for (const i of stopPending) target[i] = 0;
+      const next = new Map<number, Pending>();
+      let fresh = false;
+      target.forEach((x, i) => {
+        if (stopPending.has(i)) next.set(i, pend.get(i)!);
+        else if (Math.abs(x - drift[i]!) > 1e-9) {
+          const inFlight = pend.get(i);
+          if (inFlight && Math.abs(inFlight.target - x) <= 1e-9) next.set(i, inFlight);
+          else {
+            next.set(i, { target: x, execBar: t + delay });
+            fresh = true;
+          }
+        }
+      });
+      if (fresh) {
+        rebalances += 1;
+        regimeExitNow = true;
+        riskOffNow = true;
+        pend = next;
+      }
+    }
     if (opts.observe)
       opts.observe({
         t,
@@ -407,6 +444,7 @@ export function simulateCryptoWindow(
         rebalanceSignal: signalled,
         rebalanced: rebalancedNow,
         riskOff: riskOffNow,
+        ...(regimeExitNow ? { regimeExit: true } : {}),
       });
     if (opts.keepWeights) {
       weightLog.push(h.map((x) => x / V));
