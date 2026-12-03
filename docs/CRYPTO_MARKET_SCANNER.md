@@ -76,6 +76,50 @@ risk to stop, net reward and net risk/reward to the mid target, round-trip fees,
 stabilizing, then `riskRewardToMidNet × log10(medianDollarVol30d)`, ties by `productId`. The pick list is capped at
 `max-candidates`; totals and screened-out counts are always complete.
 
+## Cost model (Lane 1 R:R and break-even)
+
+The screen itself is fee-only (`netReboundRoom*` use the round-trip fee, `2 x costBps / 10000`) so it stays comparable and testable.
+Every shown pick additionally carries a full cost model:
+
+- `spreadPct = (ask - bid) / mid` from the public `GET /products/<ID>-USD/ticker` (`spreadSource: COINBASE_TICKER`), requested
+  **only for the shown candidates / watchlist rows** (polite, retried, strict allowlist `/products/<ID>-USD/ticker`). If the call fails or
+  `0 < bid <= ask` does not hold, the conservative `0.0020` (20 bps) is used (`FALLBACK_CONSERVATIVE`). Never fatal.
+- `slippagePct = clamp(0.0005 * sqrt(notionalUsd / 10000) * sqrt(1e6 / max(volume24hUsd, 250000)), 0.0002, 0.01)`, round trip (both sides
+  combined). An estimate, not a quote: bigger orders and thinner volume cost more.
+- `totalRoundTripCostPct = roundTripFeePct + spreadPct + slippagePct`;
+  `breakEvenGrossMovePct = total / (1 - total)`, so `(1 + move) * (1 - total) = 1`.
+- `riskRewardToMidNet = (rewardToMidGross - total) / (stopDistance + total)` (same total in numerator and denominator).
+  Ranking among the shown rows uses this value after the live spread is applied.
+
+## Random-selection control (`cli.ts control`)
+
+```
+pnpm -s exec tsx src/crypto-market-scanner/cli.ts control --out-dir /tmp/scanner-control \
+  --cost-bps 50 --min-volume-24h-usd 1000000 --draws 200 --seed 42 [--horizons 5,10,14]
+```
+
+Writes `scanner-control-<asOf>.json` / `.md`. It reuses the daily history discovery already fetched (300 completed bars per pair from
+the single candle request, no extra candle calls) and replays the **exact live screen** (`evaluateDipRebound`) on every historical scan
+date with >= 30 bars behind it. Signal sees bars `<= scan day` only; entry is the open of the next bar (execution delay 1), exit is the
+close `H` days after entry; net return = gross - round-trip fee - 20 bps spread floor - slippage estimate (notional $10,000).
+On each date the `k` `STABILIZING_CANDIDATE` picks are compared with `draws` random picks of the same count from the **same screened-in
+set** (stabilizing + falling-knife, `n` pairs) and the same `H` (default 5, 10, 14), drawn without replacement with a deterministic
+FNV-1a / mulberry32 seed.
+
+Inference is **clustered by scan date**: each date contributes one number (stabilizing mean minus mean of the draws), so coins that
+share a date are never treated as independent. Reported per `H`: `scanDateCount` (k >= 1), `nonTrivialDateCount` (1 <= k < n),
+mean stabilizing / random-control net returns, `meanDateExcessReturn`, standard error, t-stat, 95% CI (Student t, df = dates - 1), a
+non-overlapping subset (greedy, stride `H + 1` days so holding windows never overlap) with `effectiveN`, its own excess / t / CI, the
+non-trivial-dates-only statistics, and the draw distribution (mean, p05..p95, share of control portfolios at least as good as the
+stabilizing rule). The stamp `survivorshipBiasNote: UPPER_BOUND_ONLY` is always present: only today's listed pairs are replayed.
+
+## Lane isolation
+
+Lane 1 (discovery, dip-rebound, tickers) and Lane 2 (arena) run in independent `try/catch` blocks. If one fails the other still
+renders; the failed lane is stamped `{ status: "UNAVAILABLE", error: "<sanitized, <= 200 chars>" }` in the JSON, a banner appears in the
+Markdown and the report has `partialFailure: true` (exit 0). If both fail the error report is still written and the CLI exits 1.
+`cli.ts check` accepts valid partial reports and still enforces `proven: false`, `liveReady: false` and every invariant.
+
 ## Lane 2: long-term swing arena
 
 Reuses `runArena` (read-only, dry run) on the v2 hourly window fetched once through the existing scanner. The nested
