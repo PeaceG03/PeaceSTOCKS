@@ -94,9 +94,17 @@ test(`${V2}: profile input (standard | defensive, default standard), passed only
   assert.deepEqual([...on.matchAll(/^ {10}- (\w+)$/gmu)].map((m) => m[1]), ["standard", "defensive"], "exactly the two profiles");
   assert.equal([...c.matchAll(/PROFILE: \$\{\{ inputs\.profile \}\}/gu)].length, 2, "validated and used via env only");
   assert.match(c, /case "\$PROFILE" in standard \| defensive\) ;; \*\) echo "::error::profile must be standard or defensive"; exit 1 ;; esac/u);
-  assert.match(c, /--execution-delay-bars "\$DELAY_BARS" \\\n\s+--profile "\$PROFILE" \\\n\s+--run-id "\$RUN_ID"/u);
+  assert.match(c, /--execution-delay-bars "\$DELAY_BARS" \\\n\s+--profile "\$PROFILE" \\\n\s+--prior-trials "\$PRIOR_TRIALS" \\\n\s+--run-id "\$RUN_ID"/u);
   assert.ok(c.indexOf('case "$PROFILE"') < c.indexOf("v2-sync-cli.ts"), "profile validated before any fetch");
   assert.doesNotMatch(c.replace(/PROFILE: \$\{\{ inputs\.profile \}\}/gu, ""), /inputs\.profile/u, "no other use of the input");
+  // prior_trials floor 1600, env-only, validated before any fetch; cache key unchanged
+  assert.match(on, /\n {6}prior_trials:\n(?: {8}.*\n)*? {8}default: "1600"\n/u);
+  assert.equal([...c.matchAll(/PRIOR_TRIALS: \$\{\{ inputs\.prior_trials \}\}/gu)].length, 2, "validated and used via env only");
+  assert.match(c, /if \[ "\$PRIOR_TRIALS" -lt 1600 \]; then .*exit 1; fi/u);
+  assert.doesNotMatch(c.replace(/PRIOR_TRIALS: \$\{\{ inputs\.prior_trials \}\}/gu, ""), /inputs\.prior_trials/u, "no other use of prior_trials");
+  assert.match(c, /for v in "\$MAX_TRIALS" "\$MAX_SECONDS" "\$SEED" "\$COST_BPS" "\$DELAY_BARS" "\$PRIOR_TRIALS"/u);
+  const key = /key: (autoresearch-crypto-v2-[^\n]+)\n/u.exec(c)![1]!;
+  assert.equal(key, "autoresearch-crypto-v2-v1-${{ hashFiles('src/autoresearch-crypto/universe.ts', 'src/autoresearch-crypto/v2-sync-cli.ts', 'src/autoresearch-crypto/config.ts', 'src/autoresearch-crypto/coinbase-client.ts', 'src/autoresearch-crypto/columnar-cache.ts') }}", "v2 cache key is byte-identical");
   assert.doesNotMatch(on, /^ {2}(schedule|push|pull_request|pull_request_target|workflow_run|repository_dispatch):/mu);
   assert.doesNotMatch(c, /secrets\./u);
   // the defensive profile cannot soften a floor: the cost / delay / budget validation is unchanged and the 50 bps default stays

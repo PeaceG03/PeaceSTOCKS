@@ -7,6 +7,7 @@ import test from "node:test";
 import type { CryptoColumnar } from "../autoresearch-crypto/columnar-cache";
 import { computeCryptoFeatures } from "../autoresearch-crypto/features";
 import { assertDefensiveSpec } from "../autoresearch-crypto/defensive";
+import { CRYPTO_SEED_TEMPLATES, DEFENSIVE_SEED_TEMPLATES } from "../autoresearch-crypto/seeds";
 import { regimeRiskOff, simulateCryptoWindow } from "../autoresearch-crypto/simulator";
 import { canonicalizeCryptoSpec, hashCryptoSpec, validateCryptoSpec } from "../autoresearch-crypto/spec";
 import { resolveUniverse, UNIVERSE_V2 } from "../autoresearch-crypto/universe";
@@ -39,6 +40,16 @@ test("crypto_v2_def_seq308: registered with the exact canonical hash of the arti
   assert.ok((CANDIDATE_IDS as readonly string[]).includes(ID));
   assert.equal(FROZEN_CANDIDATES.length, CANDIDATE_IDS.length);
   assert.equal(FROZEN_CANDIDATES.at(-1)!.id, ID);
+});
+
+test("no defensive (or standard) seed hash matches crypto_v2_def_seq308 or any other registered candidate", () => {
+  const frozen = new Set(FROZEN_CANDIDATES.map((c) => c.strategyHash));
+  assert.ok(frozen.has(H308));
+  assert.equal(frozen.size, CANDIDATE_IDS.length);
+  for (const t of [...DEFENSIVE_SEED_TEMPLATES, ...CRYPTO_SEED_TEMPLATES]) {
+    const h = hashCryptoSpec(t.spec);
+    assert.ok(!frozen.has(h), `${t.name} reuses ${h.slice(0, 8)}`);
+  }
 });
 
 test("crypto_v2_def_seq308: v2 default universe, exploratory / paper-only stamps, never proven, not eligible for the spent holdout", () => {

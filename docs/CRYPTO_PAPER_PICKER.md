@@ -45,6 +45,20 @@ paper (as-of / inception >= 2026-11-21 only)** and is **not eligible for the sea
 and it is not listed in `autoresearch-crypto-holdout.yml`. It is selectable in `crypto-paper-picker.yml` only. Default cost is 50 bps/side and `execution_delay_bars` is 1. The same run cut the median total cost
 fraction of the 400 defensive trials from 31.97% (run 47002943887) to 16.23% and the median annualized turnover from 44.8 to 22.7.
 
+### Discarded false KEEP on run 47013054606 (unearned N=1 DSR / Holm)
+
+A later `profile=defensive` v2 dev search (run **47013054606**) re-seeded this exact spec as defensive seed 0 on a **fresh temp copy** of the empty committed
+v2 ledger (`existingLedgerCount = 0`). TrialSeq 0 was therefore judged at `cumulativeSearchTrials = 1`. Path metrics were bit-identical to run 47007048557 seq 308
+(+128.86% net, netSharpe 1.914, excessBtcSharpe +0.934, maxDD 16.34%, 4/5 folds), but at N=1 the deflated Sharpe was 0.867 and Holm p was 0.132, so the trial was
+logged `EXPLORATORY_KEEP` and written as `championStrategyHash = 77b6f920…57a8`. **This KEEP is unearned and discarded.** The same path at trialSeq 308 of 400
+(run 47007048557) had already failed DSR (0.037) and Holm (p = 1), and 28 later tied-path mutants in run 47013054606 also failed those gates once N was larger.
+No status is upgraded; the candidate remains exploratory / paper-forward only (`proven: false`, `heldOutEvaluated: false`, `delistedCoverage: "MISSING"`). The spent
+`2026-08-27..2026-11-20` holdout was not opened.
+
+Remediation: `seq 308` was **removed from defensive seed 0** (no defensive seed may re-use a prior dev winner or any registered candidate hash), and the v2 CLI / workflow
+now enforce **`V2_PRIOR_TRIALS_FLOOR = 1600`** (the four completed 400-trial v2 dev runs: `46990942110`, `47002943887`, `47007048557`, `47013054606`). On a fresh temp
+ledger, `cumulativeSearchTrials` starts at 1601, never 1. `--prior-trials` below 1600 is refused. Judge thresholds themselves are unchanged (DSR >= 0.5, Holm p <= 0.5).
+
 ## Honest gates (unchanged)
 
 `excessBtcSharpe` stays the objective, DSR >= 0.5 and Holm p <= 0.5 stay the gates, and **50 bps per side is the default
@@ -178,7 +192,7 @@ No gate, cost floor or delay floor changed (`judge.ts` is untouched). Nothing he
   `rel_btc_720h` (`mom_h(pair) - mom_h(BTC)`, the same simple-return convention as `rel_btc_24h` / `rel_btc_168h`), `breakout_720h` (the `breakout_336h` formula over 720 bars) and
   `downside_adj_mom_336h` (`mom_336h / (downside_vol_168h x sqrt(336))`, the `vol_adj_mom_*` scaling and `> 0` guard, NaN otherwise). Every window is <= 720h, inside the 1,440h embargo.
 * The defensive profile explores the breadth gate (`regimeFilter.breadthThreshold`, on `breadth_720h`) in {off, 0.3, 0.4, 0.5, 0.6} and `topK` in {2, 3, 4, 5} (the per-name cap is lifted just enough that the book stays investable).
-  All `assertDefensiveSpec` invariants are unchanged. The 8 defensive seeds are the seq 308 spec plus diverse breakout / relative-strength / downside-adjusted / residual-momentum books (topK 2..5, equal and inverse-vol,
+  All `assertDefensiveSpec` invariants are unchanged. The 8 defensive seeds are diverse breakout / relative-strength / downside-adjusted / residual-momentum / residual-trend books (seed 0 is a principled residual+trend book, **not** a re-seeded copy of seq 308) (topK 2..5, equal and inverse-vol,
   240h and 336h cadence, 10-18% fixed / trailing stops, buffers, cooldowns, one breadth-gated seed).
 * Spec guard: `maxBtcDrawdown720h + regimeExitBuffer > 0` is refused (`btc_dd_720h` is never above 0, so the risk-on bar could never be reached again); the boundary `== 0` is allowed. The same refusal applies when the
   regime feature itself is `btc_dd_720h` and `threshold + regimeExitBuffer > 0`.
