@@ -108,7 +108,7 @@ test("crypto_v2_def_seq308: only the picker workflow lists it (dispatch-only, ze
   const dir = new URL("../../.github/workflows/", import.meta.url);
   const picker = readFileSync(new URL("crypto-paper-picker.yml", dir), "utf8");
   assert.match(picker, /- crypto_seq387\n {10}- crypto_v2_seq390\n {10}- crypto_v2_def_seq308\n/u);
-  assert.match(picker, /crypto_seq364\|crypto_seq100\|crypto_seq387\|crypto_v2_seq390\|crypto_v2_def_seq308\|crypto_btc_trend_cash\|crypto_btc_core_def_alts\|crypto_dual_mom_majors\) ;;/u);
+  assert.match(picker, /crypto_seq364\|crypto_seq100\|crypto_seq387\|crypto_v2_seq390\|crypto_v2_def_seq308\|crypto_btc_trend_cash\|crypto_btc_core_def_alts\|crypto_dual_mom_majors\|crypto_v2_def_seq308_weekly\) ;;/u);
   assertDispatchOnly("crypto-paper-picker.yml", picker);
   assert.doesNotMatch(workflowCode(picker), /secrets\.|--universe/u);
   assert.match(workflowTriggers(picker), /\n {6}cost_bps:\n(?: {8}.*\n)*? {8}default: "50"\n/u);

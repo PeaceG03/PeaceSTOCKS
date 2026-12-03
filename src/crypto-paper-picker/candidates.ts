@@ -10,6 +10,7 @@
  * is paper-forward-only (inception >= 2026-11-21) and is NOT eligible for the already-spent 2026-08-27..2026-11-20 sealed holdout.
  * `crypto_btc_trend_cash`, `crypto_btc_core_def_alts` and `crypto_dual_mom_majors` are fixed a-priori specifications (`origin: "PRINCIPLED_PRIOR"`,
  * `devDecision: "NOT_DEV_TUNED"`, no trialSeq / source run): no dev search ever scored or selected them. Same v2 / paper-only / not-holdout-eligible stamps.
+ * `crypto_v2_def_seq308_weekly` is `crypto_v2_def_seq308` with only the rebalance cadence changed (168 instead of 336 bars): `PRINCIPLED_CADENCE_VARIANT`, own forward clock 2026-12-03.
  */
 import { readFileSync } from "node:fs";
 import { DEFAULT_COST_BPS_PER_SIDE, DELISTED_COVERAGE, SURVIVORSHIP_DISCLOSURE, VENUE } from "../autoresearch-crypto/config";
@@ -26,6 +27,7 @@ export const CANDIDATE_IDS = [
   "crypto_btc_trend_cash",
   "crypto_btc_core_def_alts",
   "crypto_dual_mom_majors",
+  "crypto_v2_def_seq308_weekly",
 ] as const;
 export type CandidateId = (typeof CANDIDATE_IDS)[number];
 export const DEFAULT_CANDIDATE: CandidateId = "crypto_seq364";
@@ -47,7 +49,11 @@ export interface FrozenCandidate {
   /** `NOT_DEV_TUNED`: a fixed a-priori specification that no dev search ever scored or selected. */
   devDecision: "EXPLORATORY_REJECT_GATE" | "NOT_DEV_TUNED";
   /** Only the principled-prior candidates set this; omitted = a frozen dev-search winner (as before). */
-  origin?: "PRINCIPLED_PRIOR";
+  origin?: "PRINCIPLED_PRIOR" | "PRINCIPLED_CADENCE_VARIANT";
+  /** Cadence variants only: the frozen candidate whose spec this is a copy of, with ONLY `rebalanceEveryBars` changed (zero sweep). */
+  cadenceVariantOf?: CandidateId;
+  /** Arena forward clock start (UTC). Omitted = the paper inception (`2026-11-21T00:00:00Z`) as before. Any spec edit needs a NEW id and a new clock. */
+  forwardStartUtc?: string;
   paperOnly: true;
   exploratory: true;
   proven: false;
@@ -350,11 +356,27 @@ export function assertFrozenCandidates(list: readonly FrozenCandidate[]): void {
     if (c.exploratory !== true || c.proven !== false || c.delistedCoverage !== "MISSING" || c.survivorshipDisclosure !== true) refuse(`candidate:${c.id}:stamps`);
   }
 }
-export const FROZEN_CANDIDATES: readonly FrozenCandidate[] = RAW;
+/**
+ * Cadence variants (`origin: "PRINCIPLED_CADENCE_VARIANT"`): a structural copy of a frozen candidate with ONLY `rebalanceEveryBars` changed. No sweep, no
+ * dev scoring: a single a-priori value each, new strategy id, own forward clock, own hash (verified at load by `assertFrozenCandidates`).
+ * `crypto_v2_def_seq308` already rebalances every 336 bars (14 days), so a 336-bar copy would be spec-identical (same hash) and is NOT registered.
+ */
+function cadenceVariant(baseId: CandidateId, id: CandidateId, rebalanceEveryBars: CryptoStrategySpec["rebalanceEveryBars"], strategyHash: string, forwardStartUtc: string): FrozenCandidate {
+  const base = RAW.find((c) => c.id === baseId);
+  if (!base) return refuse(`cadence-base:${baseId}`);
+  const spec = JSON.parse(JSON.stringify(base.spec)) as CryptoStrategySpec;
+  spec.rebalanceEveryBars = rebalanceEveryBars;
+  return { ...base, id, trialSeq: null, sourceRunId: null, strategyHash, spec, devDecision: "NOT_DEV_TUNED", origin: "PRINCIPLED_CADENCE_VARIANT", cadenceVariantOf: baseId, forwardStartUtc, holdoutEligible: false };
+}
+const VARIANTS: readonly FrozenCandidate[] = [cadenceVariant("crypto_v2_def_seq308", "crypto_v2_def_seq308_weekly", 168, "655c20b4bb60888f2fc5375f31303009a60d6d87715ba1683060add2c5c15fe4", "2026-12-03T00:00:00Z")];
+
+export const FROZEN_CANDIDATES: readonly FrozenCandidate[] = [...RAW, ...VARIANTS];
 assertFrozenCandidates(FROZEN_CANDIDATES);
 
 export interface ResolvedCandidate {
   candidateId: string;
+  /** Arena forward clock start; omitted = the paper inception. */
+  forwardStartUtc?: string;
   strategyHash: string;
   spec: CryptoStrategySpec;
   universe: UniverseId;
@@ -390,7 +412,7 @@ export function resolveCandidate(input: { candidate?: string; specFile?: string;
   }
   const c = frozenCandidate(input.candidate ?? DEFAULT_CANDIDATE);
   if (input.expectedHash !== undefined && input.expectedHash !== c.strategyHash) refuse("expected-hash-mismatch");
-  return { candidateId: c.id, strategyHash: c.strategyHash, spec: JSON.parse(JSON.stringify(c.spec)) as CryptoStrategySpec, universe: (input.universe as UniverseId | undefined) ?? c.defaultUniverse, frozen: true };
+  return { candidateId: c.id, ...(c.forwardStartUtc ? { forwardStartUtc: c.forwardStartUtc } : {}), strategyHash: c.strategyHash, spec: JSON.parse(JSON.stringify(c.spec)) as CryptoStrategySpec, universe: (input.universe as UniverseId | undefined) ?? c.defaultUniverse, frozen: true };
 }
 
 /** One-shot holdout unseal token for a strategy: `UNSEAL-CRYPTO-<first 8 hex of the hash, upper case>`. */

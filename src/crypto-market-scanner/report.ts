@@ -1,6 +1,6 @@
 /**
  * Unified two-lane report, PAPER / RESEARCH ONLY. Lane 1: short-term dip-rebound over the discovered liquid Coinbase USD spot universe. Lane 2: the
- * long-term patient hold / swing arena (the four regime-protected roster strategies of `src/crypto-paper-picker/arena.ts`, imported read-only, dry run).
+ * long-term patient hold / swing arena (the regime-protected roster strategies of `src/crypto-paper-picker/arena.ts`, imported read-only, dry run).
  * The report names public Coinbase products (that is the point of Lane 1); the arena object inside it stays aggregate-only (no pair names, no prices).
  */
 import { computeCryptoFeatures } from "../autoresearch-crypto/features";
@@ -34,6 +34,11 @@ export const sanitizeError = (e: unknown): string =>
 
 export const REPORT_KIND = "crypto-market-scanner-report";
 export const REPORT_VERSION = 1;
+/** Lane 1 is demoted: PR #184 control run found no validated edge (see LANE1_DEMOTION_NOTE). Stamped in JSON, Markdown and docs. */
+export const LANE_STATUS = "WATCHLIST_ONLY_NO_VALIDATED_EDGE" as const;
+export const LANE1_DEMOTION_NOTE =
+  "Lane 1 is a WATCHLIST ONLY with NO VALIDATED EDGE. The PR #184 random-selection control (date-clustered, 42 liquid pairs, horizons 5/10/14 days) found STABILIZING_CANDIDATE picks returned -1.7% to -3.1% net, versus -1.5% to -2.3% for random picks from the same screened-in set: no edge over random. That control used today's online list (delistedCoverage MISSING), so it is a survivorship-biased UPPER bound. Do not trade these picks.";
+
 export const EXPLORATORY_DISCLAIMER =
   "Exploratory paper / research output only: not advice, not proven, not live-ready, zero live orders. Rules are fixed and causal (completed daily bars only) and were never validated out of sample. The universe is today's online Coinbase USD spot list, so delisted coverage is MISSING and results are survivorship-biased. Dip-rebound setups can keep falling; fees and slippage can erase small bounces.";
 
@@ -42,6 +47,8 @@ export interface ScannerReport {
   version: typeof REPORT_VERSION;
   proven: false;
   liveReady: false;
+  /** Lane 1 demotion stamp (PR #184 control result). */
+  laneStatus: typeof LANE_STATUS;
   paperOnly: true;
   zeroLiveOrders: true;
   exploratoryDisclaimer: string;
@@ -73,7 +80,7 @@ export interface SwingDeps {
   sleep?: (ms: number) => Promise<void>;
 }
 
-/** Lane 2: fetch the 26-pair v2 forward window once and replay the four roster strategies (read-only reuse of the arena engine, dry run). */
+/** Lane 2: fetch the 26-pair v2 forward window once and replay the roster strategies (read-only reuse of the arena engine, dry run). */
 export async function runLongTermSwingArena(input: { costBps: number; executionDelayBars: number; notionalUsd: number }, deps: SwingDeps): Promise<ArenaSummary> {
   const cost = resolveCost(input.costBps, false);
   const engine = resolveEngine(cost, input.executionDelayBars);
@@ -111,6 +118,7 @@ export function buildReport(input: {
     version: REPORT_VERSION,
     proven: false,
     liveReady: false,
+    laneStatus: LANE_STATUS,
     paperOnly: true,
     zeroLiveOrders: true,
     exploratoryDisclaimer: EXPLORATORY_DISCLAIMER,
@@ -138,6 +146,7 @@ export function assertScannerReport(value: unknown): ScannerReport {
   const r = value as ScannerReport;
   if (!r || r.kind !== REPORT_KIND || r.version !== REPORT_VERSION) return refuse("report:kind");
   if (r.proven !== false || r.liveReady !== false || r.paperOnly !== true || r.zeroLiveOrders !== true || r.delistedCoverage !== "MISSING" || r.survivorshipDisclosure !== true) return refuse("report:stamps");
+  if (r.laneStatus !== LANE_STATUS) return refuse("report:lane-status");
   if (typeof r.exploratoryDisclaimer !== "string" || !/not proven/u.test(r.exploratoryDisclaimer)) return refuse("report:disclaimer");
   if (!(r.costBps >= 50) || r.executionDelayBars !== 1) return refuse("report:floors");
   const l1 = r.shortTermDipRebound;
@@ -184,10 +193,10 @@ export function renderScannerMarkdown(r: ScannerReport): string {
   const d = r.shortTermDipRebound;
   const L: string[] = [];
   const banner = (lane: string, e: string): string[] => [`> **${lane} UNAVAILABLE: ${e}**`, ""];
-  L.push(`# ${PAPER_HEADER}`, "", `## Crypto market scanner, two lanes, as of ${r.asOfDailyBarUtc}`, "", `> **${r.exploratoryDisclaimer}**`, "");
+  L.push(`# ${PAPER_HEADER}`, "", `## Crypto market scanner, two lanes, as of ${r.asOfDailyBarUtc}`, "", `> **LANE 1 STATUS: ${r.laneStatus}.** ${LANE1_DEMOTION_NOTE}`, "", `> **${r.exploratoryDisclaimer}**`, "");
   L.push(
     `- Settings: cost ${r.costBps} bps per side (round trip ${((2 * r.costBps) / 100).toFixed(2)}%), execution delay ${r.executionDelayBars} bar, notional ${bigUsd(r.notionalUsd)}, min 24h volume ${bigUsd(r.minVolume24hUsd)}, up to ${r.maxCandidates} rows per table`,
-    `- proven: false, liveReady: false, delistedCoverage: MISSING, zero live orders${r.partialFailure ? ", PARTIAL FAILURE (a lane is UNAVAILABLE)" : ""}`,
+    `- laneStatus: ${r.laneStatus}, proven: false, liveReady: false, delistedCoverage: MISSING, zero live orders${r.partialFailure ? ", PARTIAL FAILURE (a lane is UNAVAILABLE)" : ""}`,
     "",
   );
   if (f) {
@@ -215,7 +224,7 @@ export function renderScannerMarkdown(r: ScannerReport): string {
       "",
     );
   }
-  L.push("## Lane 1: short-term dip-rebound (liquid Coinbase USD spot)", "");
+  L.push("## Lane 1: short-term dip-rebound (liquid Coinbase USD spot) — WATCHLIST ONLY, NO VALIDATED EDGE", "");
   if (isUnavailable(d)) L.push(...banner("LANE 1", d.error));
   else
     L.push(
@@ -234,7 +243,7 @@ export function renderScannerMarkdown(r: ScannerReport): string {
       ...Object.entries(d.screenedOutCounts).map(([k, v]) => `| ${k} | ${v} |`),
       "",
     );
-  L.push("## Lane 2: long-term patient hold / swing arena (4 regime-protected strategies)", "");
+  L.push("## Lane 2: long-term patient hold / swing arena (regime-protected strategies, locked evaluation gate)", "");
   if (isUnavailable(r.longTermSwingArena)) L.push(...banner("LANE 2", r.longTermSwingArena.error));
   else L.push(...renderArenaScoreboard(r.longTermSwingArena).split("\n").slice(2).map((l) => (l.startsWith("## ") ? `#${l}` : l)));
   return `${L.join("\n")}\n`;

@@ -1,17 +1,18 @@
 /**
  * Crypto market scanner CLI, PAPER / RESEARCH ONLY. No broker, no keys, no secrets, no orders, no ledger writes.
  *
- *   run --out-dir <dir outside the repo> [--min-volume-24h-usd 1000000] [--cost-bps 50] [--execution-delay-bars 1] [--max-candidates 15] [--notional-usd 10000]
+ *   run --out-dir <dir outside the repo> [--min-volume-24h-usd 1000000] [--cost-bps 50] [--execution-delay-bars 1] [--max-candidates 15] [--notional-usd 10000] [--log-path <file outside the repo>]
  *   control --out-dir <dir outside the repo> [--min-volume-24h-usd 1000000] [--cost-bps 50] [--draws 200] [--seed 42] [--horizons 5,10,14]
  *   check --dir <dir>
  *
  * `run` discovers the liquid Coinbase USD spot universe (public REST), runs both lanes (each isolated: one lane failing leaves the other rendered, exit 0 with
  * `partialFailure: true`; both failing writes the error report and exits 1) and writes `scanner-report-<asOf>.json` / `.md` under --out-dir only.
+ * `--log-path` (optional) appends ONE JSON line per run (never overwrites) to a file outside the repo, with the same outside-repo + symlink guard as --out-dir.
  * `control` replays the exact Lane 1 screen over the daily history already fetched by discovery and compares STABILIZING picks with matched-count random
  * picks from the same screened-in set (date-clustered), writing `scanner-control-<asOf>.json` / `.md`.
  */
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { FetchLike } from "../autoresearch-crypto/coinbase-client";
 import { assertOutsideRepoReal, writeFileAtomicPrivate } from "../autoresearch-intraday/paper-fs";
@@ -21,11 +22,11 @@ import { ensureNewPrivateDir } from "../crypto-paper-picker/private-fs";
 import { assertControlParams, assertControlReport, DEFAULT_DRAWS, DEFAULT_HORIZONS, renderControlMarkdown, runControl } from "./control";
 import { assertMinVolume, DEFAULT_MIN_VOLUME_24H_USD, discoverLiquidUsdUniverse, fetchTickers, latestDailyAsOfMs, refuse, type UniverseFunnel } from "./discovery";
 import { assertCostBps, rankPicks, repriceWithTicker, scanDipRebound } from "./dip-rebound";
-import { assertScannerReport, buildReport, compactOf, isUnavailable, renderScannerMarkdown, runLongTermSwingArena, sanitizeError, type Lane1Ok, type Unavailable } from "./report";
+import { assertScannerReport, buildReport, compactOf, isUnavailable, renderScannerMarkdown, runLongTermSwingArena, sanitizeError, type Lane1Ok, type ScannerReport, type Unavailable } from "./report";
 
 const REPO_TOP = fileURLToPath(new URL("../..", import.meta.url));
 const ALLOWED: Record<string, readonly string[]> = {
-  run: ["out-dir", "min-volume-24h-usd", "cost-bps", "execution-delay-bars", "max-candidates", "notional-usd"],
+  run: ["out-dir", "min-volume-24h-usd", "cost-bps", "execution-delay-bars", "max-candidates", "notional-usd", "log-path"],
   control: ["out-dir", "min-volume-24h-usd", "cost-bps", "draws", "seed", "horizons"],
   check: ["dir"],
 };
@@ -83,6 +84,42 @@ export function checkScannerDir(dir: string): void {
   if (compactOf(asOf) !== js[0]!.slice(kind.length + 1, -".json".length)) return refuse("dir:stamp-mismatch");
 }
 
+/** One JSONL line per run: append-only (never truncates), parent dir created, guarded outside the repo (and symlinks) again right before the write. */
+export function scannerLogLine(report: ScannerReport): string {
+  const l1 = report.shortTermDipRebound;
+  const picks = isUnavailable(l1)
+    ? []
+    : [...l1.candidates, ...l1.fallingKnifeWatchlist].map((p) => ({
+        productId: p.productId,
+        status: p.status,
+        closeUsd: p.closeUsd,
+        entryZoneUsd: p.entryZoneUsd,
+        targetZoneUsd: p.targetZoneUsd,
+        invalidationStopUsd: p.invalidationStopUsd,
+        totalRoundTripCostPct: p.totalRoundTripCostPct,
+        breakEvenGrossMovePct: p.breakEvenGrossMovePct,
+      }));
+  return `${JSON.stringify({
+    loggedAt: new Date().toISOString(),
+    asOf: report.asOfDailyBarUtc,
+    laneStatus: report.laneStatus,
+    costBps: report.costBps,
+    minVolume24hUsd: report.minVolume24hUsd,
+    notionalUsd: report.notionalUsd,
+    proven: false,
+    liveReady: false,
+    delistedCoverage: "MISSING",
+    picks,
+  })}\n`;
+}
+
+export function appendScannerLog(path: string, report: ScannerReport, repoRoot: string): void {
+  assertOutsideRepoReal(path, repoRoot);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  assertOutsideRepoReal(path, repoRoot);
+  appendFileSync(path, scannerLogLine(report), { encoding: "utf8", mode: 0o600 });
+}
+
 export async function runScannerCli(args: readonly string[], deps: ScannerDeps = {}): Promise<number> {
   const log = deps.log ?? ((l: string) => console.log(l));
   const repoRoot = deps.repoRoot ?? REPO_TOP;
@@ -95,6 +132,11 @@ export async function runScannerCli(args: readonly string[], deps: ScannerDeps =
   // every refusal below happens BEFORE any network call
   const outDir = flags.get("out-dir") ?? refuse("missing-flag:out-dir");
   assertOutsideRepoReal(outDir, repoRoot);
+  const logPath = flags.get("log-path");
+  if (logPath !== undefined) {
+    if (command !== "run") refuse("log-path:run-only");
+    assertOutsideRepoReal(logPath, repoRoot);
+  }
   const minVolume = assertMinVolume(flags.has("min-volume-24h-usd") ? plainDecimal(flags.get("min-volume-24h-usd")!, "min-volume-24h-usd") : DEFAULT_MIN_VOLUME_24H_USD);
   const costBps = assertCostBps(flags.has("cost-bps") ? plainDecimal(flags.get("cost-bps")!, "cost-bps") : 50);
   const net = {
@@ -160,6 +202,7 @@ export async function runScannerCli(args: readonly string[], deps: ScannerDeps =
   const stamp = compactOf(report.asOfDailyBarUtc);
   writeFileAtomicPrivate(join(outDir, `scanner-report-${stamp}.json`), `${JSON.stringify(report, null, 2)}\n`);
   writeFileAtomicPrivate(join(outDir, `scanner-report-${stamp}.md`), renderScannerMarkdown(report));
+  if (logPath !== undefined) appendScannerLog(logPath, report, repoRoot);
   log("PAPER / RESEARCH ONLY — NOT PROVEN — ZERO LIVE ORDERS");
   if (funnel) log(`scanner asOf=${report.asOfDailyBarUtc} products=${funnel.totalProducts} onlineUsdSpot=${funnel.onlineUsdSpot} stablecoinsExcluded=${funnel.excludedStablecoins} passedVolume=${funnel.passedVolume24hFloor} scanned=${funnel.scannedPairs} requests=${requests} retries=${retries}`);
   if (isUnavailable(dip)) log(`lane1 UNAVAILABLE: ${dip.error}`);

@@ -30,6 +30,6 @@ test("crypto_v2_def_seq308 stays 77b6f920... and is still refused by the spent f
   assert.throws(() => assertHoldoutRequest({ candidate: "crypto_v2_def_seq308", confirmUnseal: "UNSEAL-CRYPTO-PRE2024-77B6F920" }), /candidate-not-eligible/u);
   assert.deepEqual(
     Object.fromEntries(FROZEN_CANDIDATES.map((x) => [x.id, x.strategyHash.slice(0, 8)])),
-    { crypto_seq364: "08ad3ce7", crypto_seq100: "bc184b4d", crypto_seq387: "e29c602a", crypto_v2_seq390: "ae471fa3", crypto_v2_def_seq308: "77b6f920", crypto_btc_trend_cash: "be8dae3d", crypto_btc_core_def_alts: "2c2151f4", crypto_dual_mom_majors: "2fb96eae" },
+    { crypto_seq364: "08ad3ce7", crypto_seq100: "bc184b4d", crypto_seq387: "e29c602a", crypto_v2_seq390: "ae471fa3", crypto_v2_def_seq308: "77b6f920", crypto_btc_trend_cash: "be8dae3d", crypto_btc_core_def_alts: "2c2151f4", crypto_dual_mom_majors: "2fb96eae", crypto_v2_def_seq308_weekly: "655c20b4" },
   );
 });

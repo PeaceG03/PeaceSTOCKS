@@ -10,6 +10,7 @@ import { UNIVERSE_V2 } from "../autoresearch-crypto/universe";
 import { fakeCoinbase } from "../crypto-paper-picker/test-fixtures";
 import { assertDispatchOnly, workflowCode, workflowJobs, workflowTriggers } from "../autoresearch-workflow-policy";
 import { parseScannerArgs, runScannerCli } from "./cli";
+import { symlinkSync, appendFileSync } from "node:fs";
 import {
   assertAllowedUrl,
   DAY_MS,
@@ -27,7 +28,7 @@ import {
 } from "./discovery";
 import { assertCostBps, computeMetrics, costModel, estimateSlippagePct, evaluateDipRebound, netRiskReward, repriceWithTicker, scanDipRebound } from "./dip-rebound";
 import { assertControlReport, clusterStats, fnv1a, mulberry32, runControl, SURVIVORSHIP_BIAS_NOTE, tCritical95 } from "./control";
-import type { ArenaSummary } from "../crypto-paper-picker/arena";
+import { ARENA_ROSTER, type ArenaSummary } from "../crypto-paper-picker/arena";
 import { assertScannerReport, isUnavailable, sanitizeError, type Lane1Ok, type ScannerReport } from "./report";
 const L1 = (j: ScannerReport): Lane1Ok => j.shortTermDipRebound as Lane1Ok;
 const L2 = (j: ScannerReport): ArenaSummary => j.longTermSwingArena as ArenaSummary;
@@ -384,7 +385,10 @@ test("CLI run: both lanes in one invocation, two 0600 files outside the repo, pr
   assert.deepEqual(L1(json).candidates.map((p) => p.productId), ["STAB-USD"]);
   assert.deepEqual(L1(json).fallingKnifeWatchlist.map((p) => p.productId), ["KNIFE-USD"]);
   assert.ok(L1(json).screenedOutCounts.COLLAPSE_RUG_RISK === 1 && L1(json).screenedOutCounts.NOT_NEAR_30D_LOW === 1);
-  assert.deepEqual(L2(json).roster.map((r) => r.candidateId), ["crypto_v2_def_seq308", "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors"]);
+  assert.deepEqual(L2(json).roster.map((r) => r.candidateId), [...ARENA_ROSTER]);
+  assert.equal(json.laneStatus, "WATCHLIST_ONLY_NO_VALIDATED_EDGE");
+  assert.match(md, /LANE 1 STATUS: WATCHLIST_ONLY_NO_VALIDATED_EDGE/u);
+  assert.ok(md.indexOf("LANE 1 STATUS") < md.indexOf("### Universe discovery funnel"), "banner is at the top");
   assert.ok(L2(json).roster.every((r) => r.proven === false && r.liveReady === false));
   assert.deepEqual([L2(json).engine.costBpsPerSide, L2(json).engine.executionDelayBars, L2(json).dryRun], [50, 1, true]);
   assert.doesNotThrow(() => assertScannerReport(json));
@@ -555,7 +559,7 @@ test("lane isolation: Lane 1 failure keeps Lane 2; Lane 2 failure keeps Lane 1; 
   assert.ok(isUnavailable(r1.json.shortTermDipRebound) && /http-500/u.test((r1.json.shortTermDipRebound as { error: string }).error));
   assert.equal(r1.json.universeFunnel, null);
   assert.equal(r1.json.partialFailure, true);
-  assert.equal(L2(r1.json).roster.length, 4);
+  assert.equal(L2(r1.json).roster.length, ARENA_ROSTER.length);
   assert.match(r1.md, /LANE 1 UNAVAILABLE: .*http-500/u);
   assert.match(r1.md, /\| crypto_btc_trend_cash \|/u);
   assert.doesNotMatch(r1.md, /LANE 2 UNAVAILABLE/u);
@@ -709,4 +713,60 @@ test("CLI control: refusals before any network call, outputs outside the repo, v
   assert.equal(await runScannerCli(["check", "--dir", o], { log: () => undefined }), 0);
   writeFileSync(join(o, "scanner-control-20261203T000000Z.json"), readFileSync(join(o, "scanner-control-20261203T000000Z.json"), "utf8").replace('"liveReady": false', '"liveReady": true'));
   await assert.rejects(runScannerCli(["check", "--dir", o], { log: () => undefined }), /control:stamps/u);
+});
+
+/* ------------------------------ Lane 1 demotion, peg exclusions, append-only --log-path ------------------------------ */
+
+test("Lane 1 demotion: laneStatus is stamped in JSON, required by the check, and cites the PR #184 control; STABILIZING logic is untouched", async () => {
+  const out = join(tmp(), "scan");
+  await run(["run", "--out-dir", out, "--max-candidates", "5"]);
+  const [jf, mf] = readdirSync(out).sort() as [string, string];
+  const json = JSON.parse(readFileSync(join(out, jf), "utf8")) as ScannerReport;
+  const md = readFileSync(join(out, mf), "utf8");
+  assert.equal(json.laneStatus, "WATCHLIST_ONLY_NO_VALIDATED_EDGE");
+  assert.match(md, /PR #184/u);
+  assert.match(md, /-1\.7% to -3\.1% net, versus -1\.5% to -2\.3%/u);
+  assert.match(md, /WATCHLIST ONLY, NO VALIDATED EDGE/u);
+  assert.match(md, /survivorship-biased UPPER bound/u);
+  assert.deepEqual(L1(json).candidates.map((p) => p.status), ["STABILIZING_CANDIDATE"], "classification unchanged");
+  assert.throws(() => assertScannerReport({ ...json, laneStatus: "VALIDATED" }), /report:lane-status/u);
+  const { laneStatus: _drop, ...without } = json;
+  assert.throws(() => assertScannerReport(without), /report:lane-status/u);
+  writeFileSync(join(out, jf), JSON.stringify({ ...json, laneStatus: "OK" }));
+  await assert.rejects(runScannerCli(["check", "--dir", out], { log: () => undefined }), /report:lane-status/u);
+});
+
+test("stablecoin blocklist also excludes EUR / gold / other fiat-pegged tokens", () => {
+  for (const b of ["EURC", "EURQ", "PAXG", "XAUT", "EURT", "EUROC", "USDQ", "USDR"]) assert.ok(STABLECOIN_BLOCKLIST.includes(b), b);
+  assert.equal(new Set(STABLECOIN_BLOCKLIST).size, new Set(STABLECOIN_BLOCKLIST.map((x) => x.toUpperCase())).size);
+});
+
+test("--log-path: refused before any network call inside the repo / via symlink; appends exactly one JSONL line per run and never overwrites", async () => {
+  const dir = tmp();
+  const log = join(dir, "logs", "scanner.jsonl");
+  const fm = fakeMarket();
+  await assert.rejects(run(["run", "--out-dir", join(dir, "o0"), "--log-path", join(REPO, "scan.jsonl")], fm), /inside-repo/u);
+  const link = join(dir, "repo-link");
+  symlinkSync(REPO, link);
+  await assert.rejects(run(["run", "--out-dir", join(dir, "o0"), "--log-path", join(link, "scan.jsonl")], fm), /inside-repo/u);
+  await assert.rejects(run(["control", "--out-dir", join(dir, "o0"), "--log-path", log], fm), /unknown-flag|log-path/u);
+  assert.equal(fm.urls.length, 0, "nothing fetched");
+  assert.ok(!existsSync(log) && !existsSync(join(dir, "o0")));
+  await run(["run", "--out-dir", join(dir, "o1"), "--max-candidates", "5", "--log-path", log]);
+  const first = readFileSync(log, "utf8");
+  assert.equal(first.trim().split("\n").length, 1);
+  assert.equal(statSync(log).mode & 0o777, 0o600);
+  const row = JSON.parse(first) as Record<string, unknown> & { picks: Array<Record<string, unknown>> };
+  assert.deepEqual(Object.keys(row).sort(), ["asOf", "costBps", "delistedCoverage", "laneStatus", "liveReady", "loggedAt", "minVolume24hUsd", "notionalUsd", "picks", "proven"]);
+  assert.deepEqual([row.proven, row.liveReady, row.delistedCoverage, row.laneStatus, row.costBps, row.asOf], [false, false, "MISSING", "WATCHLIST_ONLY_NO_VALIDATED_EDGE", 50, "2026-12-03T00:00:00Z"]);
+  assert.match(String(row.loggedAt), /^\d{4}-\d\d-\d\dT/u);
+  assert.deepEqual(row.picks.map((p) => p.productId), ["STAB-USD", "KNIFE-USD"]);
+  assert.deepEqual(row.picks.map((p) => p.status), ["STABILIZING_CANDIDATE", "WATCHLIST_FALLING_KNIFE"]);
+  for (const p of row.picks) assert.deepEqual(Object.keys(p).sort(), ["breakEvenGrossMovePct", "closeUsd", "entryZoneUsd", "invalidationStopUsd", "productId", "status", "targetZoneUsd", "totalRoundTripCostPct"]);
+  // a second run appends; the first line is byte-identical (never overwritten)
+  appendFileSync(log, "");
+  await run(["run", "--out-dir", join(dir, "o2"), "--max-candidates", "5", "--log-path", log]);
+  const both = readFileSync(log, "utf8");
+  assert.ok(both.startsWith(first) && both.length > first.length && both.trim().split("\n").length === 2);
+  assert.equal(await runScannerCli(["check", "--dir", join(dir, "o2")], { log: () => undefined }), 0, "check stays compatible");
 });

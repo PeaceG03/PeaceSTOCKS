@@ -228,7 +228,7 @@ warm-up that starts `2020-11-01T00:00:00Z` (all 720h / 1,440h features are 100% 
 * **One-shot policy.** Once this window has been opened for a candidate (`spentForTuning: true` in the report) `2021-01-01..2024-05-31` is **spent for tuning**: it may never be used to select, tune, re-seed or
   mutate anything. Another candidate may only be added to the allowlist by a reviewed PR, and a positive result is a hypothesis for continued paper tracking only. The daily `crypto_v2_def_seq308` paper tracker is untouched.
 
-## Built-in 4-strategy roster and the forward paper arena (PAPER / RESEARCH ONLY)
+## Built-in 5-strategy roster and the forward paper arena (PAPER / RESEARCH ONLY)
 
 PeaceSTOCKS holds several strategy families and stress-tests and forward-tracks all of them with the same unchanged engine. Nothing here is proven,
 nothing is live-ready, there are zero live orders, and delisted coverage stays MISSING (the 26-pair universe is survivorship-biased).
@@ -242,7 +242,7 @@ nothing is live-ready, there are zero live orders, and delisted coverage stays M
 | `crypto_btc_core_def_alts` | `2c2151f4…39a1` | BTC core + defensive low-vol / breakout alts | 50% BTC + 50% in 3 alts (`breakout_336h` +0.75, `vol_168h` -0.5, inverse-vol, cap 0.4) | 100% cash (`btc_dd_720h` -0.12, breaker -0.12, exit buffer 0.04, cooldown 48, 12% trailing stop) |
 | `crypto_dual_mom_majors` | `2fb96eae…42c3` | slow dual momentum (absolute + relative to BTC), downside-vol aware | positive-score top-3 (`breakout_720h` +0.5, `rel_btc_720h` +0.5, `downside_vol_168h` -0.5, inverse-vol, cap 0.4) | 100% cash (`btc_dd_720h` -0.15, breaker -0.15, breadth gate 0.4, 15% trailing stop) |
 
-The three new candidates are fixed a-priori (`origin: "PRINCIPLED_PRIOR"`, `devDecision: "NOT_DEV_TUNED"`, `trialSeq`/`sourceRunId` null): no dev search ever scored or selected them,
+The three new candidates (plus the weekly cadence variant below) are fixed a-priori (`origin: "PRINCIPLED_PRIOR"`, `devDecision: "NOT_DEV_TUNED"`, `trialSeq`/`sourceRunId` null): no dev search ever scored or selected them,
 all rebalance every 336 bars with `minHoldBars` 240 and `minRebalanceDelta` 0.2 (low turnover), `defaultUniverse: "v2"`, `proven: false`, `delistedCoverage: "MISSING"` and
 `holdoutEligible: false` (the 2026-08-27..2026-11-20 holdout is spent; `crypto-paper-picker.yml` can still run each one individually via its `candidate` choice).
 
@@ -264,8 +264,23 @@ Output (only under `--out-dir`, 0700 dir / 0600 files, aggregate-only: no pair n
 * `arena-scoreboard-<asOf>.md`: the same numbers as a side-by-side table plus the rubric below.
 * `arena-cli.ts check --dir <dir>` re-runs the aggregate-only gates on both files (the workflow also runs the shared and crypto artifact checkers on the JSON).
 
-**Qualification rubric.** Under 90 forward days every strategy is `PROVISIONAL_INSUFFICIENT_DAYS`, whatever its return. From 90 days a strategy needs `forwardReturn > 0`, `excessBtcReturn > 0` and
-`maxDrawdown <= 0.35` to reach `RUBRIC_MET_PENDING_HUMAN_REVIEW` (otherwise `RUBRIC_NOT_MET`), and that still needs human review before any live consideration; the arena never sets `proven` or `liveReady`.
+**Pre-registered evaluation gate (locked; arena version 2).** Rows are scored from each strategy's own forward clock (`forwardStartUtc`): the four original strategies keep `2026-11-21T00:00:00Z`, the cadence variant starts `2026-12-03T00:00:00Z`.
+Benchmarks: BTC buy-and-hold, USD cash (1.0x) and the `crypto_btc_trend_cash` baseline (re-run from each distinct start). Each row reports forward equity, max drawdown, `investedDays` (UTC days with any invested weight > 0), `hasUpRegime` (a positive BTC 30-day
+window inside its forward window) and the aligned daily net-return excess versus `crypto_btc_trend_cash`; `crypto_btc_trend_cash` itself is tested against BOTH BTC buy-and-hold and USD cash (the weaker result counts).
+Inference is a deterministic circular block bootstrap of the daily excess (block 6 days, 1000 resamples, mulberry32 seeded from the strategy id and window) giving a one-sided raw p and raw 95% CI, then a Holm step-down over the
+whole registered roster (`holmFamilySize = ARENA_ROSTER.length`, `alpha_j = 0.05 / (m - rank + 1)`); `holmLower95` is the Holm-adjusted lower confidence bound. An all-zero (all-cash) series reports `meanDailyExcess 0`, `holmLower95 0`, `pValue 1`, `holmPValue 1` (never NaN).
+
+* **Stage 1, 90-day ELIMINATION round (not a promotion).** < 90 forward days: `PROVISIONAL_INSUFFICIENT_DAYS`. >= 90 days with < 20 invested days: `INSUFFICIENT_EXPOSURE_EXTEND`. Otherwise `ELIMINATED_90D` if excess vs `crypto_btc_trend_cash` < -10% or max drawdown > BTC buy-and-hold max drawdown, else `SURVIVED_90D_TRACKING` (until 180 days).
+* **Stage 2, 180-day PAPER promotion.** The exposure and elimination checks first; then no positive BTC 30-day window: `EXTEND_NEEDS_UP_REGIME`; `holmLower95 > 0`: `PAPER_PROMOTION_ELIGIBLE`; otherwise `FAILED_180D_PROMOTION`.
+* `PAPER_PROMOTION_ELIGIBLE` is never proof: every row stays `proven: false`, `liveReady: false` and live consideration needs explicit human governance approval.
+* **Edit rule:** any code or parameter edit requires a NEW strategy id and resets its forward clock.
+
+**Overlap reporting.** `overlapReport` (JSON + Markdown) gives, per strategy pair over their shared days, `sharedCashDayFraction` and `dailyReturnCorrelation` (`null` with `note: "ZERO_VARIANCE"` when either series is constant, never NaN), plus the aggregate `allCashDayFraction`.
+At `sharedCashDayFraction >= 0.90` a warning banner states: strategies sharing the same bear-regime cash breaker are NOT independent confirmations.
+
+**Cadence variant.** `crypto_v2_def_seq308_weekly` is `crypto_v2_def_seq308` with ONLY `rebalanceEveryBars` 336 -> 168 (hash `655c20b4…5fe4`), `origin: "PRINCIPLED_CADENCE_VARIANT"`, `devDecision: "NOT_DEV_TUNED"`, `holdoutEligible: false`, forward clock 2026-12-03, `proven: false`.
+It is runnable from `crypto-paper-picker.yml`. A `_biweekly` (336 bars) twin is deliberately NOT registered: 336 bars is the base seq308 cadence, so it would be the same spec and hash, not a new strategy; a genuinely slower variant needs an honestly named new id.
+The existing four strategies are untouched (same ids, params, hashes, clock).
 
 **Optional stress table.** `--v3-cache-dir <dir>` (outside the repo, read-only, hash-verified, never modified) adds a historical stress table of the roster on the warm v3 pre-2024 cache, labelled
 `IN_SAMPLE_OR_SPENT_REFERENCE_ONLY`: what-if history on a survivorship-biased universe, not out-of-sample evidence (the window is already spent for `crypto_v2_def_seq308`), no verdict and no status upgrade.

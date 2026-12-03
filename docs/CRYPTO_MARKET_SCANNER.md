@@ -5,12 +5,18 @@
 > disclosure. Nothing here is a trade recommendation, a promotion, or an input to any gate. Delisted coins are
 > absent from the data, so every statistic is survivorship-biased in the optimistic direction.
 
+> **LANE 1 STATUS: `WATCHLIST_ONLY_NO_VALIDATED_EDGE`.** The PR #184 random-selection control (date-clustered, 42 liquid pairs,
+> horizons 5/10/14 days) found `STABILIZING_CANDIDATE` picks returning **-1.7% to -3.1% net** versus **-1.5% to -2.3%** for random
+> picks from the same screened-in set: no edge over random, and that control is a survivorship-biased upper bound
+> (`delistedCoverage: "MISSING"`). The stamp is in the JSON (`laneStatus`, required by `check`) and the top of the Markdown. The
+> screening logic is unchanged; Lane 1 is a watchlist only, never a trade signal.
+
 One manually dispatched run produces **one unified report** (`scanner-report-<asOf>.json` + `.md`) with two lanes:
 
 | Lane | What it does |
 | --- | --- |
 | 1. Short-term dip-rebound | Scans the **full liquid Coinbase USD spot universe** (discovered live, not a fixed list) for coins near their 30-day low with enough room to rebound after fees. |
-| 2. Long-term swing arena | Runs the existing crypto paper arena (4 strategies, dry run, read-only) on the fixed v2 26-pair universe at the same `costBps` / `executionDelayBars` / `notionalUsd`. |
+| 2. Long-term swing arena | Runs the existing crypto paper arena (all registered roster strategies, locked two-stage evaluation gate, dry run, read-only) on the fixed v2 26-pair universe at the same `costBps` / `executionDelayBars` / `notionalUsd`. |
 
 ## Running it
 
@@ -18,7 +24,7 @@ One manually dispatched run produces **one unified report** (`scanner-report-<as
 pnpm -s exec tsx src/crypto-market-scanner/cli.ts run \
   --out-dir /tmp/scanner-out \
   [--min-volume-24h-usd 1000000] [--cost-bps 50] [--execution-delay-bars 1] \
-  [--max-candidates 15] [--notional-usd 10000]
+  [--max-candidates 15] [--notional-usd 10000] [--log-path /tmp/scanner-log/scanner.jsonl]
 pnpm -s exec tsx src/crypto-market-scanner/cli.ts check --dir /tmp/scanner-out
 ```
 
@@ -26,6 +32,12 @@ GitHub: `.github/workflows/crypto-market-scanner.yml` is `workflow_dispatch` onl
 `main`, uses `environment: site`, `permissions: contents: read`, no secrets, validates inputs before checkout, writes to
 `$RUNNER_TEMP/crypto-market-scanner/`, appends the Markdown report to the step summary and uploads the artifact
 `crypto-market-scanner` (30-day retention).
+
+`--log-path <file>` (optional, `run` only) appends exactly one JSON line per run (never overwrites; parent directory created) with
+`loggedAt`, `asOf`, `laneStatus`, `costBps`, `minVolume24hUsd`, `notionalUsd`, `proven: false`, `liveReady: false`,
+`delistedCoverage: "MISSING"` and the shown picks (`productId`, `status`, `closeUsd`, `entryZoneUsd`, `targetZoneUsd`,
+`invalidationStopUsd`, `totalRoundTripCostPct`, `breakEvenGrossMovePct`), so picks can be evaluated forward later. It gets the
+same strict outside-repo + symlink guard as `--out-dir`, checked before any network call.
 
 Guardrails (all refused **before any network call**): `--out-dir` must be outside the repository (real-path checked);
 `min-volume-24h-usd >= 250000`; `cost-bps` in 50..500; `execution-delay-bars` pinned to 1; `max-candidates` 1..50;

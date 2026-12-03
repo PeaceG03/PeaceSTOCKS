@@ -29,29 +29,70 @@ import {
 } from "../autoresearch-crypto/v3-config";
 import type { V3Coverage } from "../autoresearch-crypto/v3-sync-cli";
 import { resolveCandidate, type ResolvedCandidate } from "./candidates";
+import { BOOTSTRAP_BLOCK_DAYS, BOOTSTRAP_RESAMPLES, FAMILY_ALPHA, holmAdjust, overlapReport, rawTest, type DayRecord, type OverlapReport } from "./arena-stats";
 import { assertNotionalUsd, DEFAULT_NOTIONAL_USD, runCryptoPaperPicker, type PaperSummary } from "./picker";
-import { CRYPTO_PAPER_STAMPS, HOUR_MS, PAPER_HEADER, PAPER_ZONE_FROM_MS, refuse, type CostChoice } from "./stamps";
+import { CRYPTO_PAPER_STAMPS, DEFAULT_PAPER_INCEPTION, HOUR_MS, PAPER_HEADER, PAPER_ZONE_FROM_MS, refuse, type CostChoice } from "./stamps";
 
-export const ARENA_ROSTER = ["crypto_v2_def_seq308", "crypto_btc_trend_cash", "crypto_btc_core_def_alts", "crypto_dual_mom_majors"] as const;
+export const ARENA_ROSTER = [
+  "crypto_v2_def_seq308",
+  "crypto_btc_trend_cash",
+  "crypto_btc_core_def_alts",
+  "crypto_dual_mom_majors",
+  "crypto_v2_def_seq308_weekly",
+] as const;
 export type ArenaCandidateId = (typeof ARENA_ROSTER)[number];
+/** The simplest baseline: every other strategy must beat it (net, after costs) to justify its complexity. */
+export const ARENA_BASELINE_ID: ArenaCandidateId = "crypto_btc_trend_cash";
+/** Holm family: ALL registered arena strategies, whatever their forward-window length. */
+export const HOLM_FAMILY_SIZE = ARENA_ROSTER.length;
 
 export const ARENA_SUMMARY_KIND = "crypto-paper-arena-summary";
-export const ARENA_VERSION = 1;
+export const ARENA_VERSION = 2;
 export const ARENA_MIN_COST_BPS = 50;
-export const ARENA_MIN_FORWARD_DAYS = 90;
-export const ARENA_MAX_DRAWDOWN = 0.35;
+/** Stage 1 (elimination round, NOT promotion) starts at 90 forward days; Stage 2 (paper promotion) at 180. */
+export const ARENA_ELIMINATION_DAYS = 90;
+export const ARENA_PROMOTION_DAYS = 180;
+export const ARENA_MIN_FORWARD_DAYS = ARENA_ELIMINATION_DAYS;
+export const ARENA_MIN_INVESTED_DAYS = 20;
+/** Eliminated when more than 10% net behind the baseline over the strategy's own forward window. */
+export const ARENA_ELIMINATION_EXCESS = -0.1;
 export const STRESS_LABEL = "IN_SAMPLE_OR_SPENT_REFERENCE_ONLY";
+export const EDIT_RULE = "Any code or parameter edit requires a NEW strategy id and resets its forward clock.";
 
-export type Qualification = "PROVISIONAL_INSUFFICIENT_DAYS" | "RUBRIC_MET_PENDING_HUMAN_REVIEW" | "RUBRIC_NOT_MET";
-const QUALIFICATIONS: readonly Qualification[] = ["PROVISIONAL_INSUFFICIENT_DAYS", "RUBRIC_MET_PENDING_HUMAN_REVIEW", "RUBRIC_NOT_MET"];
+export type Qualification =
+  | "PROVISIONAL_INSUFFICIENT_DAYS"
+  | "INSUFFICIENT_EXPOSURE_EXTEND"
+  | "ELIMINATED_90D"
+  | "SURVIVED_90D_TRACKING"
+  | "EXTEND_NEEDS_UP_REGIME"
+  | "PAPER_PROMOTION_ELIGIBLE"
+  | "FAILED_180D_PROMOTION";
+const QUALIFICATIONS: readonly Qualification[] = ["PROVISIONAL_INSUFFICIENT_DAYS", "INSUFFICIENT_EXPOSURE_EXTEND", "ELIMINATED_90D", "SURVIVED_90D_TRACKING", "EXTEND_NEEDS_UP_REGIME", "PAPER_PROMOTION_ELIGIBLE", "FAILED_180D_PROMOTION"];
 
 /**
- * Honest forward rubric. Under 90 forward days nothing can qualify. From 90 days on a strategy only reaches "rubric met, pending human review" with a
- * positive forward return, a positive excess return over BTC buy-and-hold and a max drawdown <= 35%; that is never `proven` and never `liveReady`.
+ * LOCKED two-stage rubric (pre-registered; changing it needs a new strategy id and resets the forward clock):
+ *  - Stage 1, 90-day ELIMINATION round (never a promotion): < 90 forward days -> PROVISIONAL_INSUFFICIENT_DAYS; >= 90 days with < 20 invested days
+ *    -> INSUFFICIENT_EXPOSURE_EXTEND; otherwise ELIMINATED_90D when more than 10% net behind the baseline (`crypto_btc_trend_cash`; for the baseline
+ *    itself, BTC buy-and-hold and USD cash) or when max drawdown is worse than BTC buy-and-hold; otherwise SURVIVED_90D_TRACKING (< 180 days).
+ *  - Stage 2, 180-day PAPER promotion: the same exposure and elimination checks first, then no positive 30-day BTC window in the forward window ->
+ *    EXTEND_NEEDS_UP_REGIME; Holm-adjusted lower 95% block-bootstrap bound of the daily excess > 0 -> PAPER_PROMOTION_ELIGIBLE, else FAILED_180D_PROMOTION.
+ * PAPER_PROMOTION_ELIGIBLE is still `proven: false`, `liveReady: false`: live consideration needs explicit human governance approval.
  */
-export function qualify(m: { forwardDaysTracked: number; forwardReturn: number; excessBtcReturn: number; maxDrawdown: number }): Qualification {
-  if (!(m.forwardDaysTracked >= ARENA_MIN_FORWARD_DAYS)) return "PROVISIONAL_INSUFFICIENT_DAYS";
-  return m.forwardReturn > 0 && m.excessBtcReturn > 0 && m.maxDrawdown <= ARENA_MAX_DRAWDOWN ? "RUBRIC_MET_PENDING_HUMAN_REVIEW" : "RUBRIC_NOT_MET";
+export function qualify(m: {
+  forwardDaysTracked: number;
+  investedDays: number;
+  hasUpRegime: boolean;
+  excessReturnVsBtcTrendCash: number;
+  maxDrawdown: number;
+  btcMaxDrawdown: number;
+  holmLower95: number;
+}): Qualification {
+  if (!(m.forwardDaysTracked >= ARENA_ELIMINATION_DAYS)) return "PROVISIONAL_INSUFFICIENT_DAYS";
+  if (m.investedDays < ARENA_MIN_INVESTED_DAYS) return "INSUFFICIENT_EXPOSURE_EXTEND";
+  if (m.excessReturnVsBtcTrendCash < ARENA_ELIMINATION_EXCESS || m.maxDrawdown > m.btcMaxDrawdown) return "ELIMINATED_90D";
+  if (m.forwardDaysTracked < ARENA_PROMOTION_DAYS) return "SURVIVED_90D_TRACKING";
+  if (!m.hasUpRegime) return "EXTEND_NEEDS_UP_REGIME";
+  return m.holmLower95 > 0 ? "PAPER_PROMOTION_ELIGIBLE" : "FAILED_180D_PROMOTION";
 }
 
 /** Pre-flight floors: >= 50 bps per side (no sensitivity view in the arena) and the picker's 1-bar fill delay (a delay below 1 would look ahead). */
@@ -68,10 +109,36 @@ export interface ArenaRow {
   investedWeightAfter: number;
   cashWeightAfter: number;
   heldCountAfter: number;
+  /** This strategy's own forward clock (UTC). Existing strategies: the paper inception; later registrations start later. */
+  forwardStartUtc: string;
+  forwardDaysTracked: number;
   forwardReturn: number;
   excessBtcReturn: number;
   excessEwReturn: number;
   maxDrawdown: number;
+  /** Forward UTC days on which the strategy held any non-cash position. */
+  investedDays: number;
+  /** BTC buy-and-hold had at least one positive full 30-day window inside this strategy's forward window. */
+  hasUpRegime: boolean;
+  btcMultiple: number;
+  btcMaxDrawdown: number;
+  /** Baseline return over this strategy's own window (`crypto_btc_trend_cash`, run from the same start). */
+  btcTrendCashReturn: number;
+  /** Net return minus the baseline. For the baseline itself: minus the better of BTC buy-and-hold and USD cash. */
+  excessReturnVsBtcTrendCash: number;
+  baseline: "crypto_btc_trend_cash" | "BTC_BUY_AND_HOLD_AND_USD_CASH";
+  bootstrap: {
+    nDays: number;
+    blockDays: number;
+    resamples: number;
+    meanDailyExcess: number;
+    pValue: number;
+    ci95: { lower: number; upper: number };
+    holmFamilySize: number;
+    holmRank: number;
+    holmPValue: number;
+    holmLower95: number;
+  };
   tradeCount: number;
   rebalanceCount: number;
   stopExitCount: number;
@@ -141,18 +208,33 @@ export interface ArenaSummary {
   engine: { costBpsPerSide: number; costSensitivityOnly: false; executionDelayBars: number; untradedEndPenaltyBps: number };
   btcMultiple: number;
   ewMultiple: number;
-  qualificationRubric: { minForwardDays: number; minForwardReturn: number; minExcessBtcReturn: number; maxDrawdown: number; humanReviewRequired: true; note: string };
+  /** Benchmarks over the global forward window: BTC buy-and-hold, USD cash (1.0x), the `crypto_btc_trend_cash` baseline, equal-weight universe. */
+  benchmarks: { btcBuyAndHoldMultiple: number; usdCashMultiple: 1; btcTrendCashMultiple: number; ewMultiple: number };
+  holmFamilySize: number;
+  qualificationRubric: {
+    version: 2;
+    eliminationDays: number;
+    promotionDays: number;
+    minInvestedDays: number;
+    eliminationExcessVsBtcTrendCash: number;
+    eliminationIfDrawdownWorseThanBtc: true;
+    bootstrap: { method: "circular-block"; blockDays: number; resamples: number; familyAlpha: number; holmFamilySize: number };
+    humanReviewRequired: true;
+    editRule: string;
+    note: string;
+  };
+  overlapReport: OverlapReport;
   roster: ArenaRow[];
   stressReference?: StressReference;
   note: string;
 }
 
 export const ARENA_NOTE =
-  "Paper / research only. Four exploratory strategies replayed side-by-side on the same public Coinbase forward window; none is proven, none is live-ready, zero live orders, delisted coverage MISSING (survivorship-biased universe). Costs >= 50 bps per side, fills delayed >= 1 bar.";
+  "Paper / research only. Exploratory strategies replayed side-by-side on the same public Coinbase forward window; none is proven, none is live-ready, zero live orders, delisted coverage MISSING (survivorship-biased universe). Costs >= 50 bps per side, fills delayed >= 1 bar.";
 export const STRESS_NOTE =
   "Reference only: what-if history on the survivorship-biased v3 pre-2024 cache. Not out-of-sample evidence (the pre-2024 back-holdout window is already spent for crypto_v2_def_seq308) and never a basis for proven or live status.";
 const RUBRIC_NOTE =
-  "Below 90 forward days every strategy stays PROVISIONAL_INSUFFICIENT_DAYS. From 90 days a strategy needs forwardReturn > 0, excessBtcReturn > 0 and maxDrawdown <= 0.35 to reach RUBRIC_MET_PENDING_HUMAN_REVIEW; that still requires human review and is never proven or live-ready.";
+  "Two-stage locked rubric. Stage 1 (90 days) only ELIMINATES: under 90 forward days PROVISIONAL_INSUFFICIENT_DAYS; from 90 days under 20 invested days INSUFFICIENT_EXPOSURE_EXTEND; more than 10% net behind crypto_btc_trend_cash (the baseline itself: BTC buy-and-hold and USD cash) or a max drawdown worse than BTC buy-and-hold is ELIMINATED_90D; otherwise SURVIVED_90D_TRACKING. Stage 2 (180 days) needs a positive 30-day BTC window (else EXTEND_NEEDS_UP_REGIME) and a Holm-adjusted lower 95% block-bootstrap bound above 0 for PAPER_PROMOTION_ELIGIBLE (else FAILED_180D_PROMOTION); that is still proven: false and liveReady: false and needs human governance approval.";
 
 export interface ArenaInput {
   /** The v2 forward window (warm-up + inception..as-of), fetched once by the caller. */
@@ -270,44 +352,132 @@ export function runArena(input: ArenaInput): ArenaSummary {
   if (d.granularity * 1000 !== HOUR_MS) refuse("granularity");
   const roster = resolveRoster();
   const f = input.features ?? computeCryptoFeatures(d);
-  const fromBar = (input.inceptionMs - d.startMs) / HOUR_MS;
   const toBar = (input.asOfMs - d.startMs) / HOUR_MS;
   const forwardBars = (input.asOfMs - input.inceptionMs) / HOUR_MS;
   const forwardDays = r6(forwardBars / 24);
+  const DAY = 86_400_000;
+  const dayKey = (startMs: number, k: number): number => Math.floor((startMs + k * HOUR_MS) / DAY);
+  const mult = (xs: ArrayLike<number>): number => 1 + compound(xs);
+  const baselineCandidate = roster.find((c) => c.candidateId === ARENA_BASELINE_ID)!;
+  const defaultStartMs = Date.parse(DEFAULT_PAPER_INCEPTION);
+  // The baseline (crypto_btc_trend_cash) is replayed from every distinct forward start so each strategy is compared over ITS OWN window.
+  const baselines = new Map<number, { ret: number; net: Float64Array; multiple: number }>();
+  const baselineFrom = (startMs: number): { ret: number; net: Float64Array; multiple: number } => {
+    const hit = baselines.get(startMs);
+    if (hit) return hit;
+    const run = runCryptoPaperPicker({ data: d, features: f, candidate: baselineCandidate, asOfMs: input.asOfMs, inceptionMs: startMs, notionalUsd: notional, cost, engine, dryRun: true });
+    const tr = simulateCryptoWindow(d, f, baselineCandidate.spec, engine, { fromBar: (startMs - d.startMs) / HOUR_MS, toBar });
+    const v = { ret: r6(run.summary.equityMultiple - 1), net: tr.net, multiple: run.summary.equityMultiple };
+    baselines.set(startMs, v);
+    return v;
+  };
   let btcMultiple = Number.NaN;
   let ewMultiple = Number.NaN;
-  const rows: ArenaRow[] = roster.map((candidate) => {
-    const run = runCryptoPaperPicker({ data: d, features: f, candidate, asOfMs: input.asOfMs, inceptionMs: input.inceptionMs, notionalUsd: notional, cost, engine, dryRun: true });
+  const groupBtc = new Map<number, number>();
+  interface Core {
+    row: Omit<ArenaRow, "bootstrap" | "qualificationStatus">;
+    tests: Array<{ daily: number[]; seed: string }>;
+    rec: DayRecord;
+  }
+  const cores: Core[] = roster.map((candidate) => {
+    const startMs = candidate.forwardStartUtc ? Math.max(Date.parse(candidate.forwardStartUtc), input.inceptionMs) : input.inceptionMs;
+    if (!(input.asOfMs > startMs)) return refuse(`arena-as-of-not-after-forward-start:${candidate.candidateId}`);
+    const fromBar = (startMs - d.startMs) / HOUR_MS;
+    const run = runCryptoPaperPicker({ data: d, features: f, candidate, asOfMs: input.asOfMs, inceptionMs: startMs, notionalUsd: notional, cost, engine, dryRun: true });
     const s = run.summary;
-    if (!Number.isNaN(btcMultiple) && (btcMultiple !== s.btcMultiple || ewMultiple !== s.ewMultiple)) refuse("arena-benchmark-mismatch");
-    btcMultiple = s.btcMultiple;
-    ewMultiple = s.ewMultiple;
+    if (groupBtc.has(startMs) && groupBtc.get(startMs) !== s.btcMultiple) refuse("arena-benchmark-mismatch");
+    groupBtc.set(startMs, s.btcMultiple);
+    if (startMs === input.inceptionMs) {
+      if (!Number.isNaN(btcMultiple) && (btcMultiple !== s.btcMultiple || ewMultiple !== s.ewMultiple)) refuse("arena-benchmark-mismatch");
+      btcMultiple = s.btcMultiple;
+      ewMultiple = s.ewMultiple;
+    }
     const tr = simulateCryptoWindow(d, f, candidate.spec, engine, { fromBar, toBar });
     const forwardReturn = r6(s.equityMultiple - 1);
     const excessBtcReturn = r6(s.equityMultiple - s.btcMultiple);
-    const maxDrawdown = r6(maxDrawdownOf(dailyCompound(input.inceptionMs, tr.net)));
+    const stratDaily = dailyCompound(startMs, tr.net);
+    const btcDaily = dailyCompound(startMs, tr.btc);
+    const maxDrawdown = r6(maxDrawdownOf(stratDaily));
+    const btcMaxDrawdown = r6(maxDrawdownOf(btcDaily));
+    const isBaseline = candidate.candidateId === ARENA_BASELINE_ID;
+    const base = baselineFrom(startMs);
+    const baseDaily = dailyCompound(startMs, base.net);
+    const excessReturnVsBtcTrendCash = r6(isBaseline ? s.equityMultiple - Math.max(s.btcMultiple, 1) : s.equityMultiple - base.multiple);
+    const seed = `${candidate.candidateId}|${isoZ(startMs)}|${isoZ(input.asOfMs)}`;
+    const tests = isBaseline
+      ? [
+          { daily: stratDaily.map((x, i) => x - btcDaily[i]!), seed: `${seed}|vs-btc` },
+          { daily: [...stratDaily], seed: `${seed}|vs-cash` },
+        ]
+      : [{ daily: stratDaily.map((x, i) => x - baseDaily[i]!), seed: `${seed}|vs-baseline` }];
+    const investedSet = new Set<number>();
+    const rec: DayRecord = { returns: new Map(), cash: new Map() };
+    tr.invested.forEach((w, k) => {
+      const key = dayKey(startMs, k);
+      if (w > 1e-9) investedSet.add(key);
+      rec.cash.set(key, (rec.cash.get(key) ?? true) && !(w > 1e-9));
+    });
+    const keys = [...rec.cash.keys()].sort((a, b) => a - b);
+    keys.forEach((key, i) => rec.returns.set(key, stratDaily[i]!));
+    // positive full 30-day BTC window inside the forward window
+    let hasUpRegime = false;
+    for (let i = 30; i <= btcDaily.length && !hasUpRegime; i += 1) hasUpRegime = compound(btcDaily.slice(i - 30, i)) > 0;
     return {
-      candidateId: candidate.candidateId,
-      strategyHash: candidate.strategyHash,
-      regime: s.regime,
-      investedWeightAfter: s.investedWeightAfter,
-      cashWeightAfter: s.cashWeightAfter,
-      heldCountAfter: s.heldCountAfter,
-      forwardReturn,
-      excessBtcReturn,
-      excessEwReturn: r6(s.equityMultiple - s.ewMultiple),
-      maxDrawdown,
-      tradeCount: s.tradeCount,
-      rebalanceCount: s.rebalanceCount,
-      stopExitCount: s.stopExitCount,
-      totalFeeFraction: r6(tr.costPaid),
-      qualificationStatus: qualify({ forwardDaysTracked: forwardDays, forwardReturn, excessBtcReturn, maxDrawdown }),
-      proven: false,
-      liveReady: false,
-      delistedCoverage: DELISTED_COVERAGE,
-      survivorshipDisclosure: SURVIVORSHIP_DISCLOSURE,
+      row: {
+        candidateId: candidate.candidateId,
+        strategyHash: candidate.strategyHash,
+        regime: s.regime,
+        investedWeightAfter: s.investedWeightAfter,
+        cashWeightAfter: s.cashWeightAfter,
+        heldCountAfter: s.heldCountAfter,
+        forwardStartUtc: isoZ(startMs),
+        forwardDaysTracked: r6((input.asOfMs - startMs) / HOUR_MS / 24),
+        forwardReturn,
+        excessBtcReturn,
+        excessEwReturn: r6(s.equityMultiple - s.ewMultiple),
+        maxDrawdown,
+        investedDays: investedSet.size,
+        hasUpRegime,
+        btcMultiple: s.btcMultiple,
+        btcMaxDrawdown,
+        btcTrendCashReturn: base.ret,
+        excessReturnVsBtcTrendCash,
+        baseline: isBaseline ? "BTC_BUY_AND_HOLD_AND_USD_CASH" : "crypto_btc_trend_cash",
+        tradeCount: s.tradeCount,
+        rebalanceCount: s.rebalanceCount,
+        stopExitCount: s.stopExitCount,
+        totalFeeFraction: r6(tr.costPaid),
+        proven: false,
+        liveReady: false,
+        delistedCoverage: DELISTED_COVERAGE,
+        survivorshipDisclosure: SURVIVORSHIP_DISCLOSURE,
+      },
+      tests,
+      rec,
     };
   });
+  // deterministic block bootstrap per strategy, then ONE Holm family over ALL registered strategies
+  const raws = cores.map((c) => rawTest(c.tests));
+  const holm = holmAdjust(raws, FAMILY_ALPHA);
+  const rows: ArenaRow[] = cores.map((c, i) => {
+    const raw = raws[i]!;
+    const h = holm[i]!;
+    const bootstrap: ArenaRow["bootstrap"] = {
+      nDays: raw.nDays,
+      blockDays: BOOTSTRAP_BLOCK_DAYS,
+      resamples: BOOTSTRAP_RESAMPLES,
+      meanDailyExcess: raw.meanDailyExcess,
+      pValue: r6(raw.pValue),
+      ci95: raw.ci95,
+      holmFamilySize: HOLM_FAMILY_SIZE,
+      holmRank: h.holmRank,
+      holmPValue: h.holmPValue,
+      holmLower95: h.holmLower95,
+    };
+    const r = c.row;
+    return { ...r, bootstrap, qualificationStatus: qualify({ forwardDaysTracked: r.forwardDaysTracked, investedDays: r.investedDays, hasUpRegime: r.hasUpRegime, excessReturnVsBtcTrendCash: r.excessReturnVsBtcTrendCash, maxDrawdown: r.maxDrawdown, btcMaxDrawdown: r.btcMaxDrawdown, holmLower95: h.holmLower95 }) };
+  });
+  const globalBase = baselineFrom(input.inceptionMs);
   const summary: ArenaSummary = {
     kind: ARENA_SUMMARY_KIND,
     version: ARENA_VERSION,
@@ -332,7 +502,21 @@ export function runArena(input: ArenaInput): ArenaSummary {
     engine: { costBpsPerSide: engine.costBpsPerSide, costSensitivityOnly: false, executionDelayBars: engine.executionDelayBars, untradedEndPenaltyBps: engine.untradedEndPenaltyBps },
     btcMultiple,
     ewMultiple,
-    qualificationRubric: { minForwardDays: ARENA_MIN_FORWARD_DAYS, minForwardReturn: 0, minExcessBtcReturn: 0, maxDrawdown: ARENA_MAX_DRAWDOWN, humanReviewRequired: true, note: RUBRIC_NOTE },
+    benchmarks: { btcBuyAndHoldMultiple: btcMultiple, usdCashMultiple: 1, btcTrendCashMultiple: r6(globalBase.multiple), ewMultiple },
+    holmFamilySize: HOLM_FAMILY_SIZE,
+    qualificationRubric: {
+      version: 2,
+      eliminationDays: ARENA_ELIMINATION_DAYS,
+      promotionDays: ARENA_PROMOTION_DAYS,
+      minInvestedDays: ARENA_MIN_INVESTED_DAYS,
+      eliminationExcessVsBtcTrendCash: ARENA_ELIMINATION_EXCESS,
+      eliminationIfDrawdownWorseThanBtc: true,
+      bootstrap: { method: "circular-block", blockDays: BOOTSTRAP_BLOCK_DAYS, resamples: BOOTSTRAP_RESAMPLES, familyAlpha: FAMILY_ALPHA, holmFamilySize: HOLM_FAMILY_SIZE },
+      humanReviewRequired: true,
+      editRule: EDIT_RULE,
+      note: RUBRIC_NOTE,
+    },
+    overlapReport: overlapReport(roster.map((c) => c.candidateId), cores.map((c) => c.rec)),
     roster: rows,
     ...(input.stress ? { stressReference: runStressReference(input.stress.data, roster, engine, input.stress.coverage) } : {}),
     note: ARENA_NOTE,
@@ -357,11 +541,26 @@ export function assertArenaSummary(value: unknown): ArenaSummary {
     if (r.strategyHash !== frozen[i]!.strategyHash) refuse(`arena-summary:hash:${r.candidateId}`);
     if (r.proven !== false || r.liveReady !== false || r.delistedCoverage !== "MISSING" || r.survivorshipDisclosure !== true) refuse(`arena-summary:row-stamps:${r.candidateId}`);
     if (!QUALIFICATIONS.includes(r.qualificationStatus)) refuse(`arena-summary:qualification:${r.candidateId}`);
-    if (qualify({ forwardDaysTracked: v.forwardDaysTracked, forwardReturn: r.forwardReturn, excessBtcReturn: r.excessBtcReturn, maxDrawdown: r.maxDrawdown }) !== r.qualificationStatus) refuse(`arena-summary:rubric:${r.candidateId}`);
+    const own = Date.parse(r.forwardStartUtc);
+    const want = frozen[i]!.forwardStartUtc ? Math.max(Date.parse(frozen[i]!.forwardStartUtc!), Date.parse(v.inceptionBarUtc)) : Date.parse(v.inceptionBarUtc);
+    if (!(own === want)) refuse(`arena-summary:forward-start:${r.candidateId}`);
+    const bs = r.bootstrap;
+    if (!bs || bs.holmFamilySize !== ARENA_ROSTER.length || !(bs.holmRank >= 1 && bs.holmRank <= ARENA_ROSTER.length)) refuse(`arena-summary:holm-family:${r.candidateId}`);
+    for (const x of [bs.meanDailyExcess, bs.pValue, bs.ci95.lower, bs.ci95.upper, bs.holmPValue, bs.holmLower95, r.btcMultiple, r.btcMaxDrawdown, r.btcTrendCashReturn, r.excessReturnVsBtcTrendCash, r.forwardDaysTracked]) if (!Number.isFinite(x)) refuse(`arena-summary:nan:${r.candidateId}`);
+    if (!(bs.pValue > 0 && bs.pValue <= 1 && bs.holmPValue >= bs.pValue - 1e-9 && bs.holmPValue <= 1) || !Number.isInteger(r.investedDays) || r.investedDays < 0 || typeof r.hasUpRegime !== "boolean") refuse(`arena-summary:bootstrap:${r.candidateId}`);
+    if (qualify({ forwardDaysTracked: r.forwardDaysTracked, investedDays: r.investedDays, hasUpRegime: r.hasUpRegime, excessReturnVsBtcTrendCash: r.excessReturnVsBtcTrendCash, maxDrawdown: r.maxDrawdown, btcMaxDrawdown: r.btcMaxDrawdown, holmLower95: bs.holmLower95 }) !== r.qualificationStatus) refuse(`arena-summary:rubric:${r.candidateId}`);
     for (const k of ["investedWeightAfter", "cashWeightAfter", "forwardReturn", "excessBtcReturn", "excessEwReturn", "maxDrawdown", "totalFeeFraction"] as const) if (!Number.isFinite(r[k])) refuse(`arena-summary:number:${r.candidateId}:${k}`);
     for (const k of ["heldCountAfter", "tradeCount", "rebalanceCount", "stopExitCount"] as const) if (!(Number.isInteger(r[k]) && r[k] >= 0)) refuse(`arena-summary:count:${r.candidateId}:${k}`);
   }
   if (!Number.isFinite(v.btcMultiple) || !Number.isFinite(v.ewMultiple) || !Number.isFinite(v.forwardDaysTracked)) refuse("arena-summary:benchmarks");
+  if (v.holmFamilySize !== ARENA_ROSTER.length || v.benchmarks?.usdCashMultiple !== 1 || !Number.isFinite(v.benchmarks.btcTrendCashMultiple) || !Number.isFinite(v.benchmarks.btcBuyAndHoldMultiple)) refuse("arena-summary:benchmarks-v2");
+  const ov = v.overlapReport;
+  if (!ov || ov.strategies !== ARENA_ROSTER.length || ov.matchups.length !== (ARENA_ROSTER.length * (ARENA_ROSTER.length - 1)) / 2) refuse("arena-summary:overlap");
+  for (const p of ov.matchups) {
+    const okFrac = p.sharedCashDayFraction === null || (p.sharedCashDayFraction >= 0 && p.sharedCashDayFraction <= 1);
+    const okCorr = p.dailyReturnCorrelation === null || (p.dailyReturnCorrelation >= -1 && p.dailyReturnCorrelation <= 1);
+    if (!okFrac || !okCorr || (p.dailyReturnCorrelation === null && p.note === undefined) || (p.sharedCashDayFraction !== null && p.sharedCashDayFraction >= ov.warnThreshold && !p.warning)) refuse("arena-summary:overlap-pair");
+  }
   if (v.stressReference !== undefined) {
     const s = v.stressReference;
     if (s.label !== STRESS_LABEL || s.referenceOnly !== true) refuse("arena-summary:stress-label");
@@ -384,22 +583,35 @@ export function renderArenaScoreboard(s: ArenaSummary): string {
   L.push(
     `- Inception bar: ${s.inceptionBarUtc}; as-of bar: ${s.asOfBarUtc}; forward days tracked: ${s.forwardDaysTracked.toFixed(2)} (${s.forwardBarsTracked} hourly bars)`,
     `- Universe: ${s.universeId} (${s.universeSize} public spot pairs, names withheld); cost ${s.engine.costBpsPerSide} bps per side; fills delayed ${s.engine.executionDelayBars} bar(s); dry run (no ledger, zero live orders)`,
-    `- Benchmarks over the same window: BTC buy-and-hold multiple ${s.btcMultiple.toFixed(4)}x; equal-weight universe multiple ${s.ewMultiple.toFixed(4)}x`,
+    `- Benchmarks over the global window (inception to as-of): BTC buy-and-hold ${s.benchmarks.btcBuyAndHoldMultiple.toFixed(4)}x; USD cash ${s.benchmarks.usdCashMultiple.toFixed(4)}x; crypto_btc_trend_cash baseline ${s.benchmarks.btcTrendCashMultiple.toFixed(4)}x; equal-weight universe ${s.benchmarks.ewMultiple.toFixed(4)}x`,
+    `- Each strategy is scored from its OWN forward clock (Start column); excess is vs crypto_btc_trend_cash over that window (the baseline: vs BTC buy-and-hold and USD cash). Holm family size ${s.holmFamilySize} (all registered strategies).`,
     "",
-    "| Strategy | Hash | Regime | Invested | Cash | Held | Forward return | vs BTC | vs EW | Max drawdown | Trades | Rebalances | Stop exits | Fees | Status |",
-    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    "| Strategy | Hash | Start (UTC) | Days | Invested days | Regime | Invested | Cash | Held | Forward return | vs BTC | vs trend-cash | vs EW | Max drawdown | BTC max drawdown | Trades | Rebalances | Stop exits | Fees | Mean daily excess | Raw p | Holm p | Holm lower 95 | Status |",
+    "| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
   );
   for (const r of s.roster)
     L.push(
-      `| ${r.candidateId} | ${r.strategyHash.slice(0, 8)} | ${r.regime} | ${pct(r.investedWeightAfter)} | ${pct(r.cashWeightAfter)} | ${r.heldCountAfter} | ${signed(r.forwardReturn)} | ${signed(r.excessBtcReturn)} | ${signed(r.excessEwReturn)} | ${pct(r.maxDrawdown)} | ${r.tradeCount} | ${r.rebalanceCount} | ${r.stopExitCount} | ${pct(r.totalFeeFraction)} | ${r.qualificationStatus} |`,
+      `| ${r.candidateId} | ${r.strategyHash.slice(0, 8)} | ${r.forwardStartUtc.slice(0, 10)} | ${r.forwardDaysTracked.toFixed(2)} | ${r.investedDays} | ${r.regime} | ${pct(r.investedWeightAfter)} | ${pct(r.cashWeightAfter)} | ${r.heldCountAfter} | ${signed(r.forwardReturn)} | ${signed(r.excessBtcReturn)} | ${signed(r.excessReturnVsBtcTrendCash)} | ${signed(r.excessEwReturn)} | ${pct(r.maxDrawdown)} | ${pct(r.btcMaxDrawdown)} | ${r.tradeCount} | ${r.rebalanceCount} | ${r.stopExitCount} | ${pct(r.totalFeeFraction)} | ${signed(r.bootstrap.meanDailyExcess)} | ${r.bootstrap.pValue.toFixed(3)} | ${r.bootstrap.holmPValue.toFixed(3)} | ${signed(r.bootstrap.holmLower95)} | ${r.qualificationStatus} |`,
     );
+  const q = s.qualificationRubric;
   L.push(
     "",
-    "### Qualification rubric",
+    "### Qualification rubric (locked two-stage)",
     "",
-    `- Under ${s.qualificationRubric.minForwardDays} forward days every strategy is PROVISIONAL_INSUFFICIENT_DAYS, whatever its return.`,
-    `- From ${s.qualificationRubric.minForwardDays} days a strategy needs forward return > 0, excess return over BTC > 0 and max drawdown <= ${pct(s.qualificationRubric.maxDrawdown)} to reach RUBRIC_MET_PENDING_HUMAN_REVIEW; otherwise RUBRIC_NOT_MET.`,
-    "- Meeting the rubric is never proof: human review is required before any live consideration. Every row stays proven: false, liveReady: false.",
+    `- Under ${q.eliminationDays} forward days every strategy is PROVISIONAL_INSUFFICIENT_DAYS, whatever its return.`,
+    `- Stage 1, ${q.eliminationDays}-day ELIMINATION round (not a promotion): from ${q.eliminationDays} days with fewer than ${q.minInvestedDays} invested days the status is INSUFFICIENT_EXPOSURE_EXTEND; more than ${pct(-q.eliminationExcessVsBtcTrendCash)} net behind crypto_btc_trend_cash (the baseline itself: BTC buy-and-hold and USD cash) or a max drawdown worse than BTC buy-and-hold is ELIMINATED_90D; otherwise SURVIVED_90D_TRACKING.`,
+    `- Stage 2, ${q.promotionDays}-day PAPER promotion: exposure and elimination checks first, then no positive 30-day BTC window is EXTEND_NEEDS_UP_REGIME; a Holm-adjusted lower 95% bound of the mean daily excess above 0 (circular block bootstrap, ${q.bootstrap.blockDays}-day blocks, ${q.bootstrap.resamples} resamples, family of ${q.bootstrap.holmFamilySize}) is PAPER_PROMOTION_ELIGIBLE, otherwise FAILED_180D_PROMOTION.`,
+    "- PAPER_PROMOTION_ELIGIBLE is never proof: every row stays proven: false, liveReady: false and live consideration needs explicit human governance approval.",
+    `- ${q.editRule}`,
+    "",
+    "### Regime / position overlap",
+    "",
+    `- All-strategies-in-cash day fraction: ${s.overlapReport.allCashDayFraction === null ? "n/a" : pct(s.overlapReport.allCashDayFraction)} (${s.overlapReport.allCashDays} of ${s.overlapReport.allCashOverlapDays} days on which every strategy has data)`,
+    ...s.overlapReport.warnings.map((w) => `- WARNING: ${w}`),
+    "",
+    "| Strategy A | Strategy B | Overlap days | Shared cash-day fraction | Daily return correlation |",
+    "| --- | --- | ---: | ---: | --- |",
+    ...s.overlapReport.matchups.map((p) => `| ${p.a} | ${p.b} | ${p.overlapDays} | ${p.sharedCashDayFraction === null ? "n/a" : pct(p.sharedCashDayFraction)} | ${p.dailyReturnCorrelation === null ? `null (${p.note ?? "n/a"})` : p.dailyReturnCorrelation.toFixed(3)} |`),
   );
   if (s.stressReference) {
     const t = s.stressReference;
