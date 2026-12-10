@@ -10,8 +10,10 @@
  * The scoring start is derived from the ledger (earliest Champion `firstScoredSessionDate`), never
  * from a free-form date. Refuses --bps < 10, any date argument <= 2026-11-20, holdout / unseal /
  * live / alert / publish arguments, and research-ledger/. `track --require-committed` reads each
- * promoted line's commit day with `git blame` and refuses a line that is uncommitted or was
- * committed on/after its firstScoredSessionDate. With 0 Champions `track` writes
+ * promoted line's commit day with `git blame --first-parent --line-porcelain` (the merge or squash
+ * that landed the line on the first-parent history, typically `main`) and refuses a line that is
+ * uncommitted or was committed on/after its firstScoredSessionDate. A shallow repository is
+ * refused before blame. With 0 Champions `track` writes
  * {promotedCount: 0, status: "NO_PROMOTED_CHAMPIONS"} and exits 0 without any data.
  */
 import { execFileSync } from "node:child_process";
@@ -38,14 +40,18 @@ function arg(args: string[], key: string, fallback?: string): string {
 
 /**
  * UTC commit day of every line of `promotedPath` (null = not committed), via read-only
- * `git blame --line-porcelain`. Needs full history (the workflow checks out with fetch-depth 0;
- * a shallow boundary would only make lines look newer, which fails closed).
+ * `git blame --first-parent --line-porcelain`. `--first-parent` dates a line by the merge or
+ * squash that landed it on the checked-out first-parent history (so a Dec 1 branch commit
+ * merged `--no-ff` on Dec 10 is dated Dec 10, not Dec 1). Needs full history (the workflow
+ * checks out with fetch-depth 0); a shallow repository is refused explicitly.
  */
 export function promotedCommitDays(repoTop: string, promotedPath: string): (string | null)[] {
   const rel = relative(resolve(repoTop), resolve(promotedPath));
   if (rel.startsWith("..") || isAbsolute(rel)) throw new Error(`${AUTORESEARCH_FORWARD_ARG}:ledger-not-in-repo`);
   if (!existsSync(promotedPath)) return [];
-  const out = execFileSync("git", ["-C", repoTop, "blame", "--line-porcelain", "--", rel], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
+  const shallow = execFileSync("git", ["-C", repoTop, "rev-parse", "--is-shallow-repository"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  if (shallow === "true") throw new Error(`${AUTORESEARCH_FORWARD_ARG}:shallow-repository`);
+  const out = execFileSync("git", ["-C", repoTop, "blame", "--first-parent", "--line-porcelain", "--", rel], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
   const days: (string | null)[] = [];
   let sha = "";
   let time: number | undefined;

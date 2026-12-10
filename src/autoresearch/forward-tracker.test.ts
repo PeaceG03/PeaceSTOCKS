@@ -518,3 +518,61 @@ test("PR #152 M1 carry-over: topK x maxSingleWeight >= 1 validated, meanInvested
   assert.equal(r.status, "FORWARD_TRACKING_FAIL");
   assert.ok(r.failures.includes("MEAN_INVESTED_WEIGHT_BELOW_MIN"));
 });
+
+function seededNoFfPromotion(firstScored: string): { dir: string; ld: string } {
+  const dir = tmp();
+  git(dir, undefined, "init", "-q", "-b", "main");
+  git(dir, "2026-11-30T12:00:00Z", "commit", "--allow-empty", "-qm", "init");
+  git(dir, undefined, "checkout", "-q", "-b", "feature");
+  const ld = join(dir, "autoresearch-ledger");
+  mkdirSync(ld);
+  writeFileSync(join(ld, "promoted.jsonl"), "");
+  const l = new AutoresearchLedger(ld);
+  l.append(body(0));
+  l.promote({ sourceTrialSeq: 0, firstScoredSessionDate: firstScored, now: () => "2026-12-01T21:00:00Z" });
+  git(dir, "2026-12-01T21:00:00Z", "add", "-A");
+  git(dir, "2026-12-01T21:00:00Z", "commit", "-qm", "promote 0");
+  git(dir, undefined, "checkout", "-q", "main");
+  git(dir, "2026-12-10T12:00:00Z", "merge", "--no-ff", "-qm", "merge promotion", "feature");
+  return { dir, ld };
+}
+
+test("git blame --first-parent: a --no-ff merge dates the line by the merge commit on main, not the branch commit", async () => {
+  const early = seededNoFfPromotion("2026-12-03");
+  try {
+    assert.deepEqual(promotedCommitDays(early.dir, join(early.ld, "promoted.jsonl")), ["2026-12-10"]);
+    await assert.rejects(
+      autoresearchForwardMain(["plan", "--ledger-dir", early.ld, "--require-committed"], { repoTop: early.dir }),
+      /committed-on-or-after-firstScoredSessionDate/u,
+    );
+  } finally { rmSync(early.dir, { recursive: true, force: true }); }
+
+  const late = seededNoFfPromotion("2026-12-11");
+  try {
+    assert.deepEqual(promotedCommitDays(late.dir, join(late.ld, "promoted.jsonl")), ["2026-12-10"]);
+    const plan = await autoresearchForwardMain(["plan", "--ledger-dir", late.ld, "--require-committed"], { repoTop: late.dir }) as { promotedCount: number };
+    assert.equal(plan.promotedCount, 1);
+  } finally { rmSync(late.dir, { recursive: true, force: true }); }
+});
+
+test("promotedCommitDays refuses a shallow repository before blame", () => {
+  const src = tmp();
+  try {
+    git(src, undefined, "init", "-q", "-b", "main");
+    const ld = join(src, "autoresearch-ledger");
+    mkdirSync(ld);
+    writeFileSync(join(ld, "promoted.jsonl"), "{}\n");
+    git(src, "2026-12-01T21:00:00Z", "add", "-A");
+    git(src, "2026-12-01T21:00:00Z", "commit", "-qm", "init");
+    const parent = tmp();
+    const dest = join(parent, "clone");
+    try {
+      execFileSync("git", ["-c", "protocol.file.allow=always", "clone", "-q", "--depth", "1", `file://${src}`, dest], { encoding: "utf8", env: gitEnv(parent) });
+      assert.throws(
+        () => promotedCommitDays(dest, join(dest, "autoresearch-ledger", "promoted.jsonl")),
+        /AUTORESEARCH_FORWARD_ARG:shallow-repository/u,
+      );
+    } finally { rmSync(parent, { recursive: true, force: true }); }
+  } finally { rmSync(src, { recursive: true, force: true }); }
+});
+

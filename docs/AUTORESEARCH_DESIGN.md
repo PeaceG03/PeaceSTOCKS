@@ -230,9 +230,12 @@ only; nothing is committed.
   empty, so there is no migration). Everything #152 enforces is kept: strict ISO-8601, aggregate-only,
   one promotion per `strategyHash`.
 - Anti-retroactive rule: `promotedAt` date `< firstScoredSessionDate`; `firstScoredSessionDate >
-  2026-11-20`; with `--require-committed` the `git blame` commit day of the line must also be `<
-  firstScoredSessionDate` (uncommitted lines are refused). Checked in the ledger verifier **and** again
-  in `assertForwardChampion`.
+  2026-11-20`; with `--require-committed` the `git blame --first-parent --line-porcelain` commit day
+  of the line (the merge or squash that landed it on `main`, not an earlier feature-branch commit)
+  must also be `< firstScoredSessionDate` (uncommitted lines are refused; a shallow repository is
+  refused before blame). This git commit-day check runs under `--require-committed` at forward-track
+  time (`autoresearch-forward.yml`); it is not run inside `tests.yml`. The ledger verifier and
+  `assertForwardChampion` still check `promotedAt` and the post-holdout bound independently of git.
 - Scoring: the same `decideWeights`/`simulateRange` engine as Zone 1, so the #152 B1 honest weight drift
   on 5d/10d cadences, canonicalized signal-term hashing, and spec bounds (including `topK *
   maxSingleWeight >= 1`) apply unchanged; cost floor 10 bps/side on full weight-change turnover; the

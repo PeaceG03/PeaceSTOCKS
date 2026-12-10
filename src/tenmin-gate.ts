@@ -99,7 +99,7 @@ async function listRuns(workflow: string, query: string): Promise<RunLike[]> {
 }
 
 /** Workflows whose active run holds the history chain (one Massive key user at a time). */
-export const HOLDING_WORKFLOWS = ["gap-refill.yml"] as const;
+export const HOLDING_WORKFLOWS = ["gap-refill.yml", "bars-only-catchup.yml"] as const;
 export const GATE_HELD = "held:gap-refill";
 
 /** Pure: does any listed run hold the key (queued / waiting / in progress)? */
