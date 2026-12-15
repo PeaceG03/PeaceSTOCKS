@@ -32,7 +32,7 @@ import { CANDIDATE_IDS, resolveCandidate, type CandidateId, type ResolvedCandida
 import { isWeeklyBtcId, simulateWeeklyBtc, weeklyBtcNeedsData, weeklyCostStamp, WEEKLY_BTC_FORWARD_START_MS, WEEKLY_BTC_FORWARD_START_UTC, WEEKLY_BTC_HASHES, DAY_MS as WEEKLY_DAY_MS, type DailyBar, type WeeklyBtcId } from "./weekly-btc";
 import { BOOTSTRAP_BLOCK_DAYS, BOOTSTRAP_RESAMPLES, FAMILY_ALPHA, holmAdjust, overlapReport, rawTest, type DayRecord, type OverlapReport } from "./arena-stats";
 import { assertNotionalUsd, DEFAULT_NOTIONAL_USD, runCryptoPaperPicker, type PaperSummary } from "./picker";
-import { CRYPTO_PAPER_STAMPS, DEFAULT_PAPER_INCEPTION, HOUR_MS, PAPER_HEADER, PAPER_ZONE_FROM_MS, refuse, type CostChoice } from "./stamps";
+import { CRYPTO_PAPER_STAMPS, DEFAULT_PAPER_INCEPTION, HOUR_MS, PAPER_HEADER, PAPER_ZONE_FROM_MS, refuse, resolveCost, resolveEngine, type CostChoice } from "./stamps";
 
 export const ARENA_ROSTER = [
   "crypto_v2_def_seq308",
@@ -63,6 +63,17 @@ export const ARENA_MIN_INVESTED_DAYS = 20;
 /** Eliminated when more than 10% net behind the baseline over the strategy's own forward window. */
 export const ARENA_ELIMINATION_EXCESS = -0.1;
 export const STRESS_LABEL = "IN_SAMPLE_OR_SPENT_REFERENCE_ONLY";
+/**
+ * SHADOW / INFORMATIONAL cost view: Coinbase US Intro tier is really 0.50% maker / 0.90% taker, so a market order costs ~90 bps per side. Every
+ * roster row is re-run through the SAME unchanged strategy / engine at this cost. It never enters qualification, the Holm family, the bootstrap,
+ * the overlap report or any gate, whatever `--cost-bps` the arena itself runs at (shadow always uses 90 as its cost_bps input).
+ *  - 1h-engine rows: 90 bps per side (the engine's per-side cost).
+ *  - weekly BTC rows: derived exactly like their base rows (cost_bps + 10 slippage): 90 fee + 10 slippage = 100 bps per side all-in.
+ */
+export const SHADOW_COST_BPS = 90;
+export const SHADOW_LABEL = "SHADOW_INFORMATIONAL_ONLY";
+export const SHADOW_NOTE =
+  "SHADOW / informational only: the same unchanged strategy re-run at 90 bps per side (Coinbase US Intro-tier taker/market-order cost; weekly BTC rows 90 fee + 10 slippage). Not used for qualification, Holm, bootstrap, overlap or any gate.";
 export const EDIT_RULE = "Any code or parameter edit requires a NEW strategy id and resets its forward clock.";
 
 export type Qualification =
@@ -109,6 +120,22 @@ export function assertArenaFloors(costBpsPerSide: number, executionDelayBars: nu
   if (!Number.isFinite(costBpsPerSide) || costBpsPerSide < ARENA_MIN_COST_BPS || costSensitivityOnly) refuse(`arena-cost-below-${ARENA_MIN_COST_BPS}-bps`);
   if (!Number.isInteger(executionDelayBars) || executionDelayBars < 1) refuse("arena-execution-delay-below-1");
   if (executionDelayBars !== 1) refuse("arena-execution-delay-must-be-1");
+}
+
+/** SHADOW / informational re-run of one roster row at 90 bps per side (never enters qualification, Holm, bootstrap, overlap or any gate). */
+export interface ShadowRow {
+  label: typeof SHADOW_LABEL;
+  informationalOnly: true;
+  /** All-in cost charged per side: 90 on 1h-engine rows; 100 (90 fee + 10 slippage) on weekly BTC rows. */
+  costBpsPerSide: number;
+  /** Weekly BTC rows only. */
+  feeBpsPerSide?: number;
+  slippageBpsPerSide?: number;
+  forwardReturn: number;
+  excessBtcReturn: number;
+  maxDrawdown: number;
+  tradeCount: number;
+  totalFeeFraction: number;
 }
 
 export interface ArenaRow {
@@ -161,6 +188,8 @@ export interface ArenaRow {
   liveReady: false;
   delistedCoverage: typeof DELISTED_COVERAGE;
   survivorshipDisclosure: true;
+  /** SHADOW / informational 90 bps re-run of this row (see `SHADOW_COST_BPS`). Always emitted by `runArena`; absent only on summaries written before it existed. */
+  shadow90?: ShadowRow;
 }
 
 export interface StressRow {
@@ -375,6 +404,19 @@ export function runArena(input: ArenaInput): ArenaSummary {
   const dayKey = (startMs: number, k: number): number => Math.floor((startMs + k * HOUR_MS) / DAY);
   const mult = (xs: ArrayLike<number>): number => 1 + compound(xs);
   if (weeklyBtcNeedsData(input.asOfMs, input.inceptionMs) && !input.weeklyBtcBars) refuse("arena-weekly-btc-bars-missing");
+  // SHADOW / informational only: 90 bps per side regardless of the arena's own cost; used by nothing but the `shadow90` row field.
+  const shadowCost = resolveCost(SHADOW_COST_BPS, false);
+  const shadowEngine = resolveEngine(shadowCost, engine.executionDelayBars);
+  const shadowZero = (extra: { costBpsPerSide: number; feeBpsPerSide?: number; slippageBpsPerSide?: number }): ShadowRow => ({
+    label: SHADOW_LABEL,
+    informationalOnly: true,
+    ...extra,
+    forwardReturn: 0,
+    excessBtcReturn: 0,
+    maxDrawdown: 0,
+    tradeCount: 0,
+    totalFeeFraction: 0,
+  });
   const baselineCandidate = roster.find((c) => c.candidateId === ARENA_BASELINE_ID)!;
   const defaultStartMs = Date.parse(DEFAULT_PAPER_INCEPTION);
   // The baseline (crypto_btc_trend_cash) is replayed from every distinct forward start so each strategy is compared over ITS OWN window.
@@ -392,13 +434,15 @@ export function runArena(input: ArenaInput): ArenaSummary {
   let ewMultiple = Number.NaN;
   const groupBtc = new Map<number, number>();
   interface Core {
-    row: Omit<ArenaRow, "bootstrap" | "qualificationStatus">;
+    row: Omit<ArenaRow, "bootstrap" | "qualificationStatus" | "shadow90">;
+    shadow: ShadowRow;
     tests: Array<{ daily: number[]; seed: string }>;
     rec: DayRecord;
     notStarted?: true;
   }
   /** Clean placeholder for a strategy whose forward clock has not started at the as-of bar: zero everything, cash, still in the Holm family and the overlap matrix. */
-  const notStartedCore = (candidateId: string, strategyHash: string, startMs: number, costStamp: Pick<ArenaRow, "costBpsPerSide" | "feeBpsPerSide" | "slippageBpsPerSide"> | undefined): Core => ({
+  const notStartedCore = (candidateId: string, strategyHash: string, startMs: number, costStamp: Pick<ArenaRow, "costBpsPerSide" | "feeBpsPerSide" | "slippageBpsPerSide"> | undefined, shadow: ShadowRow): Core => ({
+    shadow,
     row: {
       candidateId,
       strategyHash,
@@ -436,10 +480,22 @@ export function runArena(input: ArenaInput): ArenaSummary {
   const weeklyCore = (id: WeeklyBtcId): Core => {
     const startMs = Math.max(WEEKLY_BTC_FORWARD_START_MS, input.inceptionMs);
     const costStamp = weeklyCostStamp(cost.costBpsPerSide);
-    if (!(input.asOfMs > startMs)) return notStartedCore(id, WEEKLY_BTC_HASHES[id], startMs, costStamp);
+    if (!(input.asOfMs > startMs)) return notStartedCore(id, WEEKLY_BTC_HASHES[id], startMs, costStamp, shadowZero(weeklyCostStamp(SHADOW_COST_BPS)));
     if (startMs % WEEKLY_DAY_MS !== 0) return refuse(`arena-weekly-btc-start-not-day-aligned:${id}`);
     if (!input.weeklyBtcBars) return refuse("arena-weekly-btc-bars-missing");
     const w = simulateWeeklyBtc({ id, bars: input.weeklyBtcBars, asOfMs: input.asOfMs, costBpsPerSide: costStamp.costBpsPerSide, forwardStartMs: startMs });
+    const shadowStamp = weeklyCostStamp(SHADOW_COST_BPS);
+    const sw = simulateWeeklyBtc({ id, bars: input.weeklyBtcBars, asOfMs: input.asOfMs, costBpsPerSide: shadowStamp.costBpsPerSide, forwardStartMs: startMs });
+    const shadow: ShadowRow = {
+      label: SHADOW_LABEL,
+      informationalOnly: true,
+      ...shadowStamp,
+      forwardReturn: r6(sw.equityMultiple - 1),
+      excessBtcReturn: r6(sw.equityMultiple - mult(sw.btcDaily)),
+      maxDrawdown: r6(sw.maxDrawdown),
+      tradeCount: sw.tradeCount,
+      totalFeeFraction: r6(sw.totalFeeFraction),
+    };
     const n = w.dailyReturns.length;
     const base = baselineFrom(startMs);
     const baseDaily = dailyCompound(startMs, base.net).slice(0, n);
@@ -455,6 +511,7 @@ export function runArena(input: ArenaInput): ArenaSummary {
       rec.cash.set(key, !w.investedDay[i]);
     });
     return {
+      shadow,
       row: {
         candidateId: id,
         strategyHash: WEEKLY_BTC_HASHES[id],
@@ -493,7 +550,7 @@ export function runArena(input: ArenaInput): ArenaSummary {
     if (isWeeklyBtcId(rid)) return weeklyCore(rid);
     const candidate = roster.find((c) => c.candidateId === rid)!;
     const startMs = candidate.forwardStartUtc ? Math.max(Date.parse(candidate.forwardStartUtc), input.inceptionMs) : input.inceptionMs;
-    if (!(input.asOfMs > startMs)) return notStartedCore(candidate.candidateId, candidate.strategyHash, startMs, undefined);
+    if (!(input.asOfMs > startMs)) return notStartedCore(candidate.candidateId, candidate.strategyHash, startMs, undefined, shadowZero({ costBpsPerSide: SHADOW_COST_BPS }));
     const fromBar = (startMs - d.startMs) / HOUR_MS;
     const run = runCryptoPaperPicker({ data: d, features: f, candidate, asOfMs: input.asOfMs, inceptionMs: startMs, notionalUsd: notional, cost, engine, dryRun: true });
     const s = run.summary;
@@ -505,6 +562,18 @@ export function runArena(input: ArenaInput): ArenaSummary {
       ewMultiple = s.ewMultiple;
     }
     const tr = simulateCryptoWindow(d, f, candidate.spec, engine, { fromBar, toBar });
+    const shadowRun = runCryptoPaperPicker({ data: d, features: f, candidate, asOfMs: input.asOfMs, inceptionMs: startMs, notionalUsd: notional, cost: shadowCost, engine: shadowEngine, dryRun: true }).summary;
+    const shadowTr = simulateCryptoWindow(d, f, candidate.spec, shadowEngine, { fromBar, toBar });
+    const shadow: ShadowRow = {
+      label: SHADOW_LABEL,
+      informationalOnly: true,
+      costBpsPerSide: SHADOW_COST_BPS,
+      forwardReturn: r6(shadowRun.equityMultiple - 1),
+      excessBtcReturn: r6(shadowRun.equityMultiple - shadowRun.btcMultiple),
+      maxDrawdown: r6(maxDrawdownOf(dailyCompound(startMs, shadowTr.net))),
+      tradeCount: shadowRun.tradeCount,
+      totalFeeFraction: r6(shadowTr.costPaid),
+    };
     const forwardReturn = r6(s.equityMultiple - 1);
     const excessBtcReturn = r6(s.equityMultiple - s.btcMultiple);
     const stratDaily = dailyCompound(startMs, tr.net);
@@ -535,6 +604,7 @@ export function runArena(input: ArenaInput): ArenaSummary {
     let hasUpRegime = false;
     for (let i = 30; i <= btcDaily.length && !hasUpRegime; i += 1) hasUpRegime = compound(btcDaily.slice(i - 30, i)) > 0;
     return {
+      shadow,
       row: {
         candidateId: candidate.candidateId,
         strategyHash: candidate.strategyHash,
@@ -588,8 +658,8 @@ export function runArena(input: ArenaInput): ArenaSummary {
       holmLower95: h.holmLower95,
     };
     const r = c.row;
-    if (c.notStarted) return { ...r, bootstrap, qualificationStatus: NOT_STARTED };
-    return { ...r, bootstrap, qualificationStatus: qualify({ forwardDaysTracked: r.forwardDaysTracked, investedDays: r.investedDays, hasUpRegime: r.hasUpRegime, excessReturnVsBtcTrendCash: r.excessReturnVsBtcTrendCash, maxDrawdown: r.maxDrawdown, btcMaxDrawdown: r.btcMaxDrawdown, holmLower95: h.holmLower95 }) };
+    if (c.notStarted) return { ...r, bootstrap, qualificationStatus: NOT_STARTED, shadow90: c.shadow };
+    return { ...r, bootstrap, qualificationStatus: qualify({ forwardDaysTracked: r.forwardDaysTracked, investedDays: r.investedDays, hasUpRegime: r.hasUpRegime, excessReturnVsBtcTrendCash: r.excessReturnVsBtcTrendCash, maxDrawdown: r.maxDrawdown, btcMaxDrawdown: r.btcMaxDrawdown, holmLower95: h.holmLower95 }), shadow90: c.shadow };
   });
   const globalBase = baselineFrom(input.inceptionMs);
   const summary: ArenaSummary = {
@@ -677,6 +747,15 @@ export function assertArenaSummary(value: unknown): ArenaSummary {
     } else if (qualify({ forwardDaysTracked: r.forwardDaysTracked, investedDays: r.investedDays, hasUpRegime: r.hasUpRegime, excessReturnVsBtcTrendCash: r.excessReturnVsBtcTrendCash, maxDrawdown: r.maxDrawdown, btcMaxDrawdown: r.btcMaxDrawdown, holmLower95: bs.holmLower95 }) !== r.qualificationStatus) refuse(`arena-summary:rubric:${r.candidateId}`);
     for (const k of ["investedWeightAfter", "cashWeightAfter", "forwardReturn", "excessBtcReturn", "excessEwReturn", "maxDrawdown", "totalFeeFraction"] as const) if (!Number.isFinite(r[k])) refuse(`arena-summary:number:${r.candidateId}:${k}`);
     for (const k of ["heldCountAfter", "tradeCount", "rebalanceCount", "stopExitCount"] as const) if (!(Number.isInteger(r[k]) && r[k] >= 0)) refuse(`arena-summary:count:${r.candidateId}:${k}`);
+    // SHADOW / informational 90 bps view: stamps + cost rule only; it is never read by the rubric above
+    if (r.shadow90 !== undefined) {
+      const sh = r.shadow90;
+      const wantCost: { costBpsPerSide: number; feeBpsPerSide?: number; slippageBpsPerSide?: number } = weekly ? weeklyCostStamp(SHADOW_COST_BPS) : { costBpsPerSide: SHADOW_COST_BPS };
+      if (sh.label !== SHADOW_LABEL || sh.informationalOnly !== true) refuse(`arena-summary:shadow-label:${r.candidateId}`);
+      if (sh.costBpsPerSide !== wantCost.costBpsPerSide || sh.feeBpsPerSide !== wantCost.feeBpsPerSide || sh.slippageBpsPerSide !== wantCost.slippageBpsPerSide) refuse(`arena-summary:shadow-cost:${r.candidateId}`);
+      for (const k of ["forwardReturn", "excessBtcReturn", "maxDrawdown", "totalFeeFraction"] as const) if (!Number.isFinite(sh[k])) refuse(`arena-summary:shadow-number:${r.candidateId}:${k}`);
+      if (!(Number.isInteger(sh.tradeCount) && sh.tradeCount >= 0)) refuse(`arena-summary:shadow-count:${r.candidateId}`);
+    }
   }
   if (!Number.isFinite(v.btcMultiple) || !Number.isFinite(v.ewMultiple) || !Number.isFinite(v.forwardDaysTracked)) refuse("arena-summary:benchmarks");
   if (v.holmFamilySize !== ARENA_ROSTER.length || v.benchmarks?.usdCashMultiple !== 1 || !Number.isFinite(v.benchmarks.btcTrendCashMultiple) || !Number.isFinite(v.benchmarks.btcBuyAndHoldMultiple)) refuse("arena-summary:benchmarks-v2");
@@ -702,6 +781,8 @@ export function assertArenaSummary(value: unknown): ArenaSummary {
 const pct = (x: number): string => `${(x * 100).toFixed(2)}%`;
 const signed = (x: number): string => `${x >= 0 ? "+" : ""}${(x * 100).toFixed(2)}%`;
 
+const shadowCells = (sh: ShadowRow | undefined): string => (sh ? `${sh.costBpsPerSide} | ${signed(sh.forwardReturn)} | ${signed(sh.excessBtcReturn)} | ${pct(sh.maxDrawdown)} | ${sh.tradeCount} | ${pct(sh.totalFeeFraction)}` : "n/a | n/a | n/a | n/a | n/a | n/a");
+
 /** The aggregate-only Markdown scoreboard (also appended to the Actions step summary). */
 export function renderArenaScoreboard(s: ArenaSummary): string {
   const L: string[] = [];
@@ -711,17 +792,18 @@ export function renderArenaScoreboard(s: ArenaSummary): string {
     `- Universe: ${s.universeId} (${s.universeSize} public spot pairs, names withheld); cost ${s.engine.costBpsPerSide} bps per side; fills delayed ${s.engine.executionDelayBars} bar(s); dry run (no ledger, zero live orders)`,
     `- Benchmarks over the global window (inception to as-of): BTC buy-and-hold ${s.benchmarks.btcBuyAndHoldMultiple.toFixed(4)}x; USD cash ${s.benchmarks.usdCashMultiple.toFixed(4)}x; crypto_btc_trend_cash baseline ${s.benchmarks.btcTrendCashMultiple.toFixed(4)}x; equal-weight universe ${s.benchmarks.ewMultiple.toFixed(4)}x`,
     `- Each strategy is scored from its OWN forward clock (Start column); excess is vs crypto_btc_trend_cash over that window (the baseline: vs BTC buy-and-hold and USD cash). Holm family size ${s.holmFamilySize} (all registered strategies).`,
+    `- ${SHADOW_NOTE}`,
     ...(() => {
       const w = s.roster.find((r) => isWeeklyBtcId(r.candidateId));
       return w ? [`- Weekly BTC strategies (BTC and USD cash only, daily bars, Sunday decision, next-open fill): ${w.costBpsPerSide} bps per side (${w.feeBpsPerSide} fee + ${w.slippageBpsPerSide} slippage), forward clock ${w.forwardStartUtc}; ${NOT_STARTED} until the as-of bar is after that clock (reported as zeros, still in the Holm family).`] : [];
     })(),
     "",
-    "| Strategy | Hash | Start (UTC) | Days | Invested days | Regime | Invested | Cash | Held | Forward return | vs BTC | vs trend-cash | vs EW | Max drawdown | BTC max drawdown | Trades | Rebalances | Stop exits | Fees | Mean daily excess | Raw p | Holm p | Holm lower 95 | Status |",
-    "| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    "| Strategy | Hash | Start (UTC) | Days | Invested days | Regime | Invested | Cash | Held | Forward return | vs BTC | vs trend-cash | vs EW | Max drawdown | BTC max drawdown | Trades | Rebalances | Stop exits | Fees | Mean daily excess | Raw p | Holm p | Holm lower 95 | Status | SHADOW90 cost (bps/side) | SHADOW90 return | SHADOW90 vs BTC | SHADOW90 max drawdown | SHADOW90 trades | SHADOW90 fees |",
+    "| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
   );
   for (const r of s.roster)
     L.push(
-      `| ${r.candidateId} | ${r.strategyHash.slice(0, 8)} | ${r.forwardStartUtc.slice(0, 10)} | ${r.forwardDaysTracked.toFixed(2)} | ${r.investedDays} | ${r.regime} | ${pct(r.investedWeightAfter)} | ${pct(r.cashWeightAfter)} | ${r.heldCountAfter} | ${signed(r.forwardReturn)} | ${signed(r.excessBtcReturn)} | ${signed(r.excessReturnVsBtcTrendCash)} | ${signed(r.excessEwReturn)} | ${pct(r.maxDrawdown)} | ${pct(r.btcMaxDrawdown)} | ${r.tradeCount} | ${r.rebalanceCount} | ${r.stopExitCount} | ${pct(r.totalFeeFraction)} | ${signed(r.bootstrap.meanDailyExcess)} | ${r.bootstrap.pValue.toFixed(3)} | ${r.bootstrap.holmPValue.toFixed(3)} | ${signed(r.bootstrap.holmLower95)} | ${r.qualificationStatus} |`,
+      `| ${r.candidateId} | ${r.strategyHash.slice(0, 8)} | ${r.forwardStartUtc.slice(0, 10)} | ${r.forwardDaysTracked.toFixed(2)} | ${r.investedDays} | ${r.regime} | ${pct(r.investedWeightAfter)} | ${pct(r.cashWeightAfter)} | ${r.heldCountAfter} | ${signed(r.forwardReturn)} | ${signed(r.excessBtcReturn)} | ${signed(r.excessReturnVsBtcTrendCash)} | ${signed(r.excessEwReturn)} | ${pct(r.maxDrawdown)} | ${pct(r.btcMaxDrawdown)} | ${r.tradeCount} | ${r.rebalanceCount} | ${r.stopExitCount} | ${pct(r.totalFeeFraction)} | ${signed(r.bootstrap.meanDailyExcess)} | ${r.bootstrap.pValue.toFixed(3)} | ${r.bootstrap.holmPValue.toFixed(3)} | ${signed(r.bootstrap.holmLower95)} | ${r.qualificationStatus} | ${shadowCells(r.shadow90)} |`,
     );
   const q = s.qualificationRubric;
   L.push(

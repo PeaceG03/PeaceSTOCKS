@@ -16,7 +16,7 @@ import { BTC_ONLY_CORE_WEIGHT, BTC_SLEEVE_MAX, canonicalizeCryptoSpec, hashCrypt
 import { syntheticCandles } from "../autoresearch-crypto/test-fixtures";
 import { UNIVERSE_V2 } from "../autoresearch-crypto/universe";
 import { buildV3Columnar, writeV3Cache } from "../autoresearch-crypto/v3-sync-cli";
-import { NOT_STARTED } from "./arena";
+import { NOT_STARTED, SHADOW_COST_BPS, SHADOW_LABEL } from "./arena";
 import { blockBootstrapMeans, holmAdjust, overlapReport, quantileSorted, rawTest, type DayRecord, type RawTest } from "./arena-stats";
 import { HOLM_FAMILY_SIZE, HOURLY_ROSTER_IDS, assertArenaFloors, assertArenaMarkdownAggregateOnly, assertArenaSummary, ARENA_ROSTER, qualify, renderArenaScoreboard, runArena, STRESS_LABEL, type ArenaSummary } from "./arena";
 import { parseArenaArgs, runArenaCli } from "./arena-cli";
@@ -205,7 +205,7 @@ test("arena: five rows in roster order with every approved field, honesty stamps
   assert.ok(a.btcMultiple > 0 && a.ewMultiple > 0);
   assert.deepEqual([a.proven, a.liveReady, a.delistedCoverage, a.survivorshipDisclosure, a.dryRun, a.zeroLiveOrders, a.paperOnly, a.exploratory], [false, false, "MISSING", true, true, true, true, true]);
   assert.deepEqual([a.engine.costBpsPerSide, a.engine.executionDelayBars, a.engine.costSensitivityOnly], [50, 1, false]);
-  const keys = ["candidateId", "strategyHash", "regime", "investedWeightAfter", "cashWeightAfter", "heldCountAfter", "forwardStartUtc", "forwardDaysTracked", "forwardReturn", "excessBtcReturn", "excessEwReturn", "maxDrawdown", "investedDays", "hasUpRegime", "btcMultiple", "btcMaxDrawdown", "btcTrendCashReturn", "excessReturnVsBtcTrendCash", "baseline", "bootstrap", "tradeCount", "rebalanceCount", "stopExitCount", "totalFeeFraction", "qualificationStatus", "proven", "liveReady", "delistedCoverage", "survivorshipDisclosure"];
+  const keys = ["candidateId", "strategyHash", "regime", "investedWeightAfter", "cashWeightAfter", "heldCountAfter", "forwardStartUtc", "forwardDaysTracked", "forwardReturn", "excessBtcReturn", "excessEwReturn", "maxDrawdown", "investedDays", "hasUpRegime", "btcMultiple", "btcMaxDrawdown", "btcTrendCashReturn", "excessReturnVsBtcTrendCash", "baseline", "bootstrap", "tradeCount", "rebalanceCount", "stopExitCount", "totalFeeFraction", "qualificationStatus", "proven", "liveReady", "delistedCoverage", "survivorshipDisclosure", "shadow90"];
   for (const r of a.roster) {
     assert.deepEqual(Object.keys(r).sort(), (isWeeklyBtcId(r.candidateId) ? [...keys, "costBpsPerSide", "feeBpsPerSide", "slippageBpsPerSide"] : keys).sort());
     assert.deepEqual([r.proven, r.liveReady, r.delistedCoverage, r.survivorshipDisclosure], [false, false, "MISSING", true]);
@@ -645,4 +645,98 @@ test("NaN fails closed: rawTest, Holm and qualify() can never turn a non-finite 
   assert.equal(qualify({ ...ok, btcMaxDrawdown: NaNv }), "ELIMINATED_90D");
   assert.equal(qualify({ ...ok, holmLower95: NaNv }), "FAILED_180D_PROMOTION");
   assert.equal(qualify({ ...ok, holmLower95: Number.POSITIVE_INFINITY }), "FAILED_180D_PROMOTION", "only a FINITE positive bound promotes");
+});
+
+/* ------------------------------ SHADOW 90 bps (informational only) ------------------------------ */
+
+const sha = (s: string): string => createHash("sha256").update(s).digest("hex");
+/** Digests captured on origin/main 365625c (BEFORE the shadow columns existed) over this synthetic window at 50 bps. */
+const MAIN_SUMMARY_DIGEST = "824ce11b01a6b628a630048c77ac3913db335dfa6b5a35843ed8b43151739656";
+const MAIN_SCOREBOARD_DIGEST = "e1739b0776b15a1a2a0202f831b02e450bedfff2d1e00998782764725a81b6f1";
+const SHADOW_COLUMNS = 6;
+
+/** Drop the shadow columns (header, separator and roster rows) and the shadow note: what is left must be byte-identical to main's scoreboard. */
+const stripShadowMarkdown = (md: string): string => {
+  const lines = md.split("\n");
+  const hi = lines.findIndex((l) => l.startsWith("| Strategy |"));
+  let last = hi + 2;
+  while (lines[last]?.startsWith("|")) last += 1;
+  const out: string[] = [];
+  for (const [i, l] of lines.entries()) {
+    if (l.includes("SHADOW / informational only")) continue;
+    if (i < hi || i >= last) out.push(l);
+    else {
+      const cells = l.split("|");
+      out.push(cells.slice(0, cells.length - SHADOW_COLUMNS - 1).join("|") + "|");
+    }
+  }
+  return out.join("\n");
+};
+
+test("shadow90: every existing summary key and scoreboard column is byte-identical to origin/main; shadow data is purely additive", () => {
+  const a = arena();
+  const stripped = JSON.parse(JSON.stringify(a)) as ArenaSummary;
+  for (const r of stripped.roster) delete r.shadow90;
+  assert.equal(sha(JSON.stringify(stripped)), MAIN_SUMMARY_DIGEST);
+  const md = renderArenaScoreboard(a);
+  assert.equal(sha(stripShadowMarkdown(md)), MAIN_SCOREBOARD_DIGEST);
+  assert.match(md, /SHADOW90 cost \(bps\/side\) \| SHADOW90 return \| SHADOW90 vs BTC \| SHADOW90 max drawdown \| SHADOW90 trades \| SHADOW90 fees \|/u);
+  assert.match(md, /SHADOW \/ informational only/u);
+  assert.deepEqual(a.roster.map((r) => r.strategyHash), [...ARENA_ROSTER].map((id) => (isWeeklyBtcId(id) ? WEEKLY_BTC_HASHES[id] : frozenCandidate(id).strategyHash)));
+  assert.deepEqual([a.proven, a.liveReady, a.paperOnly, a.zeroLiveOrders, a.dryRun], [false, false, true, true, true]);
+});
+
+test("shadow90: re-runs the SAME strategies at 90 bps per side (hourly 90; weekly BTC 90 fee + 10 slippage = 100 all-in), whatever the arena cost is; never above the base when base cost < 90 and the strategy trades", () => {
+  const a = arena();
+  const at = (bps: number): ArenaSummary => runArena({ data: fx().data, asOfMs: fx().asOfMs, inceptionMs: fx().inceptionMs, cost: resolveCost(bps), engine: resolveEngine(resolveCost(bps), 1), weeklyBtcBars: syntheticWeeklyBars(fx().asOfMs) });
+  const hi = at(90);
+  const mid = at(70);
+  assert.equal(SHADOW_COST_BPS, 90);
+  let traded = 0;
+  for (const [i, r] of a.roster.entries()) {
+    const s = r.shadow90!;
+    assert.ok(s, r.candidateId);
+    assert.deepEqual([s.label, s.informationalOnly], [SHADOW_LABEL, true]);
+    if (isWeeklyBtcId(r.candidateId)) assert.deepEqual([s.costBpsPerSide, s.feeBpsPerSide, s.slippageBpsPerSide], [100, 90, 10]);
+    else assert.deepEqual([s.costBpsPerSide, s.feeBpsPerSide, s.slippageBpsPerSide], [90, undefined, undefined]);
+    // shadow at arena cost 50 / 70 / 90 === the arena's own base numbers at cost 90 (same strategy, same engine, only the cost differs)
+    const ref = hi.roster[i]!;
+    for (const run of [hi, mid, a]) {
+      const sh = run.roster[i]!.shadow90!;
+      assert.deepEqual([sh.forwardReturn, sh.excessBtcReturn, sh.maxDrawdown, sh.tradeCount, sh.totalFeeFraction], [ref.forwardReturn, ref.excessBtcReturn, ref.maxDrawdown, ref.tradeCount, ref.totalFeeFraction], r.candidateId);
+    }
+    assert.equal(r.strategyHash, ref.strategyHash);
+    if (r.tradeCount > 0 && r.totalFeeFraction > 0) {
+      traded += 1;
+      assert.ok(s.forwardReturn <= r.forwardReturn + 1e-12, r.candidateId + ": shadow return above base");
+      assert.ok(s.totalFeeFraction >= r.totalFeeFraction, r.candidateId);
+    }
+  }
+  assert.ok(traded >= 2, "at least two trading rows exercised");
+  assert.deepEqual(mid.roster.map((r) => r.shadow90), a.roster.map((r) => r.shadow90));
+});
+
+test("shadow90: passes the aggregate-only checks (shared + crypto gate, arena check CLI); validation rejects a tampered shadow and tolerates summaries written before it existed; it feeds no gate", async () => {
+  const a = arena();
+  const dir = tmp();
+  const stamp = "20261203T123000Z";
+  const file = join(dir, "arena-summary-" + stamp + ".json");
+  writeFileSync(file, JSON.stringify(a, null, 2) + "\n");
+  writeFileSync(join(dir, "arena-scoreboard-" + stamp + ".md"), renderArenaScoreboard(a) + "\n");
+  assert.equal(await runArenaCli(["check", "--dir", dir], { log: () => undefined }), 0);
+  assert.equal(assertCryptoArtifactFile(file), 1);
+  assertAutoresearchArtifactAggregateOnly(JSON.parse(readFileSync(file, "utf8")) as unknown);
+  assertCryptoAggregateOnly(JSON.parse(readFileSync(file, "utf8")) as unknown);
+  const bad = JSON.parse(JSON.stringify(a)) as ArenaSummary;
+  bad.roster[0]!.shadow90!.costBpsPerSide = 50;
+  assert.throws(() => assertArenaSummary(bad), /shadow-cost/u);
+  const bad2 = JSON.parse(JSON.stringify(a)) as ArenaSummary;
+  bad2.roster[0]!.shadow90!.informationalOnly = false as unknown as true;
+  assert.throws(() => assertArenaSummary(bad2), /shadow-label/u);
+  const old = JSON.parse(JSON.stringify(a)) as ArenaSummary;
+  for (const r of old.roster) delete r.shadow90;
+  assertArenaSummary(old);
+  const moved = JSON.parse(JSON.stringify(a)) as ArenaSummary;
+  for (const r of moved.roster) r.shadow90!.forwardReturn = -0.5;
+  assert.deepEqual(assertArenaSummary(moved).roster.map((r) => r.qualificationStatus), a.roster.map((r) => r.qualificationStatus));
 });
