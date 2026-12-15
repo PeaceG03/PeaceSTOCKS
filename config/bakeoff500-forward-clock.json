@@ -1,0 +1,22 @@
+{
+  "schema": "bakeoff500-forward-clock-v2",
+  "startDate": null,
+  "manifestHashes": {
+    "A": "b01297cf3200949fc95f262553d90b84d3f4ec959df23a85fe7ebd21978f2089",
+    "B": "a8988831df68ef4aceed36dbc2320ca8c3990c5284d4c64f36bc26785cbce8a9"
+  },
+  "protocolHash": "6c1f63c222de841199297851af0568664f01477eadb7e7498b8d213b6387ee62",
+  "primaries": {
+    "STOCKS_A": null,
+    "STOCKS_B": null,
+    "CRYPTO_A": null,
+    "CRYPTO_B": null
+  },
+  "haltDrawdown": {
+    "STOCKS_A": null,
+    "STOCKS_B": null,
+    "CRYPTO_A": null,
+    "CRYPTO_B": null
+  },
+  "note": "The forward paper clock has NOT started. Primaries are named from the dev sweep before the holdout is touched; the dev sweep named none (ZERO_SURVIVORS), so there is nothing to follow. Only a separate human-reviewed commit, made after Auditor passes the bake-off PR, sets startDate (a YYYY-MM-DD date after the PASS)."
+}

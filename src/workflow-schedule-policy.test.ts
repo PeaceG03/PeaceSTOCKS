@@ -52,6 +52,7 @@ test("only Health check (not scanner, backfill, fallback, or paper) keeps a sche
     "eq-dip-rebound-dev.yml",
     "eq-intraday-10m-dev.yml",
     "etf-trend-rot-dev.yml",
+    "bakeoff500.yml",
   ]) {
     const on = yamlTopBlock(readFileSync(new URL(name, dir), "utf8"), "on");
     assert.doesNotMatch(on, /^  schedule:/m, name);
