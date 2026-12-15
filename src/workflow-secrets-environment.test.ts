@@ -8,7 +8,7 @@ import test from "node:test";
 
 const DIR = new URL("../.github/workflows/", import.meta.url);
 const SECRET = /secrets\.(MASSIVE_API_KEY|NET_RERUN_DISPATCH_TOKEN|PEACESTOCKS_R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|ACCOUNT_ID|BUCKET))\b/u;
-const ENV_FILES = ["scanner.yml", "gap-refill.yml", "health.yml", "net-rerun.yml", "oct2024-tenmin.yml", "paper-trading.yml", "bars-only-catchup.yml", "intraday-holdout-top500-pull.yml", "delisted-survivorship-pull.yml"];
+const ENV_FILES = ["scanner.yml", "gap-refill.yml", "health.yml", "net-rerun.yml", "oct2024-tenmin.yml", "paper-trading.yml", "bars-only-catchup.yml", "intraday-holdout-top500-pull.yml", "delisted-survivorship-pull.yml", "bakeoff500.yml"];
 
 /** Top-level `jobs:` split into { name, text } by the two-space job keys. */
 function jobs(yml: string): Array<{ name: string; text: string }> {

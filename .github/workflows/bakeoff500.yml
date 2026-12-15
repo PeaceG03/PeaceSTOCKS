@@ -1,0 +1,69 @@
+name: Bake-off 500 (PAPER / RESEARCH ONLY, zero live orders)
+# Manual-only, main-only runner for the frozen $500 compounding paper bake-off (docs/BAKEOFF500_V1.md): the stocks/ETFs lane reads ONLY the allowed
+# Massive endpoints (daily bars, dividends, splits) with the Massive key from the scanner-data environment; the crypto lane reads public keyless Coinbase
+# daily candles. "dev" runs the one-shot dev backtest (every request ends at or before 2026-08-26, the sealed holdout is never fetched); "forward"
+# replays the forward paper clock and REFUSES until config/bakeoff500-forward-clock.json has a start date (set only after Auditor passes the PR).
+# Aggregate-only output, no R2, no ledger write, no broker, no orders, no schedule trigger. Not proven, not live-ready.
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "dev (one-shot dev backtest) or forward (paper clock replay; refuses until the clock file has a start date)"
+        required: true
+        default: dev
+        type: choice
+        options:
+          - dev
+          - forward
+permissions:
+  contents: read
+concurrency:
+  group: bakeoff500
+  cancel-in-progress: false
+jobs:
+  bakeoff500:
+    environment: scanner-data
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Print the frozen spec hashes
+        run: pnpm -s exec tsx src/bakeoff500/cli.ts spec
+      - name: Run (aggregate-only output in runner temp)
+        env:
+          MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
+          COMMAND: ${{ inputs.command }}
+        run: |
+          set -euo pipefail
+          case "$COMMAND" in dev|forward) ;; *) echo "::error::command must be dev or forward"; exit 1;; esac
+          mkdir -p "$RUNNER_TEMP/bakeoff500"
+          test -n "$MASSIVE_API_KEY"
+          node scripts/trim-step-env.cjs MASSIVE_API_KEY -- \
+            pnpm -s exec tsx src/bakeoff500/cli.ts "$COMMAND" --out-dir "$RUNNER_TEMP/bakeoff500"
+      - name: Aggregate-only check
+        run: |
+          set -euo pipefail
+          for f in "$RUNNER_TEMP"/bakeoff500/*.json; do
+            pnpm -s exec tsx src/bakeoff500/cli.ts check --file "$f"
+          done
+      - name: Append the aggregate report to the job summary
+        run: |
+          set -euo pipefail
+          cat "$RUNNER_TEMP"/bakeoff500/*.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload aggregate bake-off report
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bakeoff500
+          path: ${{ runner.temp }}/bakeoff500/
+          if-no-files-found: error
+          retention-days: 30

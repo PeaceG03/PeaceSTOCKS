@@ -1,0 +1,9 @@
+{
+  "schema": "bakeoff500-forward-clock-v1",
+  "startDate": null,
+  "specHashes": {
+    "STOCKS": "c849aed0fd95357a092852fa93611119754aa00d24073616c3ad1bfe75028d5e",
+    "CRYPTO": "3b8377562a76fd8ff0c89fb8605812dcac4afcd5f3ab00138ab6c57ed3027522"
+  },
+  "note": "The forward paper clock has NOT started. Only a separate human-reviewed commit, made after Auditor passes the bake-off PR, sets startDate (a YYYY-MM-DD date after the PASS)."
+}
