@@ -1,503 +1,296 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import test from "node:test";
-import { assertClockStarted, assertOutDirSafe, checkReportText, main, readClock, runForward } from "./cli";
-import { alignStockSeries, assertCoinbaseUrl, assertMassiveUrl, assertNoSplits, fetchCryptoData, fetchStockData, lastCompletedUtcDate, lastSettledEtDate, parseMassiveAggs, parseMassiveDividends, type HttpFetch } from "./data";
-import { buildTr, buyAndHold, cryptoRule, holdSessions, mulberry32, nearestRank, randomTiming, simulate, stockRule, warmupOf, type LaneData, type Rule } from "./engine";
-import { buildDevReport, decide, forwardLane, laneVerdict, monthlyUsd, stageOf, type ForwardLane } from "./report";
-import { CRYPTO_SPEC, CRYPTO_SPEC_HASH, DEV_END_DATE, FORWARD_FINAL_DAYS, FORWARD_MIN_DAYS, PROTOCOL, SPEC_HASHES, STOCK_SPEC, STOCK_SPEC_HASH, specHashOf } from "./spec";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, it } from "node:test";
+import { assertCoinbaseUrl, assertMassiveUrl, assertYahooUrl, buildStockHistory, buildYahooUrl, parseCoinbaseBody, parseYahooChart, type YahooChart } from "./data";
+import { Book, buildTr, buyHold, evaluatorFor, inTurnOfMonth, newLive, liveStep, normalizeToTr, randomTimingNull, simulate, type Evaluator, type LaneData } from "./engine";
+import { assertClockStarted, assertOutDirSafe, checkReportText, holdoutConfirmToken, holdoutVerdict, readClock, runForward, runHoldout, CLOCK_FILE, type ForwardClock } from "./cli";
+import { portfolioCapDate, replayCheck, runForwardLane, syntheticRoundTrip, syntheticTrackAPlumbing, verdictOf } from "./live";
+import { ALL_VARIANTS, COSTS, CRYPTO_BASKET, MANIFEST_A, MANIFEST_B, MANIFEST_HASHES, PRIOR_TRIAL_COUNT, PROTOCOL_HASH, STAMPS, START_CAPITAL_USD, STOCK_BASKET, WINDOWS, manifestHashOf, variantHash } from "./spec";
+import { evalVariant, gateMode, holmFamily, mdeReport, zOf } from "./sweep";
 
-const dir = new URL(".", import.meta.url).pathname;
-const ROOT = new URL("../../", import.meta.url).pathname;
-
-/* ------------------------------- helpers ------------------------------- */
-function weekdays(start: string, n: number): string[] {
-  const out: string[] = [];
-  let t = Date.parse(start + "T00:00:00Z");
-  while (out.length < n) {
-    const dow = new Date(t).getUTCDay();
-    if (dow !== 0 && dow !== 6) out.push(new Date(t).toISOString().slice(0, 10));
-    t += 86_400_000;
-  }
-  return out;
-}
-function days(start: string, n: number): string[] {
-  return Array.from({ length: n }, (_, k) => new Date(Date.parse(start + "T00:00:00Z") + k * 86_400_000).toISOString().slice(0, 10));
-}
-function walk(dates: string[], assets: readonly string[], seed: number, drift = 0.0005): LaneData {
-  const rng = mulberry32(seed);
+const rng = (seed: number): (() => number) => {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+};
+function synth(assets: readonly string[], n: number, seed: number, opts: { crypto?: boolean; start?: string } = {}): LaneData {
+  const r = rng(seed);
+  const t0 = Date.parse((opts.start ?? "2010-01-01") + "T00:00:00Z");
+  const dates = Array.from({ length: n }, (_, k) => new Date(t0 + k * 86_400_000).toISOString().slice(0, 10));
   const d: LaneData = { dates, assets: [...assets], o: {}, c: {}, div: {} };
+  if (opts.crypto) {
+    d.h = {};
+    d.l = {};
+  }
   for (const a of assets) {
-    let p = 100;
-    d.o[a] = [];
-    d.c[a] = [];
-    d.div[a] = [];
-    for (let i = 0; i < dates.length; i += 1) {
-      const o = p * (1 + (rng() - 0.5) * 0.004);
-      p = p * (1 + drift + (rng() - 0.5) * 0.03);
-      d.o[a]!.push(o);
-      d.c[a]!.push(p);
-      d.div[a]!.push(0);
+    const c: number[] = [];
+    let p = 100 + 40000 * (opts.crypto ? 1 : 0);
+    for (let k = 0; k < n; k += 1) {
+      p *= 1 + 0.0004 + (opts.crypto ? 0.03 : 0.01) * (r() - 0.5) * 2;
+      c.push(p);
+    }
+    d.c[a] = c;
+    d.o[a] = c.map((x, i) => (i === 0 ? x : c[i - 1]! * (1 + 0.002 * (r() - 0.5))));
+    d.div[a] = c.map(() => 0);
+    if (opts.crypto) {
+      d.h![a] = c.map((x, i) => Math.max(x, d.o[a]![i]!) * (1 + 0.01 * r()));
+      d.l![a] = c.map((x, i) => Math.min(x, d.o[a]![i]!) * (1 - 0.01 * r()));
     }
   }
   return d;
 }
-const tiny = (o: number[], c: number[], div?: number[]): LaneData => ({ dates: weekdays("2025-01-06", o.length), assets: ["A"], o: { A: o }, c: { A: c }, div: { A: div ?? o.map(() => 0) } });
+const v = (id: string) => ALL_VARIANTS.find((x) => x.id === id)!;
 
-/* ------------------------------- spec ------------------------------- */
-test("lane specs are pinned, distinct and carry the shared protocol", () => {
-  assert.equal(specHashOf(STOCK_SPEC), STOCK_SPEC_HASH);
-  assert.equal(specHashOf(CRYPTO_SPEC), CRYPTO_SPEC_HASH);
-  assert.notEqual(STOCK_SPEC_HASH, CRYPTO_SPEC_HASH);
-  assert.match(STOCK_SPEC_HASH, /^[0-9a-f]{64}$/u);
-  assert.deepEqual(STOCK_SPEC.protocol, PROTOCOL);
-  assert.deepEqual(CRYPTO_SPEC.protocol, PROTOCOL);
-  assert.equal(STOCK_SPEC.costBpsPerSide, 3);
-  assert.ok(CRYPTO_SPEC.costBpsPerSide >= 50, "crypto cost floor 50 bps/side");
-  assert.deepEqual(PROTOCOL.costStressMultipliers, [1, 2]);
-  assert.equal(PROTOCOL.controls.randomTiming.beatQuantile, 0.9);
-  // any edit to a frozen field changes the hash (new hypothesis, new id)
-  assert.notEqual(specHashOf({ ...STOCK_SPEC, costBpsPerSide: 4 }), STOCK_SPEC_HASH);
-});
-
-test("the lanes are not the already-failed hypotheses", () => {
-  const ids = [STOCK_SPEC.id, CRYPTO_SPEC.id].join(" ");
-  for (const banned of ["dip", "eq_intraday_10m", "etf_trend_rot", "rebound"]) assert.ok(!ids.includes(banned), banned);
-  assert.ok(!JSON.stringify([STOCK_SPEC.rule, CRYPTO_SPEC.rule]).toLowerCase().includes("dip"));
-});
-
-test("dev and sealed windows line up with the repo's sealed zone", () => {
-  assert.equal(DEV_END_DATE, "2026-08-26");
-  assert.equal(STOCK_SPEC.data.sealedHoldoutFrom, "2026-08-27");
-  assert.equal(CRYPTO_SPEC.data.sealedHoldoutFrom, "2026-08-27");
-});
-
-/* ------------------------------- engine ------------------------------- */
-test("TR index credits the ex-date dividend open-to-close and nothing else", () => {
-  const d = tiny([10, 10, 10], [10, 10, 10], [0, 1, 0]);
-  const tr = buildTr(d);
-  assert.ok(Math.abs(tr.Rc.A![0]! - 1) < 1e-12);
-  assert.ok(Math.abs(tr.Ro.A![1]! - 1) < 1e-12); // open excludes the dividend
-  assert.ok(Math.abs(tr.Rc.A![1]! - 1.1) < 1e-12); // close includes (10+1)/10
-  assert.ok(Math.abs(tr.Rc.A![2]! - 1.1) < 1e-12);
-});
-
-test("simulate: hand-computed fills, costs, compounding and end liquidation", () => {
-  const d = tiny([10, 10, 12, 12, 12], [10, 11, 12, 12, 13]);
-  const rule: Rule = (i) => (i === 0 ? "A" : undefined);
-  const s = simulate({ d, tr: buildTr(d), rule, costBpsPerSide: 100, startIdx: 0 });
-  assert.equal(s.equityClose[0], 500); // nothing filled at the decision close
-  assert.ok(Math.abs(s.equityClose[1]! - 495 * 1.1) < 1e-9); // bought at the next OPEN (10) after 1% cost, marked at close 11
-  assert.ok(Math.abs(s.finalNetUsd - 495 * 1.3 * 0.99) < 1e-9);
-  assert.equal(s.roundTrips.length, 1);
-  assert.equal(s.roundTrips[0]!.open, true);
-  assert.equal(s.roundTrips[0]!.entryIdx, 1);
-});
-
-test("simulate: a round trip sells at the next open and compounds proceeds", () => {
-  const d = tiny([10, 10, 20, 20, 30, 30], [10, 12, 20, 20, 30, 30]);
-  const rule: Rule = (i) => (i === 0 ? "A" : i === 2 ? null : undefined);
-  const s = simulate({ d, tr: buildTr(d), rule, costBpsPerSide: 0, startIdx: 0 });
-  // buy open[1]=10 -> sell open[3]=20 : x2
-  assert.ok(Math.abs(s.finalNetUsd - 1000) < 1e-9);
-  assert.equal(s.roundTrips[0]!.exitIdx, 3);
-  assert.equal(s.held, null);
-});
-
-test("no look-ahead: changing bars after day k never changes anything up to k", () => {
-  const dates = weekdays("2025-01-06", 160);
-  const a = walk(dates, STOCK_SPEC.universe, 7);
-  const k = 120;
-  const b = structuredClone(a);
-  for (const t of STOCK_SPEC.universe) for (let i = k + 1; i < dates.length; i += 1) { b.o[t]![i] = 1; b.c[t]![i] = 1; }
-  const sa = simulate({ d: a, tr: buildTr(a), rule: stockRule(), costBpsPerSide: 3, startIdx: 63 });
-  const sb = simulate({ d: b, tr: buildTr(b), rule: stockRule(), costBpsPerSide: 3, startIdx: 63 });
-  for (let i = 63; i <= k; i += 1) assert.equal(sa.equityClose[i - 63], sb.equityClose[i - 63], "equity day " + i);
-  const cdates = days("2024-01-01", 300);
-  const ca = walk(cdates, CRYPTO_SPEC.universe, 11, 0.003);
-  const cb = structuredClone(ca);
-  for (const t of CRYPTO_SPEC.universe) for (let i = 201; i < cdates.length; i += 1) { cb.o[t]![i] = 5; cb.c[t]![i] = 5; }
-  const xa = simulate({ d: ca, tr: buildTr(ca), rule: cryptoRule(), costBpsPerSide: 60, startIdx: 60 });
-  const xb = simulate({ d: cb, tr: buildTr(cb), rule: cryptoRule(), costBpsPerSide: 60, startIdx: 60 });
-  for (let i = 60; i <= 200; i += 1) assert.equal(xa.equityClose[i - 60], xb.equityClose[i - 60]);
-});
-
-test("stock rule decides only on Fridays, picks the top 63-session score, and goes to cash when it is not positive", () => {
-  const dates = weekdays("2025-01-06", 100);
-  const d: LaneData = { dates, assets: [...STOCK_SPEC.universe], o: {}, c: {}, div: {} };
-  for (const [k, a] of STOCK_SPEC.universe.entries()) {
-    d.c[a] = dates.map((_, i) => 100 * (1 + (k === 2 ? 0.004 : 0.001) * i));
-    d.o[a] = d.c[a]!.map((x) => x);
-    d.div[a] = dates.map(() => 0);
-  }
-  const rule = stockRule();
-  for (let i = 0; i < dates.length; i += 1) {
-    const dow = new Date(dates[i] + "T00:00:00Z").getUTCDay();
-    const got = rule(i, null, d);
-    if (i < 63 || dow !== 5) assert.equal(got, undefined, "day " + i);
-    else assert.equal(got, "IWM", "day " + i); // universe index 2
-  }
-  for (const a of STOCK_SPEC.universe) d.c[a] = dates.map((_, i) => 100 * (1 - 0.002 * i));
-  const friday = dates.findIndex((x, i) => i >= 63 && new Date(x + "T00:00:00Z").getUTCDay() === 5);
-  assert.equal(rule(friday, "IWM", d), null);
-});
-
-test("crypto rule: 55-day breakout entry (higher 55d return wins), 20-day-low exit", () => {
-  const n = 120;
-  const dates = days("2025-01-01", n);
-  const d: LaneData = { dates, assets: [...CRYPTO_SPEC.universe], o: {}, c: {}, div: {} };
-  d.c["BTC-USD"] = dates.map((_, i) => (i < 60 ? 100 : 110));
-  d.c["ETH-USD"] = dates.map((_, i) => (i < 60 ? 100 : 130));
-  for (const a of d.assets) { d.o[a] = d.c[a]!.map((x) => x); d.div[a] = dates.map(() => 0); }
-  const rule = cryptoRule();
-  assert.equal(rule(59, null, d), undefined);
-  assert.equal(rule(60, null, d), "ETH-USD");
-  assert.equal(rule(60, "ETH-USD", d), undefined); // held: no exit while above the 20-day low
-  d.c["ETH-USD"] = d.c["ETH-USD"]!.map((x, i) => (i === 80 ? 99 : x));
-  assert.equal(rule(80, "ETH-USD", d), null);
-  assert.equal(rule(55, null, d), undefined);
-});
-
-test("buy and hold: equal-weight, same costs, hand-computed", () => {
-  const d: LaneData = { dates: weekdays("2025-01-06", 4), assets: ["A", "B"], o: { A: [10, 10, 10, 10], B: [20, 20, 20, 20] }, c: { A: [10, 10, 10, 20], B: [20, 20, 20, 10] }, div: { A: [0, 0, 0, 0], B: [0, 0, 0, 0] } };
-  const tr = buildTr(d);
-  const bh = buyAndHold({ d, tr, assets: ["A", "B"], costBpsPerSide: 100, startIdx: 0, fillIdx: 1 });
-  // each half: 250*0.99 ; A doubles, B halves -> (495/2)*(2+0.5)... 247.5*2 + 247.5*0.5 = 618.75 ; exit cost 1% on each leg
-  assert.ok(Math.abs(bh.finalNetUsd - 618.75 * 0.99) < 1e-9);
-  assert.equal(bh.equityClose[0], 500);
-});
-
-test("nearest-rank quantile and mulberry32 are deterministic", () => {
-  assert.equal(nearestRank([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.9), 9);
-  assert.equal(nearestRank([5], 0.9), 5);
-  assert.ok(Number.isNaN(nearestRank([], 0.9)));
-  const a = mulberry32(5);
-  const b = mulberry32(5);
-  assert.deepEqual([a(), a(), a()], [b(), b(), b()]);
-});
-
-test("random-timing control keeps the exact round-trip count, hold lengths and costs (flat prices -> exact net)", () => {
-  const n = 200;
-  const dates = weekdays("2025-01-06", n);
-  const d: LaneData = { dates, assets: ["A", "B"], o: { A: dates.map(() => 50), B: dates.map(() => 70) }, c: { A: dates.map(() => 50), B: dates.map(() => 70) }, div: { A: dates.map(() => 0), B: dates.map(() => 0) } };
-  const tr = buildTr(d);
-  const holds = [10, 25, 40];
-  const rc = randomTiming({ d, tr, universe: ["A", "B"], holds, costBpsPerSide: 100, fillIdx: 11, seed: 42, resamples: 300, strategyFinalUsd: 1 });
-  const expected = 500 * 0.99 ** 6;
-  assert.equal(rc.roundTrips, 3);
-  for (const v of rc.finalsUsd) assert.ok(Math.abs(v - expected) < 1e-9);
-  const again = randomTiming({ d, tr, universe: ["A", "B"], holds, costBpsPerSide: 100, fillIdx: 11, seed: 42, resamples: 300, strategyFinalUsd: 1 });
-  assert.deepEqual(rc.finalsUsd, again.finalsUsd);
-  assert.throws(() => randomTiming({ d, tr, universe: ["A"], holds: [150, 100], costBpsPerSide: 0, fillIdx: 11, seed: 1, resamples: 5, strategyFinalUsd: 1 }), /holds-exceed-window/u);
-});
-
-test("random-timing control actually varies with real prices, stays in bounds and beats/loses to a rigged strategy as expected", () => {
-  const dates = weekdays("2025-01-06", 300);
-  const d = walk(dates, STOCK_SPEC.universe, 3);
-  const tr = buildTr(d);
-  const s = simulate({ d, tr, rule: stockRule(), costBpsPerSide: 3, startIdx: 63 });
-  const holds = holdSessions(s.roundTrips, dates.length);
-  const rc = randomTiming({ d, tr, universe: STOCK_SPEC.universe, holds, costBpsPerSide: 3, fillIdx: 64, seed: 9, resamples: 400, strategyFinalUsd: s.finalNetUsd });
-  assert.ok(rc.p10 < rc.p90);
-  assert.ok(rc.pValue >= 0 && rc.pValue <= 1);
-  assert.equal(rc.beatsP90, s.finalNetUsd > rc.p90);
-  const huge = randomTiming({ d, tr, universe: STOCK_SPEC.universe, holds, costBpsPerSide: 3, fillIdx: 64, seed: 9, resamples: 400, strategyFinalUsd: 1e12 });
-  assert.equal(huge.beatsP90, true);
-  assert.equal(huge.pValue, 0);
-});
-
-test("monthly USD splits the equity path by calendar month", () => {
-  const dates = ["2025-01-30", "2025-01-31", "2025-02-03", "2025-02-28", "2025-03-03"];
-  const rows = monthlyUsd(dates, 0, [500, 510, 520, 560, 570]);
-  assert.deepEqual(rows, [{ month: "2025-01", usd: 10 }, { month: "2025-02", usd: 50 }, { month: "2025-03", usd: 10 }]);
-});
-
-/* ------------------------------- data ------------------------------- */
-const CUT = "2025-03-31";
-test("Massive URL allow-list: hosts, paths, keys, tickers, key-in-URL and sealed cutoff", () => {
-  const ok = "https://api.massive.com/v2/aggs/ticker/SPY/range/1/day/2025-01-02/2025-03-31?adjusted=true&sort=asc&limit=50000";
-  assert.equal(assertMassiveUrl(ok, CUT), ok);
-  assert.throws(() => assertMassiveUrl(ok.replace("api.massive.com", "evil.example"), CUT), /not-allowlisted/u);
-  assert.throws(() => assertMassiveUrl(ok + "&apiKey=x", CUT), /carries-key|not-allowlisted/u);
-  assert.throws(() => assertMassiveUrl(ok.replace("SPY", "AAPL"), CUT), /not-allowlisted/u);
-  assert.throws(() => assertMassiveUrl(ok.replace("2025-03-31", "2025-04-01"), CUT), /past-cutoff/u);
-  assert.throws(() => assertMassiveUrl(ok.replace("/day/", "/minute/"), CUT), /not-allowlisted/u);
-  assert.throws(() => assertMassiveUrl("https://api.massive.com/v3/reference/tickers?limit=1", CUT), /not-allowlisted/u);
-  const dv = "https://api.massive.com/stocks/v1/dividends?ticker=GLD&ex_dividend_date.gte=2025-01-02&ex_dividend_date.lte=2025-03-31&limit=1000";
-  assert.equal(assertMassiveUrl(dv, CUT), dv);
-  assert.throws(() => assertMassiveUrl(dv.replace("lte=2025-03-31", "lte=2025-04-30"), CUT), /past-cutoff/u);
-});
-
-test("aggregates: rows after the cutoff are dropped from the timestamp before their values are read", () => {
-  const ms = (date: string) => Date.parse(date + "T05:00:00Z"); // 00:00 ET in winter
-  const body = { status: "OK", results: [{ t: ms("2025-03-28"), o: 10, c: 11 }, { t: ms("2025-04-01"), o: "garbage", c: null }] };
-  const m = parseMassiveAggs(body, "2025-01-02", CUT);
-  assert.deepEqual([...m.keys()], ["2025-03-28"]);
-  assert.throws(() => parseMassiveAggs({ status: "OK", results: [{ t: ms("2025-03-28"), o: -1, c: 1 }] }, "2025-01-02", CUT), /aggs-values/u);
-  assert.throws(() => parseMassiveAggs({ status: "OK", results: [], next_url: "x" }, "2025-01-02", CUT), /pagination/u);
-  assert.throws(() => parseMassiveAggs({ status: "ERROR" }, "2025-01-02", CUT), /aggs-shape/u);
-  assert.throws(() => parseMassiveAggs({ status: "OK", results: [{ t: ms("2025-03-28"), o: 1, c: 1 }, { t: ms("2025-03-28"), o: 1, c: 1 }] }, "2025-01-02", CUT), /duplicate/u);
-});
-
-test("dividends: split-adjusted amounts, summed per ex-date, post-cutoff rows never read; any split in the window refuses", () => {
-  const body = { status: "OK", results: [{ ex_dividend_date: "2025-03-21", split_adjusted_cash_amount: 1.5, cash_amount: 9 }, { ex_dividend_date: "2025-03-21", cash_amount: 0.5 }, { ex_dividend_date: "2025-06-20", cash_amount: "garbage" }] };
-  assert.deepEqual([...parseMassiveDividends(body, "2025-01-02", CUT)], [["2025-03-21", 2]]);
-  assert.doesNotThrow(() => assertNoSplits({ status: "OK", results: [{ execution_date: "2024-06-10" }] }, "2025-01-02", CUT));
-  assert.throws(() => assertNoSplits({ status: "OK", results: [{ execution_date: "2025-02-10" }] }, "2025-01-02", CUT), /split-in-window/u);
-});
-
-function fakeMassive(calls: string[], headers: Array<Record<string, string>>, opts: { split?: boolean; missingGld?: boolean } = {}): HttpFetch {
-  const ds = weekdays("2025-01-02", 60).filter((x) => x <= CUT);
-  return async (url, init) => {
-    calls.push(url);
-    headers.push(init.headers);
-    const u = new URL(url);
-    const body = (b: unknown) => ({ status: 200, text: async () => JSON.stringify(b), headers: { get: () => null } });
-    const agg = /\/range\/1\/day\//u.test(u.pathname);
-    if (agg) {
-      const t = u.pathname.split("/")[4]!;
-      const list = ds.filter((x) => !(opts.missingGld && t === "GLD" && x === ds[5]));
-      const rows = list.map((x, i) => ({ t: Date.parse(x + "T05:00:00Z"), o: 100 + i, c: 101 + i }));
-      rows.push({ t: Date.parse("2025-04-02T04:00:00Z"), o: "bad" as unknown as number, c: 0 });
-      return body({ status: "OK", results: rows });
-    }
-    if (u.pathname.endsWith("dividends")) return body({ status: "OK", results: u.searchParams.get("ticker") === "SPY" ? [{ ex_dividend_date: "2025-03-21", split_adjusted_cash_amount: 1.5 }] : [] });
-    return body({ status: "OK", results: opts.split && u.searchParams.get("ticker") === "QQQ" ? [{ execution_date: "2025-02-03" }] : [] });
-  };
-}
-
-test("fetchStockData: bearer header only, no key in any URL, never beyond the cutoff, aligned lane data", async () => {
-  const calls: string[] = [];
-  const headers: Array<Record<string, string>> = [];
-  const d = await fetchStockData({ from: "2025-01-02", cutoff: CUT, apiKey: "SECRET-KEY-123" }, { fetchImpl: fakeMassive(calls, headers), sleep: async () => {}, minIntervalMs: 0 });
-  assert.equal(calls.length, STOCK_SPEC.universe.length * 3);
-  for (const u of calls) {
-    assert.ok(!u.includes("SECRET-KEY-123") && !/apikey/iu.test(u));
-    assertMassiveUrl(u, CUT);
-  }
-  for (const h of headers) assert.equal(h.Authorization, "Bearer SECRET-KEY-123");
-  assert.equal(d.assets.length, 6);
-  assert.ok(d.dates.every((x) => x <= CUT));
-  assert.equal(d.div.SPY![d.dates.indexOf("2025-03-21")], 1.5);
-  await assert.rejects(fetchStockData({ from: "2025-01-02", cutoff: CUT, apiKey: "" }, { fetchImpl: fakeMassive([], []) }), /api-key-required/u);
-});
-
-test("fetchStockData fails closed on a split in the window and on a calendar mismatch", async () => {
-  await assert.rejects(fetchStockData({ from: "2025-01-02", cutoff: CUT, apiKey: "k" }, { fetchImpl: fakeMassive([], [], { split: true }), sleep: async () => {}, minIntervalMs: 0 }), /split-in-window/u);
-  await assert.rejects(fetchStockData({ from: "2025-01-02", cutoff: CUT, apiKey: "k" }, { fetchImpl: fakeMassive([], [], { missingGld: true }), sleep: async () => {}, minIntervalMs: 0 }), /calendar-mismatch/u);
-});
-
-test("fetchStockData retries 429 then succeeds, and refuses other errors without leaking the URL", async () => {
-  let n = 0;
-  const inner = fakeMassive([], []);
-  const flaky: HttpFetch = async (u, i) => (n++ === 0 ? { status: 429, text: async () => "", headers: { get: () => "1" } } : inner(u, i));
-  const slept: number[] = [];
-  await fetchStockData({ from: "2025-01-02", cutoff: CUT, apiKey: "k" }, { fetchImpl: flaky, sleep: async (ms) => { slept.push(ms); }, minIntervalMs: 0 });
-  assert.ok(slept.length >= 1);
-  const bad: HttpFetch = async () => ({ status: 403, text: async () => "no", headers: { get: () => null } });
-  await assert.rejects(fetchStockData({ from: "2025-01-02", cutoff: CUT, apiKey: "SECRET-KEY-123" }, { fetchImpl: bad, sleep: async () => {}, minIntervalMs: 0 }), (e: Error) => /massive-http-403/u.test(e.message) && !e.message.includes("SECRET-KEY-123") && !e.message.includes("://"));
-});
-
-test("alignStockSeries refuses a missing day", () => {
-  const mk = (dates: string[]) => ({ bars: new Map(dates.map((x) => [x, { o: 1, c: 1 }])), div: new Map<string, number>() });
-  const series: Record<string, ReturnType<typeof mk>> = {};
-  for (const a of STOCK_SPEC.universe) series[a] = mk(["2025-01-02", "2025-01-03"]);
-  series.GLD = mk(["2025-01-02"]);
-  assert.throws(() => alignStockSeries(series, STOCK_SPEC.universe), /calendar-mismatch/u);
-});
-
-test("Coinbase URL allow-list and keyless daily fetch never past the cutoff", async () => {
-  const ok = "https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400&start=2025-01-01T00:00:00Z&end=2025-01-31T00:00:00Z";
-  assert.equal(assertCoinbaseUrl(ok, "2025-02-01"), ok);
-  assert.throws(() => assertCoinbaseUrl(ok.replace("BTC-USD", "SOL-USD"), "2025-02-01"), /not-allowlisted/u);
-  assert.throws(() => assertCoinbaseUrl(ok.replace("granularity=86400", "granularity=3600"), "2025-02-01"), /not-allowlisted/u);
-  assert.throws(() => assertCoinbaseUrl(ok, "2025-01-15"), /past-cutoff/u);
-  const urls: string[] = [];
-  const f: HttpFetch = async (url, init) => {
-    urls.push(url);
-    assert.equal(init.redirect, "error");
-    assert.ok(!("Authorization" in init.headers));
-    const u = new URL(url);
-    const s = Date.parse(u.searchParams.get("start")!);
-    const e = Date.parse(u.searchParams.get("end")!);
-    const rows: number[][] = [];
-    for (let t = e; t >= s; t -= 86_400_000) rows.push([t / 1000, 9, 12, 10, 11, 5]);
-    return { status: 200, text: async () => JSON.stringify(rows), headers: { get: () => null } };
-  };
-  const d = await fetchCryptoData({ from: "2024-01-01", cutoff: "2025-01-31" }, { fetchImpl: f, sleep: async () => {}, minIntervalMs: 0 });
-  assert.equal(d.dates[0], "2024-01-01");
-  assert.equal(d.dates.at(-1), "2025-01-31");
-  assert.equal(d.dates.length, 397);
-  for (const u of urls) assertCoinbaseUrl(u, "2025-01-31");
-  assert.ok(urls.length >= 4); // 2 products x 2 chunks of <= 300 candles
-});
-
-test("time helpers: settled ET session and last completed UTC day", () => {
-  assert.equal(lastSettledEtDate(Date.parse("2026-12-15T22:15:00Z")), "2026-12-15"); // 5:15 PM MT = 19:15 ET
-  assert.equal(lastSettledEtDate(Date.parse("2026-12-15T20:00:00Z")), "2026-12-14"); // 15:00 ET, session not settled
-  assert.equal(lastCompletedUtcDate(Date.parse("2026-12-15T22:15:00Z")), "2026-12-14");
-});
-
-/* ------------------------------- reports ------------------------------- */
-test("dev report: stamps, sealed holdout untouched, refuses data past the dev end, credential-free", () => {
-  const dates = days("2016-10-01", 900);
-  const d = walk(dates, CRYPTO_SPEC.universe, 5, 0.002);
-  const idxStart = dates.indexOf("2017-01-01");
-  assert.ok(idxStart >= 55);
-  const rep = buildDevReport("CRYPTO", d, "test");
-  assert.equal(rep.proven, false);
-  assert.equal(rep.liveReady, false);
-  assert.equal(rep.paperOnly, true);
-  assert.equal(rep.liveOrders, 0);
-  assert.equal(rep.sealedHoldoutTouched, false);
-  assert.equal(rep.specHash, CRYPTO_SPEC_HASH);
-  assert.equal(rep.results.length, 2);
-  assert.equal(rep.results[1]!.costBpsPerSide, 2 * CRYPTO_SPEC.costBpsPerSide);
-  assert.equal(rep.devGate.informationalOnly, true);
-  checkReportText(JSON.stringify(rep));
-  const late = walk(days("2026-06-01", 120), CRYPTO_SPEC.universe, 5);
-  assert.throws(() => buildDevReport("CRYPTO", late, "test"), /past-dev-end/u);
-  assert.throws(() => checkReportText(JSON.stringify({ ...rep, proven: true })), /stamps/u);
-  assert.throws(() => checkReportText(JSON.stringify({ ...rep, note: "Authorization: Bearer abc" })), /credential/u);
-  assert.throws(() => checkReportText(JSON.stringify({ ...rep, sealedHoldoutTouched: true })), /sealed/u);
-});
-
-test("stock dev report runs on a synthetic window and 2x costs never beat 1x costs", () => {
-  const d = walk(weekdays("2024-12-20", 330), STOCK_SPEC.universe, 21, 0.0008);
-  const rep = buildDevReport("STOCKS", d, "test");
-  assert.equal(rep.window.evalSessions, 330 - warmupOf("STOCKS"));
-  assert.ok(rep.results[1]!.strategy.finalNetUsd <= rep.results[0]!.strategy.finalNetUsd + 1e-9);
-  assert.ok(rep.results[0]!.random !== null || rep.results[0]!.strategy.roundTrips === 0);
-});
-
-test("lane verdicts and the locked decision rule", () => {
-  assert.equal(stageOf(41), "PENDING");
-  assert.equal(stageOf(FORWARD_MIN_DAYS), "INTERIM");
-  assert.equal(stageOf(FORWARD_FINAL_DAYS - 1), "INTERIM");
-  assert.equal(stageOf(FORWARD_FINAL_DAYS), "FINAL");
-  const base = { stage: "FINAL" as const, roundTrips: 5, netUsd2x: 600, buyHoldEw2x: 550, randomP90Usd2x: 580 };
-  assert.equal(laneVerdict(base), "QUALIFIES");
-  assert.equal(laneVerdict({ ...base, stage: "PENDING" }), "PENDING");
-  assert.equal(laneVerdict({ ...base, roundTrips: 2 }), "INSUFFICIENT_ROUND_TRIPS");
-  assert.equal(laneVerdict({ ...base, randomP90Usd2x: null }), "INSUFFICIENT_ROUND_TRIPS");
-  assert.equal(laneVerdict({ ...base, netUsd2x: 570 }), "FAILS"); // beats B&H, not p90
-  assert.equal(laneVerdict({ ...base, netUsd2x: 560, randomP90Usd2x: 500 }), "QUALIFIES");
-  assert.equal(laneVerdict({ ...base, buyHoldEw2x: 700 }), "FAILS");
-  const lane = (l: "STOCKS" | "CRYPTO", verdict: ForwardLane["verdict"], net: number, stage: ForwardLane["stage"] = "FINAL"): ForwardLane => ({ lane: l, verdict, netUsd2x: net, stage }) as ForwardLane;
-  assert.equal(decide([lane("STOCKS", "PENDING", 500, "PENDING"), lane("CRYPTO", "PENDING", 500, "PENDING")]).status, "PENDING");
-  assert.equal(decide([lane("STOCKS", "QUALIFIES", 520), lane("CRYPTO", "FAILS", 900)]).winner, "STOCKS");
-  assert.equal(decide([lane("STOCKS", "QUALIFIES", 520), lane("CRYPTO", "QUALIFIES", 530)]).winner, "CRYPTO");
-  const none = decide([lane("STOCKS", "FAILS", 520), lane("CRYPTO", "INSUFFICIENT_ROUND_TRIPS", 530)]);
-  assert.equal(none.winner, "NO_WINNER");
-  assert.match(none.text, /no winner/u);
-  const interim = decide([lane("STOCKS", "QUALIFIES", 520, "INTERIM"), lane("CRYPTO", "FAILS", 530, "INTERIM")]);
-  assert.equal(interim.status, "INTERIM");
-  assert.match(interim.text, /non-binding/u);
-});
-
-test("forward lane: one report line, $ P&L, MTD vs target, controls, paper-only", () => {
-  const dates = days("2025-06-01", 400);
-  const d = walk(dates, CRYPTO_SPEC.universe, 17, 0.004);
-  const start = dates[300]!;
-  const l = forwardLane("CRYPTO", d, start);
-  assert.equal(l.forwardDays, 100);
-  assert.equal(l.stage, "FINAL");
-  assert.equal(l.asOfDate, dates.at(-1));
-  assert.match(l.line, /^CRYPTO bk500_crypto_donchian55_v1 \| /u);
-  assert.match(l.line, /MTD [+-]\$[0-9.]+ vs \$10-50\/mo target/u);
-  assert.match(l.line, /PAPER$/u);
-  assert.ok(!l.line.includes("\n"));
-  assert.equal(l.specHash, SPEC_HASHES.CRYPTO);
-  assert.ok(Math.abs(l.totalPnlUsd - (l.equityUsd - 500)) < 0.011);
-  assert.ok(l.netUsd2x <= l.netUsd1x + 0.011);
-  assert.throws(() => forwardLane("CRYPTO", d, "2030-01-01"), /has-not-reached/u);
-  assert.throws(() => forwardLane("CRYPTO", d, dates[10]!), /insufficient-warmup/u);
-  const sd = walk(weekdays("2025-01-06", 200), STOCK_SPEC.universe, 4, 0.001);
-  const ls = forwardLane("STOCKS", sd, sd.dates[100]!);
-  assert.match(ls.line, /^STOCKS bk500_stock_rs63_v1 \| /u);
-});
-
-test("forward lane with no round trips reports controls as n/a, not NaN", () => {
-  const dates = days("2025-06-01", 150);
-  const d: LaneData = { dates, assets: [...CRYPTO_SPEC.universe], o: {}, c: {}, div: {} };
-  for (const a of d.assets) { d.c[a] = dates.map(() => 100); d.o[a] = dates.map(() => 100); d.div[a] = dates.map(() => 0); }
-  const l = forwardLane("CRYPTO", d, dates[100]!);
-  assert.equal(l.roundTrips, 0);
-  assert.equal(l.randomP90Usd1x, null);
-  assert.match(l.line, /n\/a/u);
-  assert.ok(!/NaN/u.test(l.line));
-  assert.equal(l.verdict, "INSUFFICIENT_ROUND_TRIPS");
-});
-
-/* ------------------------------- clock + cli ------------------------------- */
-test("the forward clock is NOT started in this PR and pins both spec hashes", () => {
-  const c = readClock();
-  assert.equal(c.startDate, null);
-  assert.equal(c.specHashes.STOCKS, STOCK_SPEC_HASH);
-  assert.equal(c.specHashes.CRYPTO, CRYPTO_SPEC_HASH);
-  assert.throws(() => assertClockStarted(c), /FORWARD_CLOCK_NOT_STARTED/u);
-});
-
-test("forward refuses before any fetch while the clock is unstarted or its hashes drift", async () => {
-  let fetched = 0;
-  const fetchStock = (async () => { fetched += 1; throw new Error("must not fetch"); }) as never;
-  const fetchCrypto = (async () => { fetched += 1; throw new Error("must not fetch"); }) as never;
-  await assert.rejects(runForward({ nowMs: Date.now(), apiKey: "k", fetchStock, fetchCrypto }), /FORWARD_CLOCK_NOT_STARTED/u);
-  const tmp = mkdtempSync(join(tmpdir(), "bk500-"));
-  const p = join(tmp, "clock.json");
-  writeFileSync(p, JSON.stringify({ schema: "bakeoff500-forward-clock-v1", startDate: "2026-12-21", specHashes: { STOCKS: "0".repeat(64), CRYPTO: CRYPTO_SPEC_HASH }, note: "x" }));
-  await assert.rejects(runForward({ nowMs: Date.now(), apiKey: "k", clockPath: p, fetchStock, fetchCrypto }), /hash-mismatch/u);
-  writeFileSync(p, JSON.stringify({ schema: "bakeoff500-forward-clock-v1", startDate: "2999-01-01", specHashes: SPEC_HASHES, note: "x" }));
-  await assert.rejects(runForward({ nowMs: Date.now(), apiKey: "k", clockPath: p, fetchStock, fetchCrypto }), /in-the-future/u);
-  assert.equal(fetched, 0);
-  await assert.rejects(main(["forward", "--out-dir", join(tmp, "out")]), /FORWARD_CLOCK_NOT_STARTED/u);
-});
-
-test("forward replay with a started clock and fake data returns one line per lane plus the decision line", async () => {
-  const tmp = mkdtempSync(join(tmpdir(), "bk500-"));
-  const p = join(tmp, "clock.json");
-  const now = Date.parse("2026-03-10T23:00:00Z");
-  writeFileSync(p, JSON.stringify({ schema: "bakeoff500-forward-clock-v1", startDate: "2026-02-02", specHashes: SPEC_HASHES, note: "x" }));
-  const stockDates = weekdays("2025-11-03", 140).filter((x) => x <= lastSettledEtDate(now));
-  const cryptoDates = days("2025-11-01", 200).filter((x) => x <= lastCompletedUtcDate(now));
-  const rep = await runForward({
-    nowMs: now,
-    apiKey: "k",
-    clockPath: p,
-    fetchStock: (async () => walk(stockDates, STOCK_SPEC.universe, 1)) as never,
-    fetchCrypto: (async () => walk(cryptoDates, CRYPTO_SPEC.universe, 2, 0.003)) as never,
+describe("bakeoff500_v2 spec", () => {
+  it("pins both manifests and the protocol; variant caps and paper stamps hold", () => {
+    assert.equal(manifestHashOf(MANIFEST_A), MANIFEST_HASHES.A);
+    assert.equal(manifestHashOf(MANIFEST_B), MANIFEST_HASHES.B);
+    assert.match(PROTOCOL_HASH, /^[0-9a-f]{64}$/u);
+    assert.ok(MANIFEST_A.variants.filter((x) => x.market === "STOCKS").length <= 12);
+    assert.ok(MANIFEST_A.variants.filter((x) => x.market === "CRYPTO").length <= 12);
+    assert.ok(MANIFEST_B.variants.length <= 8 * 2);
+    assert.equal(new Set(ALL_VARIANTS.map((x) => x.id)).size, ALL_VARIANTS.length);
+    assert.deepEqual(STAMPS, { proven: false, liveReady: false, paperOnly: true, liveOrders: 0 });
+    assert.equal(PRIOR_TRIAL_COUNT, 470);
+    assert.equal(COSTS.cryptoFeeTierConfirmed, false);
   });
-  assert.equal(rep.lines.length, 3);
-  assert.equal(rep.lanes.length, 2);
-  assert.equal(rep.proven, false);
-  assert.equal(rep.liveReady, false);
-  assert.equal(rep.liveOrders, 0);
-  checkReportText(JSON.stringify(rep));
+  it("Track B variants carry a hypothesis and a prior; no banned earlier families are reused", () => {
+    for (const x of MANIFEST_B.variants) {
+      assert.ok(x.hypothesis.length > 20 && x.prior.length > 10, x.id);
+      assert.doesNotMatch(x.id + " " + x.family + " " + x.kind, /dip|rebound|10m|intraday|rs63|donchian/iu, x.id);
+    }
+    assert.notEqual(variantHash(ALL_VARIANTS[0]!), variantHash(ALL_VARIANTS[1]!));
+  });
+  it("windows keep the sealed holdout sealed", () => {
+    assert.equal(WINDOWS.STOCKS.holdoutEnd, "2026-08-26");
+    assert.ok(WINDOWS.STOCKS.devEnd < WINDOWS.STOCKS.holdoutFrom && WINDOWS.CRYPTO.devEnd < WINDOWS.CRYPTO.holdoutFrom);
+  });
 });
 
-test("out-dir inside the repo or a symlink is refused", () => {
-  assert.throws(() => assertOutDirSafe(join(ROOT, "docs", "x")), /out-dir-in-repo/u);
-  assert.throws(() => assertOutDirSafe(ROOT), /out-dir-in-repo/u);
-  assert.doesNotThrow(() => assertOutDirSafe(join(tmpdir(), "bk500-ok")));
+describe("bakeoff500_v2 engine", () => {
+  it("round trip fee and cash arithmetic matches the closed form at several fee levels", () => {
+    for (const bps of [3, 50, 90, 180]) assert.deepEqual(syntheticRoundTrip(bps).checks, [], String(bps));
+  });
+  it("fills at the NEXT open, trades only on target change, total-return dividends compound", () => {
+    const d: LaneData = { dates: ["2030-01-01", "2030-01-02", "2030-01-03", "2030-01-04", "2030-01-05"], assets: ["X"], o: { X: [10, 10, 20, 40, 40] }, c: { X: [10, 10, 20, 40, 40] }, div: { X: [0, 0, 0, 0, 0] } };
+    const ev: Evaluator = (i) => (i === 1 ? { signals: [1], target: [1] } : { signals: [0] });
+    const s = simulate(d, buildTr(d), ev, { costBps: 0, startIdx: 0 });
+    assert.equal(s.fills, 1);
+    assert.ok(Math.abs(s.finalNetUsd - 1000) < 1e-9, String(s.finalNetUsd)); // decided at the close of day 1, filled at the day-2 open of 20, marked at 40
+    const dv: LaneData = { ...d, div: { X: [0, 0, 1, 0, 0] } };
+    const trv = buildTr(dv);
+    assert.ok(trv.Rc.X![2]! > buildTr(d).Rc.X![2]!);
+  });
+  it("a limit order fills at the decision-close price in index units and only when price trades through (regression: price units)", () => {
+    const d = synth(["BTC-USD"], 40, 7, { crypto: true });
+    const tr = buildTr(d);
+    const ev: Evaluator = (i) => (i === 5 ? { signals: [1], target: [1] } : { signals: [0] });
+    const s = simulate(d, tr, ev, { costBps: 0, mode: "LIMIT", startIdx: 0 });
+    assert.ok(s.equity[7]! > 400 && s.equity[7]! < 650, "equity after a limit buy stays near 500, got " + s.equity[7]);
+    const noFill: LaneData = { ...d, l: { "BTC-USD": d.l!["BTC-USD"]!.map((_, i) => (i === 6 ? d.c["BTC-USD"]![5]! * 1.01 : d.l!["BTC-USD"]![i]!)) } };
+    const s2 = simulate(noFill, buildTr(noFill), ev, { costBps: 0, mode: "LIMIT", startIdx: 0 });
+    assert.equal(s2.heldAtEnd[0], 0); // the day-6 low never trades through the limit, so the order is not filled
+  });
+  it("evaluators cover every kind, use only the past, and the 60-day replay passes on every variant (stocks + crypto)", () => {
+    const stocks = synth(STOCK_BASKET, 700, 3);
+    const crypto = synth(CRYPTO_BASKET, 700, 4, { crypto: true });
+    for (const x of ALL_VARIANTS) {
+      const d = x.market === "STOCKS" ? stocks : crypto;
+      const res = replayCheck(x, d, d.dates.length - 1, 60);
+      assert.ok(res.ok, JSON.stringify(res));
+    }
+  });
+  it("replay detects a look-ahead rule", () => {
+    const d = synth(["SPY"], 400, 5);
+    const cheat: Evaluator = (i, dd) => ({ signals: [dd.c.SPY![i + 1] ?? Number.NaN], target: [1] });
+    const res = replayCheck(v("A_S01_trend_sma200_SPY"), { ...d, assets: ["SPY"] }, 399, 60, 1, cheat);
+    assert.equal(res.ok, false);
+    assert.ok(res.signalMismatches > 0);
+  });
+  it("Track A plumbing makes a buy and a sell on synthetic paths for every Track A variant", () => {
+    for (const m of ["STOCKS", "CRYPTO"] as const) for (const r of syntheticTrackAPlumbing(ALL_VARIANTS, m)) assert.ok(r.ok, r.id);
+  });
+  it("turn of month window and halts", () => {
+    assert.equal(inTurnOfMonth("2024-03-28"), true); // second-to-last weekday
+    assert.equal(inTurnOfMonth("2024-03-15"), false);
+    const d = synth(["SPY"], 600, 9);
+    const ev: Evaluator = () => ({ signals: [1], target: [1] });
+    const free = simulate(d, buildTr(d), ev, { costBps: 3, startIdx: 10 });
+    const halted = simulate(d, buildTr(d), ev, { costBps: 3, startIdx: 10, haltDrawdown: 0.02 });
+    assert.ok(halted.haltedAtIdx !== null && halted.heldAtEnd[0] === 0);
+    assert.ok(free.haltedAtIdx === null);
+    const capped = simulate(d, buildTr(d), ev, { costBps: 3, startIdx: 10, haltAtIdx: 100 });
+    assert.equal(capped.haltedAtIdx, 100);
+    assert.equal(capped.heldAtEnd[0], 0);
+  });
+  it("controls: buy and hold at 3 bps, exposure scaling, deterministic random-timing null that keeps the trade count", () => {
+    const d = synth(STOCK_BASKET, 500, 11);
+    const tr = buildTr(d);
+    const full = buyHold(d, tr, STOCK_BASKET, 1, 3, 10, 499);
+    const half = buyHold(d, tr, STOCK_BASKET, 0.5, 3, 10, 499);
+    assert.ok(full.maxDrawdown >= half.maxDrawdown - 1e-12);
+    const sim = simulate(d, tr, evaluatorFor(v("A_S04_tsmom_252_SPY")), { costBps: 3, startIdx: 260 });
+    const a = randomTimingNull(d, tr, sim.path, 3, 260, 252, 0.3, 42, 100);
+    const b = randomTimingNull(d, tr, sim.path, 3, 260, 252, 0.3, 42, 100);
+    assert.deepEqual(a, b);
+    assert.ok(a.shifts > 0 && a.pValueSharpe >= 0 && a.pValueSharpe <= 1);
+  });
+  it("normalizeToTr is idempotent on dividends-free data", () => {
+    const d = synth(["SPY"], 50, 2);
+    const n = normalizeToTr(d);
+    const trN = buildTr(n);
+    for (let i = 1; i < 50; i += 1) assert.ok(Math.abs(trN.Rc.SPY![i]! / trN.Rc.SPY![i - 1]! - d.c.SPY![i]! / d.c.SPY![i - 1]!) < 1e-12);
+  });
+  it("Book never spends more cash than it has", () => {
+    const d = synth(["A", "B"], 20, 13);
+    const tr = buildTr(d);
+    const b = new Book(["A", "B"]);
+    b.rebalance([0.6, 0.4], 1, d, tr, 90, "MARKET");
+    assert.ok(b.cash >= -1e-9 && b.cash < START_CAPITAL_USD);
+    b.rebalance([0, 1], 2, d, tr, 90, "MARKET");
+    assert.ok(b.cash >= -1e-9);
+  });
 });
 
-/* ------------------------------- no live path, no schedule ------------------------------- */
-test("no broker, order or live-trading code path exists in the module sources", () => {
-  const src = readdirSync(dir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).map((f) => readFileSync(join(dir, f), "utf8")).join("\n");
-  assert.ok(!/(alpaca|interactive ?brokers|robinhood|placeOrder|submitOrder|createOrder|brokerage|\/v1\/orders|\/orders\b)/iu.test(src));
-  assert.ok(!/(process\.env\.(?!MASSIVE_API_KEY)[A-Z_]*(SECRET|TOKEN|KEY))/u.test(src));
-  assert.ok(/proven: false/u.test(src) || /proven: false/u.test(readFileSync(join(dir, "spec.ts"), "utf8")));
+describe("bakeoff500_v2 statistics", () => {
+  it("inverse normal", () => {
+    assert.ok(Math.abs(zOf(0.95) - 1.6449) < 1e-3 && Math.abs(zOf(0.975) - 1.96) < 1e-3 && Math.abs(zOf(0.5)) < 1e-9);
+  });
+  it("Holm over new variants plus earlier trials: m includes the prior trials and no p is lowered", () => {
+    const rows = holmFamily([{ id: "x", rawP1x: 0.001 }, { id: "y", rawP1x: 0.2 }, { id: "z", rawP1x: 0.00001 }]);
+    const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+    assert.equal(byId.z!.holmSignificant, true);
+    assert.equal(byId.x!.holmSignificant, false);
+    assert.ok(byId.x!.holmP >= byId.z!.holmP);
+    assert.ok(byId.z!.holmP > 0.00001 * 400, "m counts the 470 earlier trials");
+  });
+  it("MDE: Track B stocks are INSUFFICIENT on synthetic daily vol of a normal index, and the report exists before results", () => {
+    const stocks = synth(STOCK_BASKET, 2800, 21);
+    const rows = mdeReport(stocks, "STOCKS", 260);
+    assert.ok(rows.filter((r) => r.track === "B").every((r) => r.insufficientPower === (r.mdePerTradeBps! > r.roundTripCostBpsAt2x!)));
+    assert.ok(rows.filter((r) => r.track === "A").every((r) => r.mdeAnnualPctCorrected! > r.mdeAnnualPctUncorrected!));
+  });
+  it("the sweep never gates a variant that fails the Sharpe margin, and INSUFFICIENT power is never a pass", () => {
+    const d = synth(STOCK_BASKET, 1600, 31);
+    const tr = buildTr(d);
+    const x = v("A_S01_trend_sma200_SPY");
+    const res = evalVariant(x, d, tr, 260, 1599, variantHash(x), true, { resamples: 400, nullShifts: 30 });
+    assert.equal(res.gatePass, false);
+    assert.equal(res.legs.length, 2);
+    assert.equal(res.legs[1]!.gate.sufficientPower, false);
+    assert.equal(gateMode(v("B_C01_weekend_BTC")), "LIMIT");
+    assert.equal(gateMode(x), "MARKET");
+  });
 });
 
-test("the bake-off workflow is manual-only, main-only, key-in-environment and has no schedule", () => {
-  const yml = readFileSync(join(ROOT, ".github", "workflows", "bakeoff500.yml"), "utf8");
-  const on = yml.slice(yml.search(/^on:/mu), yml.search(/^permissions:/mu));
-  assert.match(on, /workflow_dispatch:/u);
-  assert.doesNotMatch(on, /schedule:|cron|push:|pull_request/u);
-  assert.match(yml, /if: \$\{\{ github\.ref == 'refs\/heads\/main' \}\}/u);
-  assert.match(yml, /environment: scanner-data/u);
-  assert.match(yml, /contents: read/u);
-  assert.ok(!/PEACESTOCKS_R2|R2_(ACCESS|SECRET)/u.test(yml), "no R2 access");
+describe("bakeoff500_v2 data guards", () => {
+  it("Coinbase and Yahoo and Massive URLs are allow-listed and cut off at the dev end", () => {
+    assert.throws(() => assertCoinbaseUrl("https://api.exchange.coinbase.com/products/DOGE-USD/candles?granularity=86400&start=2020-01-01T00:00:00Z&end=2020-02-01T00:00:00Z", "2021-12-31"), /not-allowlisted/u);
+    assert.throws(() => assertCoinbaseUrl("https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400&start=2021-12-01T00:00:00Z&end=2022-02-01T00:00:00Z", "2021-12-31"), /past-cutoff/u);
+    assert.ok(buildYahooUrl("query1.finance.yahoo.com", "SPY", "2015-12-31", "div,split").includes("/SPY?"));
+    assert.throws(() => assertYahooUrl("https://query1.finance.yahoo.com/v8/finance/chart/AAPL?period1=1&period2=2&interval=1d&events=div", "2015-12-31"), /not-allowlisted/u);
+    assert.throws(() => assertYahooUrl("https://evil.example/v8/finance/chart/SPY?period1=1&period2=2&interval=1d&events=div", "2015-12-31"), /not-allowlisted/u);
+    assert.throws(() => assertYahooUrl(buildYahooUrl("query1.finance.yahoo.com", "SPY", "2016-06-30", "div"), "2015-12-31"), /past-cutoff/u);
+    assert.throws(() => assertMassiveUrl("https://api.massive.com/v2/aggs/ticker/SPY/range/1/day/2024-01-01/2024-02-01?adjusted=true&sort=asc&limit=50000&apiKey=x", "2024-12-31"), /carries-key|not-allowlisted/u);
+  });
+  it("Coinbase parse rejects malformed rows and keeps high/low", () => {
+    const day = 86400;
+    const ok = JSON.stringify([[day * 100, 90, 110, 100, 105, 5]]);
+    const bars = parseCoinbaseBody(ok, day * 100 * 1000, day * 100 * 1000);
+    assert.equal(bars[0]!.h, 110);
+    assert.equal(bars[0]!.l, 90);
+    assert.throws(() => parseCoinbaseBody(JSON.stringify([[day, 120, 110, 100, 105, 5]]), 0, day * 1000), /ohlc/u);
+    assert.throws(() => parseCoinbaseBody("{", 0, 1), /corrupt/u);
+  });
+  it("Yahoo parse drops rows after the cutoff before reading values; reconcile fails closed on a mismatched second source", () => {
+    const ts = [Date.parse("2015-12-30T15:00:00Z") / 1000, Date.parse("2016-01-04T15:00:00Z") / 1000];
+    const body = JSON.stringify({ chart: { result: [{ timestamp: ts, indicators: { quote: [{ open: [10, 99], close: [11, 99] }], adjclose: [{ adjclose: [11, 99] }] } }] } });
+    const parsed = parseYahooChart(body, "SPY", "2015-12-31");
+    assert.equal(parsed.rows.length, 1);
+    const mk = (adjScale: number): Record<string, YahooChart> => {
+      const out: Record<string, YahooChart> = {};
+      for (const s of STOCK_BASKET) {
+        const rows = Array.from({ length: 60 }, (_, k) => ({ date: new Date(Date.UTC(2010, 0, 1 + k)).toISOString().slice(0, 10), open: 100 + k, close: 100 + k, adjclose: (100 + k) * adjScale ** k }));
+        out[s] = { rows, dividends: [] };
+      }
+      return out;
+    };
+    assert.ok(buildStockHistory(mk(1), mk(1), "2010-01-01", "2015-12-31").reconcile.every((r) => r.ok));
+    assert.throws(() => buildStockHistory(mk(1.001), mk(1), "2010-01-01", "2015-12-31"), /reconcile-failed/u);
+  });
+});
+
+describe("bakeoff500_v2 clock, holdout and forward guards", () => {
+  it("the committed clock has no start date and names no primaries; forward refuses", async () => {
+    const c = readClock(CLOCK_FILE);
+    assert.equal(c.startDate, null);
+    assert.ok(Object.values(c.primaries).every((x) => x === null));
+    assert.equal(c.manifestHashes.A, MANIFEST_HASHES.A);
+    assert.equal(c.protocolHash, PROTOCOL_HASH);
+    assert.throws(() => assertClockStarted(c), /FORWARD_CLOCK_NOT_STARTED/u);
+    await assert.rejects(runForward({ nowMs: Date.now(), apiKey: "x" }), /FORWARD_CLOCK_NOT_STARTED/u);
+    assert.throws(() => assertClockStarted({ ...c, startDate: "2027-01-04", manifestHashes: { A: "bad", B: "bad" } } as ForwardClock), /hash-mismatch/u);
+  });
+  it("holdout refuses without the confirm token or primaries, and is one touch", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "b500-"));
+    const base = readClock(CLOCK_FILE);
+    const empty = join(dir, "empty.json");
+    writeFileSync(empty, JSON.stringify(base));
+    await assert.rejects(runHoldout({ clockPath: empty, outDir: join(dir, "o1"), confirm: "no" }), /confirm-token-mismatch/u);
+    await assert.rejects(runHoldout({ clockPath: empty, outDir: join(dir, "o1"), confirm: holdoutConfirmToken() }), /no-primaries-named/u);
+    const named = join(dir, "named.json");
+    writeFileSync(named, JSON.stringify({ ...base, primaries: { ...base.primaries, STOCKS_A: "A_S01_trend_sma200_SPY" } }));
+    const stub = async (market: "STOCKS" | "CRYPTO"): Promise<{ lane: LaneData; sha: string; source: string }> => ({ lane: synth(market === "STOCKS" ? STOCK_BASKET : CRYPTO_BASKET, 300, 5, { start: "2008-01-01" }), sha: "x", source: "stub" });
+    const out = join(dir, "o2");
+    await assert.rejects(runHoldout({ clockPath: named, outDir: out, confirm: holdoutConfirmToken(), load: stub as never }), /holdout-start-not-in-data/u);
+    await assert.rejects(runHoldout({ clockPath: named, outDir: out, confirm: holdoutConfirmToken(), load: stub as never }), /holdout-already-touched/u);
+    const x = v("A_S01_trend_sma200_SPY");
+    const d = synth(STOCK_BASKET, 1600, 31);
+    const res = evalVariant(x, d, buildTr(d), 260, 1599, variantHash(x), false, { resamples: 200, nullShifts: 20 });
+    assert.equal(holdoutVerdict("STOCKS_A", res, 4).threshold, 0.0125);
+  });
+  it("out dir may not be inside the repo; report text check refuses credentials and wrong stamps", () => {
+    assert.throws(() => assertOutDirSafe(join(process.cwd(), "src")), /out-dir-in-repo/u);
+    assert.throws(() => checkReportText(JSON.stringify({ ...STAMPS, note: "Bearer abc" })), /credential/u);
+    assert.throws(() => checkReportText(JSON.stringify({ ...STAMPS, proven: true })), /stamps/u);
+    assert.throws(() => checkReportText(JSON.stringify({ ...STAMPS, sealedHoldoutTouched: true })), /sealed/u);
+    checkReportText(JSON.stringify({ ...STAMPS, sealedHoldoutTouched: false }));
+  });
+  it("forward lane produces the per-lane line with dollars versus each control, halts and the monthly context line", () => {
+    const d = synth(STOCK_BASKET, 700, 41);
+    const lane = runForwardLane("STOCKS_A", v("A_S05_tsmom_252_EW6"), d, d.dates[640]!, 0.25, null);
+    assert.match(lane.line, /vs B&H .*matched B&H/u);
+    assert.match(lane.monthlyLine, /context only, not a gate/u);
+    assert.equal(lane.days, 60);
+    const halted = runForwardLane("STOCKS_A", v("A_S05_tsmom_252_EW6"), d, d.dates[640]!, 0.0001, null);
+    assert.equal(halted.halted, true);
+    assert.match(halted.line, /HALTED/u);
+    assert.equal(portfolioCapDate([{ equityByDate: new Map([["2030-01-01", 500], ["2030-01-02", 420]]) }]), "2030-01-02");
+    assert.equal(portfolioCapDate([{ equityByDate: new Map([["2030-01-01", 500], ["2030-01-02", 450]]) }]), null);
+  });
+  it("verdict rules: plumbing first week, no elimination before 6 weeks, promotion needs 30 trades for Track B", () => {
+    assert.equal(verdictOf("B", 3, 1, false, false), "PLUMBING_CHECK");
+    assert.equal(verdictOf("B", 20, 5, false, false), "TOO_EARLY");
+    assert.equal(verdictOf("B", 45, 5, false, true), "ELIMINATION_CANDIDATE");
+    assert.equal(verdictOf("B", 60, 10, true, true), "PASSING_SO_FAR");
+    assert.equal(verdictOf("B", 60, 30, true, true), "PROMOTION_CANDIDATE");
+    assert.equal(verdictOf("A", 100, 50, true, true), "PASSING_SO_FAR");
+    assert.equal(verdictOf("A", 190, 50, true, true), "PROMOTION_CANDIDATE");
+  });
+  it("no broker or order code in the bake-off sources", () => {
+    const dir = dirname(fileURLToPath(import.meta.url));
+    for (const f of readdirSync(dir).filter((n) => n.endsWith(".ts") && !n.endsWith(".test.ts"))) {
+      const text = readFileSync(join(dir, f), "utf8");
+      assert.doesNotMatch(text, /placeOrder|submitOrder|createOrder|\/orders|alpaca|ccxt|POST/u, f);
+      assert.doesNotMatch(text, /method:\s*"(POST|PUT|DELETE)"/u, f);
+    }
+  });
 });

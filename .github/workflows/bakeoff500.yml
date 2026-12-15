@@ -1,19 +1,21 @@
 name: Bake-off 500 (PAPER / RESEARCH ONLY, zero live orders)
-# Manual-only, main-only runner for the frozen $500 compounding paper bake-off (docs/BAKEOFF500_V1.md): the stocks/ETFs lane reads ONLY the allowed
-# Massive endpoints (daily bars, dividends, splits) with the Massive key from the scanner-data environment; the crypto lane reads public keyless Coinbase
-# daily candles. "dev" runs the one-shot dev backtest (every request ends at or before 2026-08-26, the sealed holdout is never fetched); "forward"
-# replays the forward paper clock and REFUSES until config/bakeoff500-forward-clock.json has a start date (set only after Auditor passes the PR).
+# Manual-only, main-only runner for the frozen $500 compounding paper bake-off (docs/BAKEOFF500_V2.md). mde / dev / replay read only public history
+# (Yahoo v8 daily bars for stocks/ETFs, public keyless Coinbase daily candles for crypto) and never fetch past the dev end. forward reads the allowed Massive
+# endpoints (daily bars, dividends, splits) with the key from the scanner-data environment and REFUSES until config/bakeoff500-forward-clock.json has a start
+# date (set only after Auditor passes the PR) and names primaries. The one-touch holdout command is deliberately NOT exposed here.
 # Aggregate-only output, no R2, no ledger write, no broker, no orders, no schedule trigger. Not proven, not live-ready.
 on:
   workflow_dispatch:
     inputs:
       command:
-        description: "dev (one-shot dev backtest) or forward (paper clock replay; refuses until the clock file has a start date)"
+        description: "mde (power report), dev (dev sweep), replay (60-day live-vs-batch + synthetic round trips) or forward (paper clock replay; refuses until the clock file has a start date)"
         required: true
-        default: dev
+        default: mde
         type: choice
         options:
+          - mde
           - dev
+          - replay
           - forward
 permissions:
   contents: read
@@ -36,7 +38,7 @@ jobs:
           node-version: 20
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Print the frozen spec hashes
+      - name: Print the frozen manifest hashes
         run: pnpm -s exec tsx src/bakeoff500/cli.ts spec
       - name: Run (aggregate-only output in runner temp)
         env:
@@ -44,11 +46,15 @@ jobs:
           COMMAND: ${{ inputs.command }}
         run: |
           set -euo pipefail
-          case "$COMMAND" in dev|forward) ;; *) echo "::error::command must be dev or forward"; exit 1;; esac
+          case "$COMMAND" in mde|dev|replay|forward) ;; *) echo "::error::command must be mde, dev, replay or forward"; exit 1;; esac
           mkdir -p "$RUNNER_TEMP/bakeoff500"
-          test -n "$MASSIVE_API_KEY"
-          node scripts/trim-step-env.cjs MASSIVE_API_KEY -- \
+          if [ "$COMMAND" = "forward" ]; then
+            test -n "$MASSIVE_API_KEY"
+            node scripts/trim-step-env.cjs MASSIVE_API_KEY -- \
+              pnpm -s exec tsx src/bakeoff500/cli.ts forward --out-file "$RUNNER_TEMP/bakeoff500/bakeoff500-forward.json"
+          else
             pnpm -s exec tsx src/bakeoff500/cli.ts "$COMMAND" --out-dir "$RUNNER_TEMP/bakeoff500"
+          fi
       - name: Aggregate-only check
         run: |
           set -euo pipefail
@@ -58,7 +64,7 @@ jobs:
       - name: Append the aggregate report to the job summary
         run: |
           set -euo pipefail
-          cat "$RUNNER_TEMP"/bakeoff500/*.md >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP"/bakeoff500/*.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
       - name: Upload aggregate bake-off report
         if: ${{ success() }}
         uses: actions/upload-artifact@v4

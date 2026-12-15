@@ -1,17 +1,19 @@
 /**
- * bakeoff500_v1 data access (PAPER / RESEARCH ONLY, read-only GETs, no order or broker path).
+ * bakeoff500_v2 data access (PAPER / RESEARCH ONLY, read-only GETs, no order or broker path).
  *  - Stocks/ETFs: ONLY the allowed Massive endpoints: daily bars (/v2/aggs/ticker/{T}/range/1/day), dividends and splits (/stocks/v1/*). The key travels in
  *    an Authorization header, never in a URL, a log line or an error message. Calls are spaced (the plan is rate limited) and 429 / 5xx are retried.
- *  - Crypto: PUBLIC keyless Coinbase Exchange daily candles for BTC-USD and ETH-USD only.
+ *  - Stocks/ETFs long history (dev + holdout research, Revision 3): free Yahoo v8 chart daily bars from 2004 with a second-source reconcile (query1 adjclose vs query2 raw close + dividends); the same-vendor caveat is documented in docs/BAKEOFF500_V2.md.
+ *  - Crypto: PUBLIC keyless Coinbase Exchange daily candles (open/high/low/close) for BTC-USD and ETH-USD only.
  * Sealed holdout: every fetch takes a `cutoff` date (the dev run passes the dev end). A request that would end after it is refused BEFORE a URL is
  * built, and any returned row dated after it is dropped from its timestamp alone before its values are read.
  */
 import { createHash } from "node:crypto";
 import { stableJson } from "../append-only-log";
 import { retryAfterMs } from "../autoresearch-crypto/coinbase-client";
-import { parseDailyBtcBody } from "../crypto-paper-picker/weekly-btc";
+import { reconcileSymbol, type EtfReconcile } from "../etf-trend-rot/reconcile";
+import type { ChartData } from "../etf-trend-rot/sources";
 import { assertLaneData, type LaneData } from "./engine";
-import { CRYPTO_SPEC, STOCK_SPEC, refuse } from "./spec";
+import { CRYPTO_BASKET, STOCK_BASKET, refuse } from "./spec";
 
 export interface HttpResponse {
   status: number;
@@ -48,7 +50,7 @@ export function assertMassiveUrl(url: string, cutoff: string): string {
   const u = new URL(url);
   if (u.protocol !== "https:" || u.host !== MASSIVE_HOST || u.username || u.password || u.hash) return refuse("massive-url-not-allowlisted");
   if (u.searchParams.has("apiKey")) return refuse("massive-url-carries-key");
-  const universe = STOCK_SPEC.universe as readonly string[];
+  const universe = STOCK_BASKET as readonly string[];
   const agg = /^\/v2\/aggs\/ticker\/([A-Z]+)\/range\/1\/day\/(\d{4}-\d{2}-\d{2})\/(\d{4}-\d{2}-\d{2})$/u.exec(u.pathname);
   const keys = [...u.searchParams.keys()].sort().join(",");
   if (agg) {
@@ -169,7 +171,7 @@ export async function fetchStockData(input: { from: string; cutoff: string; apiK
   const state = { last: 0 };
   const o2 = { minIntervalMs: MASSIVE_MIN_INTERVAL_MS, ...opts };
   const series: Record<string, RawStockSeries> = {};
-  for (const t of STOCK_SPEC.universe) {
+  for (const t of STOCK_BASKET) {
     const aggUrl = assertMassiveUrl("https://" + MASSIVE_HOST + "/v2/aggs/ticker/" + t + "/range/1/day/" + from + "/" + cutoff + "?" + new URLSearchParams({ adjusted: "true", sort: "asc", limit: "50000" }).toString(), cutoff);
     const bars = parseMassiveAggs(await getJson(aggUrl, headers, o2, state, "massive"), from, cutoff);
     const dUrl = assertMassiveUrl("https://" + MASSIVE_HOST + "/stocks/v1/dividends?" + new URLSearchParams({ ticker: t, "ex_dividend_date.gte": from, "ex_dividend_date.lte": cutoff, limit: "1000" }).toString(), cutoff);
@@ -178,7 +180,7 @@ export async function fetchStockData(input: { from: string; cutoff: string; apiK
     assertNoSplits(await getJson(sUrl, headers, o2, state, "massive"), from, cutoff);
     series[t] = { bars, div };
   }
-  return alignStockSeries(series, STOCK_SPEC.universe);
+  return alignStockSeries(series, STOCK_BASKET);
 }
 
 /* ------------------------------ Coinbase (crypto) ------------------------------ */
@@ -190,16 +192,48 @@ export function assertCoinbaseUrl(url: string, cutoff: string): string {
   const m = /^\/products\/([A-Z]+-USD)\/candles$/u.exec(u.pathname);
   const keys = [...u.searchParams.keys()].sort().join(",");
   if (u.protocol !== "https:" || u.host !== "api.exchange.coinbase.com" || u.username || u.password || u.hash || !m || keys !== "end,granularity,start" || u.searchParams.get("granularity") !== "86400") return refuse("coinbase-url-not-allowlisted");
-  if (!(CRYPTO_SPEC.universe as readonly string[]).includes(m[1]!)) return refuse("coinbase-url-not-allowlisted");
+  if (!(CRYPTO_BASKET as readonly string[]).includes(m[1]!)) return refuse("coinbase-url-not-allowlisted");
   if (Date.parse(u.searchParams.get("end") ?? "") > Date.parse(cutoff + "T00:00:00Z")) return refuse("coinbase-url-past-cutoff");
   return url;
 }
 
-export function alignCryptoSeries(per: Record<string, Array<{ t: number; o: number; c: number }>>): LaneData {
-  const universe = CRYPTO_SPEC.universe;
+export interface CryptoBar {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+}
+/** Coinbase candle rows are [time, low, high, open, close, volume]; validated, deduplicated, bounded to [startMs, lastOpenMs]. */
+export function parseCoinbaseBody(body: string, startMs: number, lastOpenMs: number): CryptoBar[] {
+  let rows: unknown;
+  try {
+    rows = JSON.parse(body);
+  } catch {
+    return refuse("coinbase-corrupt-body");
+  }
+  if (!Array.isArray(rows)) return refuse("coinbase-not-an-array");
+  const byT = new Map<number, CryptoBar>();
+  const pos = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x) && x > 0;
+  for (const [k, row] of (rows as unknown[]).entries()) {
+    if (!Array.isArray(row) || row.length !== 6) return refuse("coinbase-row-" + k + "-shape");
+    const [time, low, high, open, close] = row as unknown[];
+    if (!(typeof time === "number" && Number.isInteger(time) && (time * 1000) % DAY_MS === 0)) return refuse("coinbase-row-" + k + "-time");
+    const t = time * 1000;
+    if (t < startMs || t > lastOpenMs) return refuse("coinbase-row-" + k + "-out-of-range");
+    if (!pos(open) || !pos(high) || !pos(low) || !pos(close) || !(low <= Math.min(open, close) && high >= Math.max(open, close))) return refuse("coinbase-row-" + k + "-ohlc");
+    const prev = byT.get(t);
+    if (prev && (prev.o !== open || prev.c !== close)) return refuse("coinbase-conflicting-duplicate");
+    byT.set(t, { t, o: open, h: high, l: low, c: close });
+  }
+  return [...byT.values()].sort((x, y) => x.t - y.t);
+}
+
+export function alignCryptoSeries(per: Record<string, CryptoBar[]>): LaneData {
+  const universe = CRYPTO_BASKET;
   const first = per[universe[0]!]!;
   if (!first.length) return refuse("coinbase-no-data");
-  const lane: LaneData = { dates: first.map((b) => new Date(b.t).toISOString().slice(0, 10)), assets: [...universe], o: {}, c: {}, div: {} };
+  const lane: LaneData = { dates: first.map((b) => new Date(b.t).toISOString().slice(0, 10)), assets: [...universe], o: {}, c: {}, h: {}, l: {}, div: {} };
   for (const a of universe) {
     const bars = per[a]!;
     if (bars.length !== first.length) return refuse("coinbase-calendar-mismatch:" + a);
@@ -209,6 +243,8 @@ export function alignCryptoSeries(per: Record<string, Array<{ t: number; o: numb
     });
     lane.o[a] = bars.map((b) => b.o);
     lane.c[a] = bars.map((b) => b.c);
+    lane.h![a] = bars.map((b) => b.h);
+    lane.l![a] = bars.map((b) => b.l);
     lane.div[a] = bars.map(() => 0);
   }
   assertLaneData(lane);
@@ -224,9 +260,9 @@ export async function fetchCryptoData(input: { from: string; cutoff: string }, o
   const headers = { "User-Agent": COINBASE_USER_AGENT, Accept: "application/json" };
   const state = { last: 0 };
   const o2 = { minIntervalMs: 250, ...opts };
-  const per: Record<string, Array<{ t: number; o: number; c: number }>> = {};
-  for (const p of CRYPTO_SPEC.universe) {
-    const all: Array<{ t: number; o: number; c: number }> = [];
+  const per: Record<string, CryptoBar[]> = {};
+  for (const p of CRYPTO_BASKET) {
+    const all: CryptoBar[] = [];
     for (let s = startMs; s <= lastOpenMs; s += MAX_CANDLES * DAY_MS) {
       const e = Math.min(lastOpenMs, s + (MAX_CANDLES - 1) * DAY_MS);
       const url = assertCoinbaseUrl("https://api.exchange.coinbase.com/products/" + p + "/candles?" + new URLSearchParams({ granularity: "86400", start: new Date(s).toISOString().replace(".000Z", "Z"), end: new Date(e).toISOString().replace(".000Z", "Z") }).toString(), cutoff);
@@ -242,12 +278,143 @@ export async function fetchCryptoData(input: { from: string; cutoff: string }, o
         else if ((res.status === 429 || res.status >= 500) && attempt < 6) await sleep(retryAfterMs(res.headers.get("retry-after"), 30_000) ?? Math.min(30_000, 500 * 2 ** attempt));
         else return refuse("coinbase-http-" + res.status);
       }
-      for (const b of parseDailyBtcBody(body!, s, e)) all.push(b);
+      for (const b of parseCoinbaseBody(body!, s, e)) all.push(b);
     }
-    per[p] = all.sort((a, b) => a.t - b.t);
+    per[p] = all.sort((x, y) => x.t - y.t);
     if (!per[p]!.length || per[p]![0]!.t !== startMs || per[p]!.at(-1)!.t !== lastOpenMs) return refuse("coinbase-data-incomplete:" + p);
   }
   return alignCryptoSeries(per);
 }
 
-export const dataSha256 = (d: LaneData): string => createHash("sha256").update(stableJson({ dates: d.dates, assets: d.assets, o: d.o, c: d.c, div: d.div })).digest("hex");
+/* ------------------------------ Yahoo (stocks, long history) ------------------------------ */
+export const YAHOO_HOSTS = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"] as const;
+const YAHOO_PERIOD1 = 1_072_915_200;
+const ET_FMT_YF = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
+
+export function buildYahooUrl(host: string, symbol: string, cutoff: string, events: "div,split" | "div"): string {
+  assertDate(cutoff, "cutoff");
+  const url = "https://" + host + "/v8/finance/chart/" + symbol + "?period1=" + YAHOO_PERIOD1 + "&period2=" + Math.floor(Date.parse(cutoff + "T23:59:59Z") / 1000) + "&interval=1d&events=" + events;
+  return assertYahooUrl(url, cutoff);
+}
+export function assertYahooUrl(url: string, cutoff: string): string {
+  const u = new URL(url);
+  const m = /^\/v8\/finance\/chart\/([A-Z]{2,5})$/u.exec(u.pathname);
+  const keys = [...u.searchParams.keys()].sort().join(",");
+  if (u.protocol !== "https:" || !(YAHOO_HOSTS as readonly string[]).includes(u.hostname) || u.port || u.username || u.password || u.hash || !m || !(STOCK_BASKET as readonly string[]).includes(m[1]!)) return refuse("yahoo-url-not-allowlisted");
+  if (keys !== "events,interval,period1,period2" || u.searchParams.get("interval") !== "1d" || !["div,split", "div"].includes(u.searchParams.get("events") ?? "")) return refuse("yahoo-url-not-allowlisted");
+  if (Number(u.searchParams.get("period2")) > Math.floor(Date.parse(cutoff + "T23:59:59Z") / 1000)) return refuse("yahoo-url-past-cutoff");
+  return url;
+}
+
+export interface YahooRow {
+  date: string;
+  open: number;
+  close: number;
+  adjclose: number;
+}
+export interface YahooChart {
+  rows: YahooRow[];
+  dividends: Array<{ date: string; amount: number }>;
+}
+/** Reads only timestamp, quote open/close, adjclose and dividend events; rows whose Eastern date is after the cutoff are dropped from the timestamp alone. */
+export function parseYahooChart(text: string, symbol: string, cutoff: string): YahooChart {
+  const root = JSON.parse(text) as { chart?: { result?: Array<Record<string, any>> | null } };
+  const res = root.chart?.result?.[0];
+  if (!res) return refuse("yahoo-no-result:" + symbol);
+  const ts = res.timestamp as number[] | undefined;
+  const q = res.indicators?.quote?.[0];
+  const adj = res.indicators?.adjclose?.[0]?.adjclose as Array<number | null> | undefined;
+  const open = q?.open as Array<number | null> | undefined;
+  const close = q?.close as Array<number | null> | undefined;
+  if (!Array.isArray(ts) || !Array.isArray(open) || !Array.isArray(close) || !Array.isArray(adj) || open.length !== ts.length || close.length !== ts.length || adj.length !== ts.length) return refuse("yahoo-array-lengths:" + symbol);
+  const rows: YahooRow[] = [];
+  const seen = new Set<string>();
+  const ok = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x) && x > 0;
+  for (let i = 0; i < ts.length; i += 1) {
+    const date = ET_FMT_YF.format(new Date(ts[i]! * 1000));
+    if (date > cutoff || seen.has(date)) continue;
+    const o = open[i], c = close[i], a = adj[i];
+    if (!ok(o) || !ok(c) || !ok(a)) continue;
+    seen.add(date);
+    rows.push({ date, open: o, close: c, adjclose: a });
+  }
+  const dividends: Array<{ date: string; amount: number }> = [];
+  const evs = res.events?.dividends as Record<string, { amount?: number; date?: number }> | undefined;
+  if (evs && typeof evs === "object") {
+    for (const ev of Object.values(evs)) {
+      if (typeof ev?.date !== "number") continue;
+      const date = ET_FMT_YF.format(new Date(ev.date * 1000));
+      if (date <= cutoff && typeof ev.amount === "number" && ev.amount > 0 && Number.isFinite(ev.amount)) dividends.push({ date, amount: ev.amount });
+    }
+  }
+  rows.sort((x, y) => (x.date < y.date ? -1 : 1));
+  dividends.sort((x, y) => (x.date < y.date ? -1 : 1));
+  return { rows, dividends };
+}
+
+export interface StockHistory {
+  lane: LaneData;
+  reconcile: EtfReconcile[];
+  datesDropped: number;
+}
+const toChartData = (symbol: string, c: YahooChart): ChartData => ({ symbol, rows: c.rows.map((r) => ({ date: r.date, close: r.close, adjclose: r.adjclose })), dividends: c.dividends, droppedAfterCutoff: 0, nullRows: 0 });
+
+/** Builds the total-return-adjusted lane from source A (query1 adjclose; open scaled by adjclose/close) and reconciles it with source B (query2 raw close + dividends). Fails closed. */
+export function buildStockHistory(a: Record<string, YahooChart>, b: Record<string, YahooChart>, from: string, cutoff: string): StockHistory {
+  const assets = [...STOCK_BASKET];
+  let common: Set<string> | null = null;
+  const union = new Set<string>();
+  for (const s of assets) {
+    const ds = new Set(a[s]!.rows.map((r) => r.date).filter((d) => d >= from && d <= cutoff));
+    for (const d of ds) union.add(d);
+    const prevCommon: Set<string> | null = common as Set<string> | null;
+    common = prevCommon ? new Set([...prevCommon].filter((d) => ds.has(d))) : ds;
+  }
+  const dates = [...(common as unknown as Set<string>)].sort();
+  const datesDropped = union.size - dates.length;
+  if (datesDropped > 5) return refuse("yahoo-calendar-mismatch:" + datesDropped);
+  if (!dates.length) return refuse("yahoo-no-data");
+  const lane: LaneData = { dates, assets, o: {}, c: {}, div: {} };
+  const reconcile: EtfReconcile[] = [];
+  for (const s of assets) {
+    const byDate = new Map(a[s]!.rows.map((r) => [r.date, r] as const));
+    lane.o[s] = dates.map((d) => (byDate.get(d)!.open * byDate.get(d)!.adjclose) / byDate.get(d)!.close);
+    lane.c[s] = dates.map((d) => byDate.get(d)!.adjclose);
+    lane.div[s] = dates.map(() => 0);
+    const rec = reconcileSymbol(s, toChartData(s, a[s]!), toChartData(s, b[s]!), dates[0]!, dates[dates.length - 1]!);
+    reconcile.push(rec);
+  }
+  if (reconcile.some((r) => !r.ok)) return refuse("yahoo-reconcile-failed:" + reconcile.filter((r) => !r.ok).map((r) => r.symbol).join(","));
+  assertLaneData(lane);
+  return { lane, reconcile, datesDropped };
+}
+
+export async function fetchStockHistory(input: { from: string; cutoff: string }, opts: FetchOptions = {}): Promise<StockHistory> {
+  const from = assertDate(input.from, "from");
+  const cutoff = assertDate(input.cutoff, "cutoff");
+  if (from > cutoff) return refuse("from-after-cutoff");
+  const f = opts.fetchImpl ?? defaultFetch;
+  const sleep = opts.sleep ?? defaultSleep;
+  const A: Record<string, YahooChart> = {};
+  const B: Record<string, YahooChart> = {};
+  const get = async (url: string): Promise<string> => {
+    for (let attempt = 0; ; attempt += 1) {
+      const res = await f(url, { headers: { "user-agent": "Mozilla/5.0 (compatible; peacestocks-research/1.0)", accept: "application/json" }, redirect: "error" });
+      if (res.status === 200) return res.text();
+      if ((res.status === 429 || res.status >= 500) && attempt < 6) {
+        await sleep(2000 * (attempt + 1));
+        continue;
+      }
+      return refuse("yahoo-http-" + res.status);
+    }
+  };
+  for (const s of STOCK_BASKET) {
+    A[s] = parseYahooChart(await get(buildYahooUrl("query1.finance.yahoo.com", s, cutoff, "div,split")), s, cutoff);
+    await sleep(opts.minIntervalMs ?? 1500);
+    B[s] = parseYahooChart(await get(buildYahooUrl("query2.finance.yahoo.com", s, cutoff, "div")), s, cutoff);
+    await sleep(opts.minIntervalMs ?? 1500);
+  }
+  return buildStockHistory(A, B, from, cutoff);
+}
+
+export const dataSha256 = (d: LaneData): string => createHash("sha256").update(stableJson({ dates: d.dates, assets: d.assets, o: d.o, c: d.c, h: d.h ?? null, l: d.l ?? null, div: d.div })).digest("hex");

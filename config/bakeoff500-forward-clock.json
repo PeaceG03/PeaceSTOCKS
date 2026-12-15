@@ -1,9 +1,22 @@
 {
-  "schema": "bakeoff500-forward-clock-v1",
+  "schema": "bakeoff500-forward-clock-v2",
   "startDate": null,
-  "specHashes": {
-    "STOCKS": "c849aed0fd95357a092852fa93611119754aa00d24073616c3ad1bfe75028d5e",
-    "CRYPTO": "3b8377562a76fd8ff0c89fb8605812dcac4afcd5f3ab00138ab6c57ed3027522"
+  "manifestHashes": {
+    "A": "4f111b7c37824cdcfc38f5ab1360fc974e91dcdd74dfe91f66ed588945137323",
+    "B": "d928cd08310f8829585bbedffe162f21ae083fcd675486206e67aefe000a5e65"
   },
-  "note": "The forward paper clock has NOT started. Only a separate human-reviewed commit, made after Auditor passes the bake-off PR, sets startDate (a YYYY-MM-DD date after the PASS)."
+  "protocolHash": "64a77e31c53032128052a53fed7febbef3ab59022c7029c73d0a67d82d009b4d",
+  "primaries": {
+    "STOCKS_A": null,
+    "STOCKS_B": null,
+    "CRYPTO_A": null,
+    "CRYPTO_B": null
+  },
+  "haltDrawdown": {
+    "STOCKS_A": null,
+    "STOCKS_B": null,
+    "CRYPTO_A": null,
+    "CRYPTO_B": null
+  },
+  "note": "The forward paper clock has NOT started. Primaries are named from the dev sweep before the holdout is touched; the dev sweep named none (ZERO_SURVIVORS), so there is nothing to follow. Only a separate human-reviewed commit, made after Auditor passes the bake-off PR, sets startDate (a YYYY-MM-DD date after the PASS)."
 }
