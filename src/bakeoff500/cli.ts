@@ -260,7 +260,7 @@ export async function runForward(input: { nowMs: number; apiKey: string; clockPa
     named.map((k) => {
       const v = ALL_VARIANTS.find((x) => x.id === clock.primaries[k])!;
       const d = (k.startsWith("STOCKS") ? stocks : crypto)!;
-      return runForwardLane(k, v, d, start, clock.haltDrawdown[k] ?? 0.4, capDate);
+      return runForwardLane(k, v, d, start, clock.haltDrawdown[k] ?? 0.4, capDate, named.length);
     });
   let lanes = run(null);
   const cap = portfolioCapDate(lanes);

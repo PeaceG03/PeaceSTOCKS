@@ -10,7 +10,7 @@ Whether a small ($500, fractional units, fully compounded, long-only, cash earns
 
 - **Track A (slow)**: trend, time-series momentum, volatility targeting, slow rotation. 12 variants for stocks/ETFs (SPY, QQQ, IWM, EFA, TLT, GLD), 12 for crypto (BTC-USD, ETH-USD). Stocks weekly (Friday close) or every 4th Friday; crypto weekly or slower (Sunday close UTC).
 - **Track B (short-term research)**: holds under a week, may find nothing. Five stock variants (turn of month x3, Monday-to-Thursday short momentum, trend-gated Monday-to-Thursday) and two crypto probes (weekend, 3-day momentum). Each carries a written hypothesis and prior. No dip-rebound, no 10-minute intraday, none of Lane 1 / eq_dip_rebound_v1 / eq_intraday_10m_v1 / etf_trend_rot_v1 (all four are counted as earlier trials).
-- Manifest A hash `4f111b7c37824cdcfc38f5ab1360fc974e91dcdd74dfe91f66ed588945137323`, manifest B hash `d928cd08310f8829585bbedffe162f21ae083fcd675486206e67aefe000a5e65`, protocol hash `64a77e31c53032128052a53fed7febbef3ab59022c7029c73d0a67d82d009b4d`. The module refuses to load if a manifest and its pinned hash disagree; any change is a new strategy id and a new manifest. `cli spec` prints every per-variant hash.
+- Manifest A hash `b01297cf3200949fc95f262553d90b84d3f4ec959df23a85fe7ebd21978f2089`, manifest B hash `a8988831df68ef4aceed36dbc2320ca8c3990c5284d4c64f36bc26785cbce8a9`, protocol hash `6c1f63c222de841199297851af0568664f01477eadb7e7498b8d213b6387ee62`. The module refuses to load if a manifest and its pinned hash disagree; any change is a new strategy id and a new manifest. `cli spec` prints every per-variant hash.
 
 ## Data
 
@@ -39,7 +39,7 @@ Stocks/ETFs 3 bps per side, $0 commission, fractional units. Crypto: Coinbase In
 
 ## Decision rule and reporting
 
-- Win = better Sharpe **and** smaller max drawdown than buy and hold, plus beating random timing, at 2x costs. Elimination only after 6-8 weeks of forward data. Promotion: Track B needs at least 30 trades and at least 8 weeks; Track A at least 6 months, with the 30-trade minimum pending Peace's ruling (trade count and bootstrap significance are reported). Default if nothing wins: buy and hold, or not viable at this account size.
+- Win = better Sharpe **and** smaller max drawdown than buy and hold, plus beating random timing, at 2x costs. Elimination only after 6-8 weeks of forward data. Promotion: Track B needs at least 30 trades and at least 8 weeks; Track A at least 6 months forward plus daily-net-return block-bootstrap significance versus the controls (Holm across primaries); there is no 30-trade minimum for Track A (ruled Dec 15, 3:33 PM MT, delegated to Auditor) and the trade count is reported. Default if nothing wins: buy and hold, or not viable at this account size.
 - After-tax column uses an illustrative 24% ordinary rate (an assumption, not Peace's personal rate).
 - `cli forward` prints one line per lane for the daily 5:15 PM paper report with dollars versus buy and hold, matched buy and hold and the random-timing median, plus a month-to-date context line with the expected-range note. It refuses while the clock's startDate is null or primaries are unnamed.
 - The live-pilot document is **design only**: docs/BAKEOFF500_LIVE_PILOT_DESIGN.md. Nothing live is built and no order or broker code exists.

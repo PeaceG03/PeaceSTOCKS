@@ -282,8 +282,11 @@ describe("bakeoff500_v2 clock, holdout and forward guards", () => {
     assert.equal(verdictOf("B", 45, 5, false, true), "ELIMINATION_CANDIDATE");
     assert.equal(verdictOf("B", 60, 10, true, true), "PASSING_SO_FAR");
     assert.equal(verdictOf("B", 60, 30, true, true), "PROMOTION_CANDIDATE");
-    assert.equal(verdictOf("A", 100, 50, true, true), "PASSING_SO_FAR");
-    assert.equal(verdictOf("A", 190, 50, true, true), "PROMOTION_CANDIDATE");
+    assert.equal(verdictOf("A", 100, 50, true, true, 0.001), "PASSING_SO_FAR");
+    assert.equal(verdictOf("A", 190, 3, true, true, 0.001), "PROMOTION_CANDIDATE"); // no trade-count minimum for Track A
+    assert.equal(verdictOf("A", 190, 50, true, true, 0.2), "PASSING_SO_FAR"); // needs bootstrap significance
+    assert.equal(verdictOf("A", 190, 50, true, true, null), "PASSING_SO_FAR");
+    assert.equal(verdictOf("A", 190, 50, true, true, 0.02, 0.025), "PROMOTION_CANDIDATE");
   });
   it("no broker or order code in the bake-off sources", () => {
     const dir = dirname(fileURLToPath(import.meta.url));

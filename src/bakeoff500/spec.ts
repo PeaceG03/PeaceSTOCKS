@@ -64,7 +64,7 @@ export const PROTOCOL = {
   holdout: "ONE_TOUCH_PER_PRIMARY_NO_CHANGE_AFTER__PASS=DEV_GATE_CRITERIA_AT_2X_COSTS_ON_HOLDOUT_AND_BOOTSTRAP_P<0.05/(NUMBER_OF_PRIMARIES_TOUCHED)",
   halts: { strategyHalt: "1.25 x ITS OWN DEV MAX DRAWDOWN AT 2X COSTS, ROUNDED UP TO 1%, MIN 10% MAX 40%", portfolioCap: "ALL STOP AT 15% TOTAL PAPER LOSS OF 500 USD", feeDragFlag: "FEES>50% OF GROSS GAINS AFTER >=10 FILLS", halted: "STAYS_ON_THE_SCOREBOARD_AND_KEEPS_BEING_TRACKED" },
   power: { alphaUncorrectedZ: 1.645, power80Z: 0.8416, insufficientIf: "MDE_PER_TRADE_BPS>ROUND_TRIP_COST_BPS_AT_2X_COSTS (TRACK B)" },
-  decision: { win: "BETTER_SHARPE_AND_MAXDD_THAN_BUY_AND_HOLD_PLUS_BEAT_RANDOM_TIMING_AT_2X_COSTS", elimination: "6-8_WEEKS_ELIMINATION_ONLY", promotion: { B: ">=30_TRADES_AND_>=8_WEEKS", A: ">=6_MONTHS (30-trade minimum pending Peace ruling: report trade count and block-bootstrap significance)" }, default: "BUY_AND_HOLD_OR_NOT_VIABLE_AT_THIS_ACCOUNT_SIZE" },
+  decision: { win: "BETTER_SHARPE_AND_MAXDD_THAN_BUY_AND_HOLD_PLUS_BEAT_RANDOM_TIMING_AT_2X_COSTS", elimination: "6-8_WEEKS_ELIMINATION_ONLY", promotion: { B: ">=30_TRADES_AND_>=8_WEEKS", A: ">=6_MONTHS_FORWARD_AND_DAILY_NET_RETURN_BLOCK_BOOTSTRAP_SIGNIFICANCE_VS_CONTROLS_(HOLM_ACROSS_PRIMARIES) - NO_30_TRADE_MINIMUM_FOR_TRACK_A (RULED Dec 15 3:33 PM MT, delegated to Auditor): TRADE_COUNT_REPORTED" }, default: "BUY_AND_HOLD_OR_NOT_VIABLE_AT_THIS_ACCOUNT_SIZE" },
   context: { monthlyUsdTarget: { min: 10, max: 50 }, gate: false },
   tax: { assumedOrdinaryRate: 0.24, note: "illustrative assumption, not Peace's personal rate; short-term gains taxed as ordinary income; realized gains net of realized losses within the strategy, floored at 0" },
 } as const;
@@ -140,8 +140,8 @@ export const PROTOCOL_HASH = sha({ PROTOCOL, WINDOWS, COSTS, STOCK_BASKET, CRYPT
 export const variantHash = (v: Variant): string => sha({ v, protocol: PROTOCOL_HASH });
 export const manifestHashOf = (m: unknown): string => sha({ m, protocol: PROTOCOL_HASH });
 
-export const MANIFEST_A_HASH = "4f111b7c37824cdcfc38f5ab1360fc974e91dcdd74dfe91f66ed588945137323";
-export const MANIFEST_B_HASH = "d928cd08310f8829585bbedffe162f21ae083fcd675486206e67aefe000a5e65";
+export const MANIFEST_A_HASH = "b01297cf3200949fc95f262553d90b84d3f4ec959df23a85fe7ebd21978f2089";
+export const MANIFEST_B_HASH = "a8988831df68ef4aceed36dbc2320ca8c3990c5284d4c64f36bc26785cbce8a9";
 export const MANIFEST_HASHES = { A: MANIFEST_A_HASH, B: MANIFEST_B_HASH } as const;
 if (MANIFEST_A.variants.length > 12 * 2 || MANIFEST_B.variants.length > 8 * 2) refuse("manifest-over-cap");
 if (manifestHashOf(MANIFEST_A) !== MANIFEST_A_HASH) refuse("manifest-A-hash-mismatch");

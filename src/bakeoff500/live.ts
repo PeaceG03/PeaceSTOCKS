@@ -5,6 +5,7 @@
  *  - syntheticRoundTrip: forced buy then sell on a synthetic price path, with the fee / cash arithmetic checked against a closed form.
  *  - forwardLines: the per-lane daily line ($ vs each control), halts and the monthly context line. Aggregate numbers only.
  */
+import { rawTest } from "../crypto-paper-picker/arena-stats";
 import { Book, buildTr, buyHold, evaluatorFor, liveStep, mean, newLive, randomTimingNull, sharpe, simulate, truncate, type Evaluator, type LaneData, type LiveState, type SimOpts, type TrIndex } from "./engine";
 import { COSTS, PERIODS_PER_YEAR, PROTOCOL, START_CAPITAL_USD, refuse, type Market, type Variant } from "./spec";
 import { gateMode, sideBps } from "./sweep";
@@ -116,6 +117,7 @@ export interface ForwardLane {
   randomP50Usd: number | null;
   randomP90Usd: number | null;
   fills: number;
+  bootstrapP: number | null;
   halted: boolean;
   haltedDate: string | null;
   feeDragFlag: boolean;
@@ -126,20 +128,21 @@ export interface ForwardLane {
   equityByDate: Map<string, number>;
 }
 
-export function verdictOf(track: "A" | "B", days: number, fills: number, beatsBh: boolean, beatsRandom: boolean): VerdictKind {
+/** Track A promotion needs daily-net-return block-bootstrap significance vs the exposure-matched control (alpha = 0.05 / number of primaries, Holm-style across primaries) and no trade-count minimum; Track B needs at least 30 trades and 8 weeks. */
+export function verdictOf(track: "A" | "B", days: number, fills: number, beatsBh: boolean, beatsRandom: boolean, bootstrapP: number | null = null, alpha = 0.05): VerdictKind {
   if (days < 7) return "PLUMBING_CHECK";
   const need = track === "B" ? 8 * 7 : 26 * 7;
   if (days < 42) return "TOO_EARLY";
   const pass = beatsBh && beatsRandom;
   if (!pass) return "ELIMINATION_CANDIDATE";
-  if (days >= need && (track === "A" || fills >= 30)) return "PROMOTION_CANDIDATE";
+  if (days >= need && (track === "A" ? bootstrapP !== null && bootstrapP < alpha : fills >= 30)) return "PROMOTION_CANDIDATE";
   return "PASSING_SO_FAR";
 }
 
 const usd = (x: number): string => (x < 0 ? "-$" : "$") + Math.abs(x).toFixed(2);
 const signed = (x: number): string => (x < 0 ? "-$" : "+$") + Math.abs(x).toFixed(2);
 
-export function runForwardLane(key: string, v: Variant, d: LaneData, startDate: string, haltDrawdown: number, haltAtDate: string | null): ForwardLane {
+export function runForwardLane(key: string, v: Variant, d: LaneData, startDate: string, haltDrawdown: number, haltAtDate: string | null, nPrimaries = 1): ForwardLane {
   const startIdx = d.dates.indexOf(startDate);
   if (startIdx < 1) return refuse("forward-start-not-in-data:" + startDate);
   const endIdx = d.dates.length - 1;
@@ -184,12 +187,13 @@ export function runForwardLane(key: string, v: Variant, d: LaneData, startDate: 
     }
     return prev;
   })();
-  const verdict = verdictOf(v.track, days, r1.sim.fills, beatsBh, beatsRandom);
+  const bootstrapP = days >= 42 ? rawTest([{ daily: r1.sim.rets.map((x, k) => x - bhx.rets[k]!), seed: key + "|forward-boot" }], 5000, PROTOCOL.significance.blockDays).pValue : null;
+  const verdict = verdictOf(v.track, days, r1.sim.fills, beatsBh, beatsRandom, bootstrapP, 0.05 / Math.max(1, nPrimaries));
   const randomStr = nul ? ", random p50 " + usd(nul.finalP50) + " (" + signed(finalClose - nul.finalP50) + ")" : ", random n/a (<20d)";
-  const line = "BAKEOFF500 " + key + " " + v.id + " day " + days + " " + asOf + ": " + usd(finalClose) + " (" + signed(finalClose - START_CAPITAL_USD) + "; 2x fees " + usd(r2.sim.equity[r2.sim.equity.length - 1]!) + ") vs B&H " + usd(bh.equity[bh.equity.length - 1]!) + " (" + signed(finalClose - bh.equity[bh.equity.length - 1]!) + "), matched B&H " + usd(bhx.equity[bhx.equity.length - 1]!) + " (" + signed(finalClose - bhx.equity[bhx.equity.length - 1]!) + ")" + randomStr + " | fills " + r1.sim.fills + (r1.sim.haltedAtIdx !== null ? " | HALTED " + d.dates[r1.sim.haltedAtIdx] : "") + (feeDrag ? " | FEE-DRAG FLAG" : "") + " | " + verdict;
+  const line = "BAKEOFF500 " + key + " " + v.id + " day " + days + " " + asOf + ": " + usd(finalClose) + " (" + signed(finalClose - START_CAPITAL_USD) + "; 2x fees " + usd(r2.sim.equity[r2.sim.equity.length - 1]!) + ") vs B&H " + usd(bh.equity[bh.equity.length - 1]!) + " (" + signed(finalClose - bh.equity[bh.equity.length - 1]!) + "), matched B&H " + usd(bhx.equity[bhx.equity.length - 1]!) + " (" + signed(finalClose - bhx.equity[bhx.equity.length - 1]!) + ")" + randomStr + " | fills " + r1.sim.fills + (bootstrapP !== null ? " | boot p " + bootstrapP.toFixed(3) : "") + (r1.sim.haltedAtIdx !== null ? " | HALTED " + d.dates[r1.sim.haltedAtIdx] : "") + (feeDrag ? " | FEE-DRAG FLAG" : "") + " | " + verdict;
   const monthUsd = finalClose - monthStartEq;
   const monthlyLine = "BAKEOFF500 " + key + " month-to-date " + signed(monthUsd) + " on $500 (context only, not a gate: $10-50/month needs a roughly 2-10% month; a strategy that earns 10-20% a year makes about $4-8 a month on $500).";
-  return { key, variantId: v.id, market: v.market, track: v.track, asOfDate: asOf, days, finalUsd: finalClose, finalUsd2x: r2.sim.equity[r2.sim.equity.length - 1]!, bhUsd: bh.equity[bh.equity.length - 1]!, matchedUsd: bhx.equity[bhx.equity.length - 1]!, randomP50Usd: nul?.finalP50 ?? null, randomP90Usd: nul?.finalP90 ?? null, fills: r1.sim.fills, halted: r1.sim.haltedAtIdx !== null, haltedDate: r1.sim.haltedAtIdx !== null ? d.dates[r1.sim.haltedAtIdx]! : null, feeDragFlag: feeDrag, monthUsd, verdict, line, monthlyLine, equityByDate: eqByDate };
+  return { key, variantId: v.id, market: v.market, track: v.track, asOfDate: asOf, days, finalUsd: finalClose, finalUsd2x: r2.sim.equity[r2.sim.equity.length - 1]!, bhUsd: bh.equity[bh.equity.length - 1]!, matchedUsd: bhx.equity[bhx.equity.length - 1]!, randomP50Usd: nul?.finalP50 ?? null, randomP90Usd: nul?.finalP90 ?? null, fills: r1.sim.fills, bootstrapP, halted: r1.sim.haltedAtIdx !== null, haltedDate: r1.sim.haltedAtIdx !== null ? d.dates[r1.sim.haltedAtIdx]! : null, feeDragFlag: feeDrag, monthUsd, verdict, line, monthlyLine, equityByDate: eqByDate };
 }
 
 /** First date at which the combined paper equity of all lanes has lost 15% of the combined starting capital (carry-forward on non-trading days), or null. */

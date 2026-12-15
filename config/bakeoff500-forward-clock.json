@@ -2,10 +2,10 @@
   "schema": "bakeoff500-forward-clock-v2",
   "startDate": null,
   "manifestHashes": {
-    "A": "4f111b7c37824cdcfc38f5ab1360fc974e91dcdd74dfe91f66ed588945137323",
-    "B": "d928cd08310f8829585bbedffe162f21ae083fcd675486206e67aefe000a5e65"
+    "A": "b01297cf3200949fc95f262553d90b84d3f4ec959df23a85fe7ebd21978f2089",
+    "B": "a8988831df68ef4aceed36dbc2320ca8c3990c5284d4c64f36bc26785cbce8a9"
   },
-  "protocolHash": "64a77e31c53032128052a53fed7febbef3ab59022c7029c73d0a67d82d009b4d",
+  "protocolHash": "6c1f63c222de841199297851af0568664f01477eadb7e7498b8d213b6387ee62",
   "primaries": {
     "STOCKS_A": null,
     "STOCKS_B": null,
